@@ -436,8 +436,15 @@ class OrbBacktestTest(unittest.TestCase):
             at_orb.selectbox(key="orb_lab_or_mins").set_value(15)
             at_orb.selectbox(key="orb_lab_range_op").set_value("At most (<=)")
             at_orb.selectbox(key="orb_lab_cutoff").set_value("11:00 AM")
-            at_orb.text_input(key="orb_lab_name").set_value("Custom 15m BO")
             at_orb.toggle(key="orb_ov_full").set_value(True).run()
+            self.assertEqual(list(at_orb.exception), [])
+
+            # Click Auto-name callback cleanly (must update orb_lab_name before widget draw, zero exception)
+            at_orb.button(key="orb_lab_autoname").click().run()
+            self.assertEqual(list(at_orb.exception), [])
+            self.assertEqual(at_orb.text_input(key="orb_lab_name").value, "NIFTY · 15m Breakout (<= 0.50%)")
+
+            at_orb.text_input(key="orb_lab_name").set_value("Custom 15m BO").run()
             self.assertEqual(list(at_orb.exception), [])
             setup_tables = [df.value for df in at_orb.dataframe if list(df.value.columns[:2]) == ["Setup", "Trades"]]
             self.assertTrue(setup_tables)

@@ -378,6 +378,11 @@ def _on_lab_type_change(symbol: str, default_range_pct: float, sfx: str) -> None
         _apply_lab_template(chosen, "default", symbol, default_range_pct, sfx)
 
 
+def _apply_auto_name(symbol: str, mech_label: str, or_mins: int, op_code: str, thr_val: float) -> None:
+    """Update orb_lab_name before widget instantiation on button click."""
+    st.session_state["orb_lab_name"] = _suggest_strategy_name(symbol, mech_label, or_mins, op_code, thr_val)
+
+
 def _save_current_strategy_to_portfolio(recipe: dict) -> None:
     """Save or update a decoupled strategy recipe inside st.session_state['orb_portfolio']."""
     basket: list[dict] = list(st.session_state.get("orb_portfolio") or [])
@@ -739,16 +744,14 @@ if workspace_mode == "Strategy Lab (Single)":
                 key="orb_lab_name",
             ).strip()
         with save_m:
-            if st.button(
+            st.button(
                 "Auto-name",
                 icon=":material/auto_fix_high:",
+                on_click=_apply_auto_name,
+                args=(selected_symbol, mech_label, or_mins, op_code, thr_val),
                 width="stretch",
                 key="orb_lab_autoname",
-            ):
-                st.session_state["orb_lab_name"] = _suggest_strategy_name(
-                    selected_symbol, mech_label, or_mins, op_code, thr_val
-                )
-                st.rerun()
+            )
 
         spec = SetupSpec(
             name=f"{or_mins}m {mech_label}",
