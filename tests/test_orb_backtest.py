@@ -198,7 +198,7 @@ class OrbBacktestTest(unittest.TestCase):
         self.assertEqual(list(at_main.exception), [])
         self.assertTrue(any("Scan Now" in b.label for b in at_main.button))
 
-        # 2. ORB Backtester Mode A page renders bundled Nifty 50 dataset cleanly & filters 2 DTE
+        # 2. ORB Backtester Mode A page renders decoupled Strategy Lab cleanly & filters 2 DTE
         self.assertTrue(od.BUNDLED_NIFTY_PARQUET.exists())
         at_orb = AppTest.from_file("app_pages/orb_backtest.py", default_timeout=25)
         with (
@@ -212,7 +212,7 @@ class OrbBacktestTest(unittest.TestCase):
             self.assertIn("Profit factor", metric_labels)
             self.assertIn("Max drawdown", metric_labels)
             trades_all = int(at_orb.metric[0].value.replace(",", ""))
-            self.assertGreater(trades_all, 1000)
+            self.assertGreater(trades_all, 300)
 
             # Exclude 2 DTE pill -> fewer trades immediately in memory
             dte_pills = [c for c in at_orb.button_group if getattr(c, "label", "") == "Exclude DTE (trading days to expiry)"][0]
@@ -330,7 +330,72 @@ class OrbBacktestTest(unittest.TestCase):
         self.assertEqual(set(cmp["or_durations"]["OR_Window"]), {"5m OR", "30m OR", "60m OR"})
         self.assertEqual(set(cmp["retest_windows"]["Retest_Window"]), {"Within 30m", "Within 60m", "Within 90m"})
 
-    def test_orb_comparison_tab_custom_setups_and_empty_state_in_apptest(self):
+    def test_combine_strategy_runs_additive_vs_normalized_weights_and_correlation(self):
+        # Day 1: 30m Breakout wins (+0.30%), Day 2: 15m Retest wins (+0.35%)
+        d1 = date(2025, 9, 3)
+        d2 = date(2025, 9, 4)
+        df1 = _build_session_bars(
+            d1,
+            {
+                (9, 25): (20000.0, 20020.0, 19980.0, 20000.0),
+                (10, 20): (20015.0, 20035.0, 20010.0, 20030.0),
+                (15, 29): (20090.0, 20095.0, 20085.0, 20090.0),
+            },
+        )
+        df2 = _build_session_bars(
+            d2,
+            {
+                (9, 20): (20000.0, 20015.0, 19985.0, 20000.0),
+                (9, 45): (20010.0, 20025.0, 20010.0, 20020.0),
+                (10, 5): (20010.0, 20012.0, 19995.0, 20000.0),
+                (10, 15): (20010.0, 20030.0, 20010.0, 20025.0),
+                (15, 29): (20095.0, 20100.0, 20090.0, 20095.0),
+            },
+        )
+        df_both = pd.concat([df1, df2], ignore_index=True)
+
+        spec_bo = ob.SetupSpec("60m Breakout", ob.MECH_BREAKOUT, 60, ob.RANGE_ALL, 0.5, cutoff_minute=12 * 60)
+        spec_ret = ob.SetupSpec("30m Retest", ob.MECH_RETEST, 30, ob.RANGE_ALL, 0.5, cutoff_minute=None, retest_window_mins=60)
+        t_bo, s_bo = ob.run_orb_backtest(df1, ob.OrbConfig(setup_specs=(spec_bo,)))
+        t_ret, s_ret = ob.run_orb_backtest(df_both, ob.OrbConfig(setup_specs=(spec_ret,)))
+        self.assertEqual(len(t_bo), 1)
+        self.assertEqual(len(t_ret), 1)
+
+        e1 = ob.PortfolioEntry(
+            "bo", "NIFTY · Breakout", ob.NIFTY_SYMBOL if hasattr(ob, "NIFTY_SYMBOL") else "^NSEI",
+            t_bo, tuple(s_bo["session_dates"]), weight=1.0, total_sessions=s_bo["eligible_sessions"],
+        )
+        e2 = ob.PortfolioEntry(
+            "ret", "NIFTY · Retest", "^NSEI",
+            t_ret, tuple(s_ret["session_dates"]), weight=1.0, total_sessions=s_ret["eligible_sessions"],
+        )
+
+        # Additive mode sums 1x weights cleanly
+        comb_add, p_add = ob.combine_strategy_runs([e1, e2], allocation_mode=ob.ALLOC_ADDITIVE)
+        self.assertEqual(p_add["overall"]["Trades"], 2)
+        expected_sum_pts = round(float(t_bo["Net_Points"].sum() + t_ret["Net_Points"].sum()), 2)
+        self.assertAlmostEqual(p_add["overall"]["Total_Net_Pts"], expected_sum_pts, places=1)
+        self.assertEqual(list(p_add["by_strategy"]["Strategy"]), ["NIFTY · Breakout", "NIFTY · Retest", "Portfolio (Combined)"])
+        self.assertEqual(p_add["correlation_matrix"].shape, (2, 2))
+        self.assertAlmostEqual(float(p_add["correlation_matrix"].iloc[0, 0]), 1.0, places=2)
+
+        # Normalized mode halves equal weights to sum to 100%
+        comb_norm, p_norm = ob.combine_strategy_runs([e1, e2], allocation_mode=ob.ALLOC_NORMALIZED)
+        self.assertEqual(p_norm["overall"]["Trades"], 2)
+        self.assertAlmostEqual(p_norm["overall"]["Total_Net_Pts"], expected_sum_pts * 0.5, places=1)
+        self.assertTrue(all(w == 50.0 for w in p_norm["by_strategy"]["Weight"].iloc[:2]))
+
+        # Identical duplicate under normalized mode preserves exact standalone Compounded_Ret_% & Sharpe
+        dup_trades, dup_sum = ob.combine_strategy_runs([e1, ob.PortfolioEntry("bo2", "Dup", "^NSEI", t_bo, tuple(s_bo["session_dates"]), 1.0, s_bo["eligible_sessions"])], allocation_mode=ob.ALLOC_NORMALIZED)
+        self.assertAlmostEqual(dup_sum["overall"]["Compounded_Ret_%"], s_bo["overall"]["Compounded_Ret_%"], places=2)
+        self.assertEqual(len(dup_trades), 2)
+
+        # Empty portfolio handled cleanly
+        empty_t, empty_s = ob.combine_strategy_runs([])
+        self.assertTrue(empty_t.empty)
+        self.assertEqual(empty_s["overall"]["Trades"], 0)
+
+    def test_decoupled_strategy_lab_save_and_portfolio_builder_in_apptest(self):
         at_orb = AppTest.from_file("app_pages/orb_backtest.py", default_timeout=30)
         with (
             patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS", "TCS.NS"], "Mock")),
@@ -338,31 +403,86 @@ class OrbBacktestTest(unittest.TestCase):
         ):
             at_orb.run()
             self.assertEqual(list(at_orb.exception), [])
+            baseline_bo_trades = int(at_orb.metric[0].value.replace(",", ""))
 
-            # Comparison tab dataframes exist with <= 0.50% vs > 0.50%, cutoffs, OR durations, retest windows
+            # 1. Comparison lab on decoupled strategy works across Range, Cutoff, OR Duration & Retest windows
             all_tables = [df.value for df in at_orb.dataframe]
             self.assertTrue(
                 any("Range_Filter" in tbl.columns and "<= 0.50% (Narrow)" in set(tbl["Range_Filter"]) for tbl in all_tables)
             )
-            self.assertTrue(any("Cutoff" in tbl.columns for tbl in all_tables))
-            self.assertTrue(any("OR_Window" in tbl.columns for tbl in all_tables))
-            self.assertTrue(any("Retest_Window" in tbl.columns for tbl in all_tables))
+            cmp_ctrl = [c for c in at_orb.button_group if getattr(c, "key", "") == "orb_cmp_view"][0]
+            cmp_ctrl.set_value("Entry cutoff time").run()
+            self.assertEqual(list(at_orb.exception), [])
+            self.assertTrue(any("Cutoff" in df.value.columns for df in at_orb.dataframe))
 
-            # Customize Breakout setup (15m OR, <= range filter, 11:00 AM cutoff)
-            at_orb.selectbox(key="orb_bo_or_mins").set_value(15)
-            at_orb.selectbox(key="orb_bo_range_op").set_value("At most (<=)")
-            at_orb.selectbox(key="orb_bo_cutoff").set_value("11:00 AM").run()
+            # Switch Lab to Retest -> Retest wait window view appears and evaluates cleanly
+            mech_ctrl = [c for c in at_orb.button_group if getattr(c, "key", "") == "orb_lab_mech"][0]
+            mech_ctrl.set_value("Retest").run()
+            self.assertEqual(list(at_orb.exception), [])
+            cmp_ctrl = [c for c in at_orb.button_group if getattr(c, "key", "") == "orb_cmp_view"][0]
+            cmp_ctrl.set_value("Retest wait window").run()
+            self.assertEqual(list(at_orb.exception), [])
+            self.assertTrue(any("Retest_Window" in df.value.columns for df in at_orb.dataframe))
+
+            # Switch back to Breakout, test presets & customize 15m <= Breakout, then Save to Portfolio
+            mech_ctrl = [c for c in at_orb.button_group if getattr(c, "key", "") == "orb_lab_mech"][0]
+            mech_ctrl.set_value("Breakout").run()
+            self.assertEqual(int(at_orb.metric[0].value.replace(",", "")), baseline_bo_trades)
+
+            at_orb.button(key="orb_lab_preset_unf").click().run()
+            self.assertEqual(list(at_orb.exception), [])
+            self.assertGreater(int(at_orb.metric[0].value.replace(",", "")), baseline_bo_trades)
+
+            at_orb.selectbox(key="orb_lab_or_mins").set_value(15)
+            at_orb.selectbox(key="orb_lab_range_op").set_value("At most (<=)")
+            at_orb.selectbox(key="orb_lab_cutoff").set_value("11:00 AM")
+            at_orb.text_input(key="orb_lab_name").set_value("Custom 15m BO")
+            at_orb.toggle(key="orb_ov_full").set_value(True).run()
             self.assertEqual(list(at_orb.exception), [])
             setup_tables = [df.value for df in at_orb.dataframe if list(df.value.columns[:2]) == ["Setup", "Trades"]]
             self.assertTrue(setup_tables)
             self.assertIn("15m Breakout", set(setup_tables[0]["Setup"]))
+            self.assertIn("Expectancy_%", set(setup_tables[0].columns))
 
-            # Trigger zero-trade state (> 9.9% Breakout only) and confirm all tabs render without KeyError
-            at_orb.multiselect(key="orb_setups").set_value(["Breakout"])
-            at_orb.selectbox(key="orb_bo_range_op").set_value("Greater than (>)")
-            at_orb.number_input(key="orb_bo_min_idx").set_value(9.9).run()
+            # Save custom strategy to Portfolio Basket
+            at_orb.button(key="orb_save_to_portfolio").click().run()
+            self.assertEqual(list(at_orb.exception), [])
+
+            # Trigger empty-trade state in Strategy Lab (> 9.9%) safely
+            at_orb.selectbox(key="orb_lab_range_op").set_value("Greater than (>)")
+            at_orb.number_input(key="orb_lab_thr_idx").set_value(9.9).run()
             self.assertEqual(list(at_orb.exception), [])
             self.assertEqual(int(at_orb.metric[0].value.replace(",", "")), 0)
+
+            # 2. Switch to Portfolio Builder -> combines starter 3 strategies + Custom 15m BO (> 1000 trades!)
+            mode_ctrl = [c for c in at_orb.button_group if getattr(c, "key", "") == "orb_workspace_mode"][0]
+            mode_ctrl.set_value("Portfolio Builder").run()
+            self.assertEqual(list(at_orb.exception), [])
+            port_trades_add = int(at_orb.metric[0].value.replace(",", ""))
+            self.assertGreater(port_trades_add, 1000)
+
+            scorecards = [df.value for df in at_orb.dataframe if "Strategy" in df.value.columns and "Standalone_Ret_%" in df.value.columns]
+            self.assertTrue(scorecards)
+            strat_names = set(scorecards[0]["Strategy"])
+            self.assertIn("Custom 15m BO", strat_names)
+            self.assertIn("Portfolio (Combined)", strat_names)
+
+            # Normalized 100% capital allocation keeps trade count while scaling return
+            alloc_ctrl = [c for c in at_orb.button_group if getattr(c, "key", "") == "orb_port_alloc"][0]
+            alloc_ctrl.set_value("Capital split (normalize to 100%)").run()
+            self.assertEqual(list(at_orb.exception), [])
+            self.assertEqual(int(at_orb.metric[0].value.replace(",", "")), port_trades_add)
+
+            # Edit custom strategy loads it back into Strategy Lab cleanly
+            at_orb.button(key="orb_pedit_custom_15m_bo").click().run()
+            self.assertEqual(list(at_orb.exception), [])
+            self.assertEqual(at_orb.text_input(key="orb_lab_name").value, "Custom 15m BO")
+
+            # Switch back and Clear portfolio -> empty portfolio handled with zero exceptions
+            mode_ctrl = [c for c in at_orb.button_group if getattr(c, "key", "") == "orb_workspace_mode"][0]
+            mode_ctrl.set_value("Portfolio Builder").run()
+            at_orb.button(key="orb_port_clear").click().run()
+            self.assertEqual(list(at_orb.exception), [])
 
 
 if __name__ == "__main__":

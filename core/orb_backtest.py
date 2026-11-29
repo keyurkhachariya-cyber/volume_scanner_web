@@ -39,8 +39,24 @@ SL_OPPOSITE_BOUNDARY = "opposite_boundary"
 SL_RANGE_MIDPOINT = "range_midpoint"
 SL_FIXED_PCT = "fixed_pct"
 
+ALLOC_ADDITIVE = "additive"
+ALLOC_NORMALIZED = "normalized"
+
 MARKET_OPEN_MIN = 9 * 60 + 15   # 09:15 (555)
 FIRST_HOUR_OPEN_MAX_MIN = 9 * 60 + 20
+
+
+@dataclass(frozen=True)
+class PortfolioEntry:
+    """One independently executed strategy run to weight and combine into a portfolio."""
+
+    strategy_id: str
+    label: str
+    symbol: str
+    trades_df: pd.DataFrame
+    session_dates: Tuple[date, ...] = ()
+    weight: float = 1.0
+    total_sessions: int = 0
 
 
 @dataclass(frozen=True)
@@ -434,6 +450,7 @@ def run_orb_backtest(
     )
     summary["raw_sessions"] = raw_count
     summary["eligible_sessions"] = len(prepared)
+    summary["session_dates"] = tuple(p[0] for p in prepared)
     return trades_df, summary
 
 
@@ -741,4 +758,268 @@ def compare_orb_variants(
         "cutoff_timings": pd.DataFrame(cutoff_rows),
         "or_durations": pd.DataFrame(or_rows),
         "retest_windows": pd.DataFrame(ret_rows),
+    }
+
+
+def _daily_portfolio_stats(
+    daily_ret: np.ndarray,
+    trade_ret: np.ndarray,
+    trade_pts: np.ndarray,
+    total_sessions: int,
+) -> Dict[str, Any]:
+    """Compute portfolio KPIs using trade-level win/PF and daily-compounded equity/DD/Sharpe."""
+    n = int(len(trade_ret))
+    if n == 0:
+        return _compute_group_stats(pd.DataFrame(), total_sessions)
+
+    wins = trade_ret > 0.0
+    losses = trade_ret < 0.0
+    win_rate = (float(wins.sum()) / n) * 100.0
+    gross_win = float(trade_ret[wins].sum()) if wins.any() else 0.0
+    gross_loss = float(abs(trade_ret[losses].sum())) if losses.any() else 0.0
+    pf = (gross_win / gross_loss) if gross_loss > 0 else (float("inf") if gross_win > 0 else 0.0)
+
+    d_arr = np.asarray(daily_ret, dtype=np.float64)
+    eq = np.cumprod(1.0 + d_arr / 100.0) if len(d_arr) else np.array([1.0], dtype=np.float64)
+    peaks = np.maximum.accumulate(np.concatenate(([1.0], eq)))[1:] if len(d_arr) else np.array([1.0], dtype=np.float64)
+    dd = ((eq - peaks) / peaks) * 100.0
+    max_dd = float(abs(dd.min())) if len(dd) else 0.0
+    comp_ret = (float(eq[-1]) - 1.0) * 100.0 if len(eq) else 0.0
+
+    # Pad Sharpe with zero-return evaluated sessions when total_sessions exceeds daily rows
+    if total_sessions > len(d_arr):
+        padded = np.zeros(total_sessions, dtype=np.float64)
+        padded[: len(d_arr)] = d_arr
+        sharpe_arr = padded
+    else:
+        sharpe_arr = d_arr
+    std_d = float(np.std(sharpe_arr, ddof=1)) if len(sharpe_arr) > 1 else 0.0
+    sharpe = (float(np.mean(sharpe_arr)) / std_d) * math.sqrt(252.0) if std_d > 0 else 0.0
+
+    return {
+        "Trades": n,
+        "Trigger_%": round((n / total_sessions) * 100.0, 1) if total_sessions > 0 else 0.0,
+        "Win_Rate_%": round(win_rate, 2),
+        "Profit_Factor": round(pf, 2) if math.isfinite(pf) else 99.99,
+        "Expectancy_%": round(float(np.mean(trade_ret)), 4),
+        "Total_Net_Pts": round(float(np.sum(trade_pts)), 2),
+        "Simple_Ret_%": round(float(np.sum(trade_ret)), 2),
+        "Compounded_Ret_%": round(comp_ret, 2),
+        "Max_DD_%": round(max_dd, 2),
+        "Avg_Win_%": round(float(trade_ret[wins].mean()), 4) if wins.any() else 0.0,
+        "Avg_Loss_%": round(float(trade_ret[losses].mean()), 4) if losses.any() else 0.0,
+        "Best_%": round(float(np.max(trade_ret)), 2),
+        "Worst_%": round(float(np.min(trade_ret)), 2),
+        "Sharpe": round(sharpe, 2),
+    }
+
+
+def combine_strategy_runs(
+    entries: Tuple[PortfolioEntry, ...] | List[PortfolioEntry],
+    allocation_mode: str = ALLOC_ADDITIVE,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Combine independently executed ORB strategies into a weighted portfolio.
+    - allocation_mode == 'additive': uses each entry's weight as a direct multiplier (default 1.0x per strategy).
+    - allocation_mode == 'normalized': scales active weights to sum to 1.0 (100% total capital split).
+    Returns (combined_trades_df, portfolio_summary_dict).
+    """
+    active = [e for e in entries if float(e.weight) > 0.0]
+    if not active:
+        empty = pd.DataFrame()
+        return empty, {
+            "overall": _compute_group_stats(empty, 0),
+            "by_strategy": empty,
+            "by_dte": empty,
+            "by_year": empty,
+            "by_direction": empty,
+            "strategy_dte_matrix": empty,
+            "equity_curve": empty,
+            "drawdown_curve": empty,
+            "correlation_matrix": empty,
+            "eligible_sessions": 0,
+        }
+
+    raw_weight_sum = sum(float(e.weight) for e in active)
+    # Disambiguate duplicate labels if two entries happen to share the same name
+    used_labels: Dict[str, int] = {}
+    unique_labels: List[str] = []
+    for e in active:
+        cnt = used_labels.get(e.label, 0) + 1
+        used_labels[e.label] = cnt
+        unique_labels.append(e.label if cnt == 1 else f"{e.label} #{cnt}")
+
+    all_date_set: Set[date] = set()
+    max_sessions = 0
+    for e in active:
+        all_date_set.update(e.session_dates)
+        if e.trades_df is not None and not e.trades_df.empty:
+            all_date_set.update(e.trades_df["Date"].tolist())
+        sess_n = len(e.session_dates) if e.session_dates else int(e.total_sessions)
+        if sess_n > max_sessions:
+            max_sessions = sess_n
+
+    all_dates = sorted(all_date_set)
+    total_sessions = max(len(all_dates), max_sessions)
+
+    daily_cols: Dict[str, np.ndarray] = {}
+    tagged_frames: List[pd.DataFrame] = []
+    strategy_rows: List[Dict[str, Any]] = []
+    date_index = pd.Index(all_dates, name="Date") if all_dates else pd.Index([], name="Date")
+
+    for e, lbl in zip(active, unique_labels):
+        eff_w = (
+            (float(e.weight) / raw_weight_sum)
+            if (allocation_mode == ALLOC_NORMALIZED and raw_weight_sum > 0)
+            else float(e.weight)
+        )
+        tdf = e.trades_df.copy() if (e.trades_df is not None and not e.trades_df.empty) else pd.DataFrame()
+        n_sess_e = len(e.session_dates) if e.session_dates else (int(e.total_sessions) or total_sessions)
+
+        if not tdf.empty:
+            tdf["Strategy"] = lbl
+            tdf["Symbol"] = e.symbol
+            tdf["Weight"] = round(eff_w, 4)
+            tdf["Weighted_Net_Pct"] = (tdf["Net_Pct"].astype(float) * eff_w).round(4)
+            tdf["Weighted_Net_Pts"] = (tdf["Net_Points"].astype(float) * eff_w).round(2)
+            tagged_frames.append(tdf)
+
+            s_daily_series = tdf.groupby("Date", sort=True)["Weighted_Net_Pct"].sum()
+            aligned_daily = date_index.map(s_daily_series).fillna(0.0).to_numpy(dtype=np.float64)
+            w_stats = _daily_portfolio_stats(
+                aligned_daily,
+                tdf["Weighted_Net_Pct"].to_numpy(dtype=np.float64),
+                tdf["Weighted_Net_Pts"].to_numpy(dtype=np.float64),
+                total_sessions=n_sess_e,
+            )
+            raw_stats = _compute_group_stats(tdf, n_sess_e)
+        else:
+            aligned_daily = np.zeros(len(date_index), dtype=np.float64)
+            w_stats = _compute_group_stats(pd.DataFrame(), n_sess_e)
+            raw_stats = w_stats
+
+        daily_cols[lbl] = aligned_daily
+        strategy_rows.append(
+            {
+                "Strategy": lbl,
+                "Symbol": e.symbol,
+                "Weight": round(eff_w * 100.0, 1) if allocation_mode == ALLOC_NORMALIZED else round(eff_w, 2),
+                "Standalone_Ret_%": raw_stats["Compounded_Ret_%"],
+                **w_stats,
+            }
+        )
+
+    combined_trades = (
+        pd.concat(tagged_frames, ignore_index=True)
+        .sort_values(["Date", "Entry_Time", "Strategy"], kind="mergesort")
+        .reset_index(drop=True)
+        if tagged_frames
+        else pd.DataFrame()
+    )
+
+    if combined_trades.empty or not all_dates:
+        empty = pd.DataFrame()
+        return combined_trades, {
+            "overall": _compute_group_stats(empty, total_sessions),
+            "by_strategy": pd.DataFrame(strategy_rows),
+            "by_dte": empty,
+            "by_year": empty,
+            "by_direction": empty,
+            "strategy_dte_matrix": empty,
+            "equity_curve": empty,
+            "drawdown_curve": empty,
+            "correlation_matrix": empty,
+            "eligible_sessions": total_sessions,
+        }
+
+    daily_df = pd.DataFrame(daily_cols, index=date_index)
+    port_daily = daily_df.sum(axis=1).to_numpy(dtype=np.float64)
+    port_stats = _daily_portfolio_stats(
+        port_daily,
+        combined_trades["Weighted_Net_Pct"].to_numpy(dtype=np.float64),
+        combined_trades["Weighted_Net_Pts"].to_numpy(dtype=np.float64),
+        total_sessions=total_sessions,
+    )
+
+    strategy_rows.append(
+        {
+            "Strategy": "Portfolio (Combined)",
+            "Symbol": "ALL",
+            "Weight": 100.0 if allocation_mode == ALLOC_NORMALIZED else round(raw_weight_sum, 2),
+            "Standalone_Ret_%": port_stats["Compounded_Ret_%"],
+            **port_stats,
+        }
+    )
+
+    # Equity curve & drawdown across all dates
+    port_eq = (np.cumprod(1.0 + port_daily / 100.0) - 1.0) * 100.0
+    port_eq_mult = 1.0 + port_eq / 100.0
+    port_peaks = np.maximum.accumulate(np.concatenate(([1.0], port_eq_mult)))[1:]
+    port_dd = ((port_eq_mult - port_peaks) / port_peaks) * 100.0
+
+    eq_df = pd.DataFrame({"Date": all_dates, "Portfolio (Combined)": np.round(port_eq, 3)})
+    for lbl in unique_labels:
+        s_eq = (np.cumprod(1.0 + daily_cols[lbl] / 100.0) - 1.0) * 100.0
+        eq_df[lbl] = np.round(s_eq, 3)
+
+    dd_df = pd.DataFrame({"Date": all_dates, "Drawdown_%": np.round(port_dd, 3)})
+
+    # Daily return correlation matrix across active strategies
+    if len(unique_labels) >= 2 and len(daily_df) > 1:
+        corr_df = daily_df.corr().fillna(0.0).round(2)
+        for lbl in unique_labels:
+            corr_df.loc[lbl, lbl] = 1.0
+    elif len(unique_labels) == 1:
+        corr_df = pd.DataFrame([[1.0]], index=unique_labels, columns=unique_labels)
+    else:
+        corr_df = pd.DataFrame()
+
+    # DTE / Year / Direction breakdowns using daily-aggregated weighted returns
+    def _group_breakdown(group_col: str, keys: List[Any], label_fn=None) -> pd.DataFrame:
+        rows: List[Dict[str, Any]] = []
+        for k in keys:
+            sub = combined_trades[combined_trades[group_col] == k]
+            if sub.empty:
+                continue
+            d_ret = sub.groupby("Date", sort=True)["Weighted_Net_Pct"].sum().to_numpy(dtype=np.float64)
+            stats = _daily_portfolio_stats(
+                d_ret,
+                sub["Weighted_Net_Pct"].to_numpy(dtype=np.float64),
+                sub["Weighted_Net_Pts"].to_numpy(dtype=np.float64),
+                total_sessions=0,
+            )
+            row: Dict[str, Any] = {group_col: int(k) if group_col in ("DTE", "Year") else k}
+            if label_fn is not None:
+                row["Label"] = label_fn(k)
+            row.update(stats)
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+    by_dte = _group_breakdown(
+        "DTE",
+        sorted(combined_trades["DTE"].unique()),
+        label_fn=lambda d: "Expiry Day (0 DTE)" if int(d) == 0 else f"{int(d)} DTE",
+    )
+    by_year = _group_breakdown("Year", sorted(combined_trades["Year"].unique()))
+    by_dir = _group_breakdown("Direction", [d for d in ("Long", "Short") if d in set(combined_trades["Direction"])])
+
+    pivot = combined_trades.pivot_table(
+        index="Strategy",
+        columns="DTE",
+        values="Weighted_Net_Pct",
+        aggfunc="sum",
+        fill_value=0.0,
+    ).round(2)
+
+    return combined_trades, {
+        "overall": port_stats,
+        "by_strategy": pd.DataFrame(strategy_rows),
+        "by_dte": by_dte,
+        "by_year": by_year,
+        "by_direction": by_dir,
+        "strategy_dte_matrix": pivot,
+        "equity_curve": eq_df,
+        "drawdown_curve": dd_df,
+        "correlation_matrix": corr_df,
+        "eligible_sessions": total_sessions,
     }
