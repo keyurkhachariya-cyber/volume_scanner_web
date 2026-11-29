@@ -1,7 +1,7 @@
 """
 Core intraday relative-volume scanner:
 - Summarizes today's regular-hours volume, OHLC, VWAP, and 15m volume burst from NumPy arrays.
-- Orchestrates concurrent baseline + today data fetching via yahoo_client and baseline_cache.
+- Orchestrates concurrent baseline + today data fetching via MarketDataProvider and baseline_cache.
 - Aligns per-ticker lookup to previous trading day's volume till the same bar time and enriches with NSE OI.
 """
 
@@ -12,12 +12,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 import pandas as pd
 
-import baseline_cache
-from baseline_cache import BASELINE_FORMAT_VERSION, get_previous_day_data, prune_cache
-from holidays import get_previous_trading_day
-from oi import classify_oi_buildup, classify_trade_signal, get_oi_snapshot
-from utils import IST, ist_epoch_sec as _ist_epoch_sec, time_to_sec as _time_to_sec
-import yahoo_client
+import core.baseline_cache as baseline_cache
+from core.baseline_cache import BASELINE_FORMAT_VERSION, get_previous_day_data, prune_cache
+from core.holidays import get_holidays, get_previous_trading_day, is_market_open
+from core.oi import classify_oi_buildup, classify_trade_signal, get_oi_snapshot
+from providers import MarketDataProvider, YahooProvider
+from core.utils import IST, ist_epoch_sec as _ist_epoch_sec, time_to_sec as _time_to_sec
+import providers.yahoo.client as yahoo_client
 
 _MARKET_OPEN_SEC = 9 * 3600 + 15 * 60
 
@@ -171,6 +172,33 @@ def _summarize_today_arrays(
     return vol_today, last_price, day_open, day_high, day_low, last_bar_time, vwap, vol_burst_15m
 
 
+def resolve_scan_session(
+    now: Optional[datetime] = None,
+    holidays_set: Optional[Set[date]] = None,
+    market_open: Optional[bool] = None,
+) -> Tuple[date, date, time, bool]:
+    """
+    Resolve (target_day, prev_day, cutoff, is_last_session_replay).
+    - Open market (09:15-15:30) or post-close on a trading day (>15:30): scans today vs previous trading day.
+    - Holidays, weekends, or pre-open (<09:15 IST): replays the last completed trading session
+      against the trading day before it through 15:30 IST.
+    """
+    ref_now = datetime.now(IST) if now is None else now
+    hols = get_holidays(background_refresh=True) if holidays_set is None else holidays_set
+    is_open = is_market_open(ref_now, background_refresh=True) if market_open is None else bool(market_open)
+    today_d = ref_now.date()
+    is_trading_day = is_open or (today_d.weekday() < 5 and today_d not in hols)
+
+    if is_open or (is_trading_day and ref_now.time() >= time(9, 15)):
+        target_day = today_d
+        prev_day = get_previous_trading_day(target_day)
+        return target_day, prev_day, min(ref_now.time(), time(15, 30)), False
+
+    target_day = get_previous_trading_day(today_d)
+    prev_day = get_previous_trading_day(target_day)
+    return target_day, prev_day, time(15, 30), True
+
+
 def _prepare_fetch_plan(
     symbols: List[str],
     today: date,
@@ -178,6 +206,8 @@ def _prepare_fetch_plan(
     interval: str,
     max_workers: int,
     chunk_size: Optional[int],
+    provider: Optional[MarketDataProvider] = None,
+    is_replay: bool = False,
 ) -> Tuple[
     Dict[str, Any],
     List[str],
@@ -185,8 +215,9 @@ def _prepare_fetch_plan(
     List[Tuple[str, Optional[str]]],
     Dict[str, Tuple[Optional[str], Optional[str]]],
 ]:
-    """Load cached baselines and build coalesced fetch tasks for today (+ cold prev_day where supported)."""
-    cache_key = (prev_day, interval)
+    """Load cached baselines and build coalesced fetch tasks for target_day (+ cold prev_day where supported)."""
+    cache_namespace = getattr(provider, "cache_namespace", "") if provider is not None else ""
+    cache_key = baseline_cache.make_cache_key(prev_day, interval, cache_namespace)
     store = baseline_cache._get_or_load_store(cache_key, prev_day, interval)
     neg_set = baseline_cache._get_neg_cached(cache_key)
     known_set = set(store["symbols"]) | neg_set
@@ -194,17 +225,28 @@ def _prepare_fetch_plan(
     missing_set = set(missing)
 
     gap_days = (today - prev_day).days
-    can_coalesce_range = 0 < gap_days <= (6 if interval == "1m" else 55)
+    allow_coalesce = bool(getattr(provider, "supports_coalesced_range", True)) if provider is not None else True
+    allow_replay_coalesce = allow_coalesce or (
+        is_replay and provider is not None and getattr(provider, "supports_replay_coalesced_range", False) is True
+    )
+    can_coalesce_range = allow_replay_coalesce and 0 < gap_days <= (6 if interval == "1m" else 55)
 
     if missing and not can_coalesce_range:
         store = baseline_cache.get_previous_day_data(
-            symbols, prev_day, interval=interval, chunk_size=chunk_size, max_workers=max_workers
+            symbols,
+            prev_day,
+            interval=interval,
+            chunk_size=chunk_size,
+            max_workers=max_workers,
+            fetch_fn=provider.fetch_bars if provider is not None else None,
+            cache_namespace=cache_namespace,
         )
         missing_set = set()
         neg_set = baseline_cache._get_neg_cached(cache_key)
 
     skip_today_set = neg_set - set(store["symbol_to_idx"].keys())
     prev_day_str = prev_day.strftime("%Y-%m-%d")
+    today_str = today.strftime("%Y-%m-%d")
     tomorrow_str = (today + timedelta(days=1)).strftime("%Y-%m-%d")
     symbol_ranges: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
     symbol_periods: List[Tuple[str, Optional[str]]] = []
@@ -215,6 +257,9 @@ def _prepare_fetch_plan(
         if sym in missing_set and can_coalesce_range:
             symbol_periods.append((sym, None))
             symbol_ranges[sym] = (prev_day_str, tomorrow_str)
+        elif is_replay:
+            symbol_periods.append((sym, None))
+            symbol_ranges[sym] = (today_str, tomorrow_str)
         else:
             symbol_periods.append((sym, "1d"))
 
@@ -229,10 +274,12 @@ def _extract_and_commit_baselines(
     interval: str,
     max_workers: int,
     chunk_size: Optional[int],
+    provider: Optional[MarketDataProvider] = None,
 ) -> Dict[str, Any]:
     """Extract prev_day baselines from coalesced fetches (with bounded fallback) and commit to cache."""
     baseline_cache._prune_old_cache()
-    cache_key = (prev_day, interval)
+    cache_namespace = getattr(provider, "cache_namespace", "") if provider is not None else ""
+    cache_key = baseline_cache.make_cache_key(prev_day, interval, cache_namespace)
     new_entries: Dict[str, Optional[Dict[str, Any]]] = {}
     neg_syms: List[str] = []
     fallback_missing: List[str] = []
@@ -262,7 +309,8 @@ def _extract_and_commit_baselines(
     if fallback_missing:
         start_str = prev_day.strftime("%Y-%m-%d")
         end_str = (prev_day + timedelta(days=1)).strftime("%Y-%m-%d")
-        fb_arrays, fb_failed = yahoo_client._fetch_market_data(
+        fetcher = provider.fetch_bars if provider is not None else yahoo_client._fetch_market_data
+        fb_arrays, fb_failed = fetcher(
             ((sym, None) for sym in fallback_missing),
             interval=interval,
             max_workers=max_workers,
@@ -403,6 +451,9 @@ def run_scan(
     chunk_size: Optional[int] = None,
     prev_day: Optional[date] = None,
     include_oi: bool = False,
+    provider: Optional[MarketDataProvider] = None,
+    target_day: Optional[date] = None,
+    cutoff_time: Optional[time] = None,
 ) -> pd.DataFrame:
     """
     Run relative volume scan across symbols with bar-aligned baseline comparisons and optional NSE OI.
@@ -411,10 +462,16 @@ def run_scan(
     if not symbols:
         return pd.DataFrame()
 
+    active_provider: MarketDataProvider = provider if provider is not None else YahooProvider()
     now = datetime.now(IST)
-    cutoff = now.time()
+    if target_day is None and prev_day is None:
+        today, prev_day, default_cutoff, is_replay = resolve_scan_session(now)
+        cutoff = cutoff_time if cutoff_time is not None else default_cutoff
+    else:
+        today = target_day if target_day is not None else now.date()
+        is_replay = today < now.date()
+        cutoff = cutoff_time if cutoff_time is not None else (time(15, 30) if is_replay else now.time())
     cutoff_sec = _time_to_sec(cutoff)
-    today = now.date()
 
     oi_executor: Optional[ThreadPoolExecutor] = None
     oi_future = None
@@ -422,19 +479,48 @@ def run_scan(
         oi_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nse_oi_fetch")
         oi_future = oi_executor.submit(get_oi_snapshot)
 
+    live_summaries: Optional[Dict[str, Any]] = None
+    provider_meta: Dict[str, Any] = {
+        "provider": active_provider.provider_id,
+        "mode": "replay" if is_replay else "rest",
+    }
+    fetched_arrays: Dict[str, Dict[str, Optional[np.ndarray]]] = {}
+    failed_syms: Set[str] = set()
+
     try:
         if prev_day is None:
             prev_day = get_previous_trading_day(today)
         store, missing, missing_set, symbol_periods, symbol_ranges = _prepare_fetch_plan(
-            symbols, today, prev_day, interval, max_workers, chunk_size
+            symbols,
+            today,
+            prev_day,
+            interval,
+            max_workers,
+            chunk_size,
+            provider=active_provider,
+            is_replay=is_replay,
         )
-        fetched_arrays, failed_syms = yahoo_client._fetch_market_data(
-            symbol_periods,
-            interval=interval,
-            max_workers=max_workers,
-            chunk_size=chunk_size,
-            symbol_ranges=symbol_ranges if symbol_ranges else None,
-        )
+
+        # If provider serves live summaries (e.g. WebSocket feed), skip redundant full-bar downloads for today's live session
+        if not is_replay and not missing_set:
+            live_summaries, live_meta = active_provider.fetch_today_summaries(
+                symbols=symbols,
+                today=today,
+                cutoff=cutoff,
+                interval=interval,
+                max_workers=max_workers,
+            )
+            if isinstance(live_meta, dict):
+                provider_meta.update(live_meta)
+
+        if live_summaries is None:
+            fetched_arrays, failed_syms = active_provider.fetch_bars(
+                symbol_periods,
+                interval=interval,
+                max_workers=max_workers,
+                chunk_size=chunk_size,
+                symbol_ranges=symbol_ranges if symbol_ranges else None,
+            )
     except Exception:
         if oi_executor is not None:
             oi_executor.shutdown(wait=False)
@@ -442,8 +528,19 @@ def run_scan(
 
     if missing_set:
         store = _extract_and_commit_baselines(
-            missing, fetched_arrays, failed_syms, prev_day, interval, max_workers, chunk_size
+            missing,
+            fetched_arrays,
+            failed_syms,
+            prev_day,
+            interval,
+            max_workers,
+            chunk_size,
+            provider=active_provider,
         )
+
+    prov_err = active_provider.get_last_error()
+    if prov_err and not provider_meta.get("error"):
+        provider_meta["error"] = prov_err
 
     oi_snapshot: Dict[str, Any] = {}
     if oi_future is not None:
@@ -456,12 +553,21 @@ def run_scan(
                 oi_executor.shutdown(wait=False)
     oi_by_symbol: Dict[str, Dict[str, Optional[float]]] = oi_snapshot.get("by_symbol") or {}
 
+    def _attach_meta(df_target: pd.DataFrame) -> pd.DataFrame:
+        df_target.attrs["provider_meta"] = provider_meta
+        df_target.attrs["session_meta"] = {
+            "target_day": today.isoformat(),
+            "prev_day": prev_day.isoformat(),
+            "cutoff": cutoff.strftime("%H:%M"),
+            "is_replay": is_replay,
+        }
+        if include_oi:
+            df_target.attrs["oi_meta"] = {k: v for k, v in oi_snapshot.items() if k != "by_symbol"}
+        return df_target
+
     times_sec = store["times_sec"]
     if len(times_sec) == 0 or cutoff_sec < int(times_sec[0]):
-        empty_df = pd.DataFrame()
-        if include_oi:
-            empty_df.attrs["oi_meta"] = {k: v for k, v in oi_snapshot.items() if k != "by_symbol"}
-        return empty_df
+        return _attach_meta(pd.DataFrame())
 
     today_day_start_sec = _ist_epoch_sec(today, time(0, 0))
     today_cutoff_bound_sec = today_day_start_sec + cutoff_sec
@@ -477,24 +583,27 @@ def run_scan(
         col_idx = sym_to_idx.get(sym)
         if col_idx is None:
             continue
-        bundle = fetched_arrays.get(sym)
-        summary = (
-            _summarize_today_arrays(
-                bundle["ts_sec"],
-                bundle["open"],
-                bundle["high"],
-                bundle["low"],
-                bundle["close"],
-                bundle["volume"],
-                today,
-                cutoff,
-                today_day_start_sec,
-                today_cutoff_bound_sec,
-                bar_interval_sec,
+        if live_summaries is not None:
+            summary = live_summaries.get(sym)
+        else:
+            bundle = fetched_arrays.get(sym)
+            summary = (
+                _summarize_today_arrays(
+                    bundle["ts_sec"],
+                    bundle["open"],
+                    bundle["high"],
+                    bundle["low"],
+                    bundle["close"],
+                    bundle["volume"],
+                    today,
+                    cutoff,
+                    today_day_start_sec,
+                    today_cutoff_bound_sec,
+                    bar_interval_sec,
+                )
+                if bundle is not None
+                else None
             )
-            if bundle is not None
-            else None
-        )
         if summary is None:
             continue
 
@@ -517,13 +626,8 @@ def run_scan(
             results.append(row)
 
     if not results:
-        empty_df = pd.DataFrame()
-        if include_oi:
-            empty_df.attrs["oi_meta"] = {k: v for k, v in oi_snapshot.items() if k != "by_symbol"}
-        return empty_df
+        return _attach_meta(pd.DataFrame())
 
     df_out = pd.DataFrame(results)
     df_out = df_out.sort_values("Ratio", ascending=False).reset_index(drop=True)
-    if include_oi:
-        df_out.attrs["oi_meta"] = {k: v for k, v in oi_snapshot.items() if k != "by_symbol"}
-    return df_out
+    return _attach_meta(df_out)

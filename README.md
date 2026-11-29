@@ -2,11 +2,12 @@
 
 Compares **today's cumulative volume from 09:15 IST till now** with the **previous trading day's cumulative volume till the same clock time**, combined with **NSE F&O Open Interest buildup** and intraday momentum quality metrics.
 
-Built with Streamlit + `curl_cffi` HTTP/2 Yahoo Chart API (with `yfinance` fallback) + `orjson` + NumPy baseline caching.
+Built with Streamlit + pluggable market data providers (**Yahoo Finance** HTTP/2 + `yfinance` fallback, **Upstox API v3** REST + live `MarketDataStreamerV3` WebSocket, or **5paisa Xstream** V2 REST + live `MarketFeedV3` WebSocket) + `orjson` + NumPy baseline caching.
 
 ## Features
-- Official NSE F&O equity universe (~218 stocks) with one-click live NSE sync
-- 1-minute (or 5-minute) bars via multiplexed HTTP/2 `AsyncSession` fetching & compact `.cache/` v2 NumPy baselines
+- Pluggable data sources in the sidebar: **Yahoo Finance** (zero login), **Upstox v3** (OAuth daily token + **Live WSS**), or **5paisa Xstream** (TOTP/OAuth daily token + **Live WSS**)
+- Official NSE F&O equity universe (~218 stocks) with one-click live NSE sync and cached Upstox `NSE.json.gz` / 5paisa ScripMaster equity key mappings
+- 1-minute (or 5-minute) bars via multiplexed HTTP/2 `AsyncSession` fetching & isolated per-provider `.cache/` v2 NumPy baselines
 - Intraday momentum metrics: **15m Vol Burst**, **From Open %**, **VWAP Dist %**, and **Range Pos %**
 - Live NSE aggregate F&O Open Interest: **OI**, **OI Chg (Day)**, **OI Chg %**, and **OI Buildup** (`Long Buildup`, `Short Buildup`, `Short Covering`, `Long Unwinding`)
 - **🟢 Bullish / 🔴 Bearish** row highlighting, pinned **Signal** & **Symbol** columns, and 1-click header filter pills (`Ratio > 1.0×`, `OI Chg > +10%`, `|% Chg| > 1.5%`)
@@ -59,17 +60,21 @@ The app will open in your browser (usually `http://localhost:8501`).
 python -m unittest discover -s tests -v
 ```
 
+### Using Upstox v3 or 5paisa Xstream (Optional Live WSS)
+- **Upstox v3:** Switch **Data Source** to **Upstox v3**, paste today's **Access Token** (or use **Daily Login Helper (OAuth Code)** / `st.secrets["upstox"]`), and leave **Stream Live WSS (`MarketDataStreamerV3`)** checked.
+- **5paisa Xstream:** Switch **Data Source** to **5paisa Xstream**, paste today's JWT **Access Token** + **Client Code** (or use **Daily Login Helper (TOTP / OAuth)** for one-click TOTP+PIN headless login / `st.secrets["fivepaisa"]`), and leave **Stream Live WSS (`MarketFeedV3`)** checked.
+
 ## Project Structure
-- `app.py` — Streamlit UI layout, sidebar controls, and auto-refresh fragment
-- `table_config.py` — Column schemas, labels, sort options, pinned columns, and column guide
-- `screener_filters.py` — Pure filtering, sorting, row styling, and auto-refresh schedule logic
-- `scanner.py` — Intraday bar summarization (`VWAP`, `Vol_Burst_15m`) and scan orchestration
-- `baseline_cache.py` — Vectorized v2 NumPy previous-day volume matrix and `.cache/` persistence
-- `yahoo_client.py` — Async HTTP/2 Yahoo Chart API client and `yfinance` thread-pool fallback
-- `oi.py` — Rate-limited NSE aggregate F&O Open Interest fetcher and Signal/Buildup classifiers
-- `holidays.py` — Live NSE holiday sync (`.cache/nse_holidays.json`) and empirical `^NSEI` session detection
-- `universe.py` — NSE F&O underlying symbol list with live sync and built-in fallback
-- `utils.py` — Shared IST timezone, `orjson` JSON decoding, date parsing, and NSE session helpers
+- `app.py` — Streamlit web entrypoint (`streamlit run app.py`)
+- `core/` — Core scanner engine (`scanner.py`, `baseline_cache.py`, `holidays.py`, `oi.py`, `universe.py`, `utils.py`)
+- `ui/` — UI column schemas, filters, sorting, row styling, and broker auth helpers (`table_config.py`, `screener_filters.py`, `auth_helpers.py`)
+- `providers/` — Pluggable `MarketDataProvider` adapters organized by vendor:
+  - `base.py` — `MarketDataProvider` protocol & shared type aliases
+  - `common/` — Shared persistent HTTP/2 runtime (`http_runtime.py`) & live stream state (`stream_base.py`)
+  - `yahoo/` — HTTP/2 Yahoo Chart client (`client.py`) & zero-login `YahooProvider` (`provider.py`)
+  - `upstox/` — `UpstoxProvider` v3 REST/Batch Quote (`provider.py`), `MarketDataStreamerV3` (`stream.py`), & `NSE.json.gz` resolver (`instruments.py`)
+  - `fivepaisa/` — `FivePaisaProvider` TOTP/OAuth & V2 REST (`provider.py`), `MarketFeedV3` (`stream.py`), & ScripMaster resolver (`instruments.py`)
+- `docs/` — Deployment & cloud hosting guides (`ORACLE_CLOUD_SETUP.md`)
 - `tests/` — Unit and Streamlit `AppTest` UI tests
 
 ## Notes & Limitations

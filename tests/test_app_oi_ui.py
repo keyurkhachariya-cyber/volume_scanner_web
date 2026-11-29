@@ -1,5 +1,10 @@
+import base64
+from datetime import date
+import json
 import os
+from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -8,8 +13,8 @@ from streamlit.testing.v1 import AppTest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-import scanner
-import universe
+import core.scanner as scanner
+import core.universe as universe
 
 
 def _build_sample_df(include_buildup: bool = True) -> pd.DataFrame:
@@ -227,14 +232,14 @@ class AppOiUiTest(unittest.TestCase):
                     "OI_Buildup",
                 ],
             )
-            import table_config
+            import ui.table_config as table_config
 
-            for hidden_col in ("Vol_Today", "Vol_Prev_Same_Time", "OI", "OI_Chg", "Last_Bar_Time"):
+            for hidden_col in ("Vol_Today", "Vol_Prev_Same_Time", "OI", "OI_Chg", "Last_Bar_Time", "Chart"):
                 self.assertNotIn(hidden_col, rendered_df.columns)
                 self.assertIn(hidden_col, table_config.ALL_COLUMNS)
             for removed_col in ("OI_Prev", "VWAP", "Prev_Close", "Day_Open", "Day_High", "Day_Low", "Vol_Diff", "Prev_Full_Vol"):
                 self.assertNotIn(removed_col, table_config.ALL_COLUMNS)
-            self.assertEqual(len(table_config.ALL_COLUMNS), 19)
+            self.assertEqual(len(table_config.ALL_COLUMNS), 20)
             self.assertEqual(list(rendered_df["Symbol"]), ["HDFCBANK", "NONFNO", "RELIANCE", "INFY", "TCS", "SBIN"])
             self.assertTrue(any("🟢 Bullish" in m.value and "**1**" in m.value for m in at.markdown))
 
@@ -252,11 +257,12 @@ class AppOiUiTest(unittest.TestCase):
             self.assertEqual(list(at.dataframe[0].value["Symbol"])[:2], ["RELIANCE", "SBIN"])
 
             # Quick-toggle segmented_control to 🔴 Bearish -> only SBIN and status count stays synced
-            at.segmented_control[0].set_value("🔴 Bearish").run()
+            sig_pills = [c for c in at.segmented_control if c.label == "Quick Signal Filter"][0]
+            sig_pills.set_value("🔴 Bearish").run()
             self.assertEqual(mock_scan.call_count, 1)
             self.assertEqual(list(at.dataframe[0].value["Symbol"]), ["SBIN"])
             self.assertTrue(any("Showing **1** 🔴 Bearish of **6** matching" in s.value for s in at.success))
-            at.segmented_control[0].set_value("All").run()
+            [c for c in at.segmented_control if c.label == "Quick Signal Filter"][0].set_value("All").run()
 
             # Sort by largest |OI Chg %| Day moves -> HDFCBANK (-25%) then RELIANCE (+20%) then SBIN (+14%)
             sort_sb = [s for s in at.selectbox if s.label == "Sort results by"][0]
@@ -289,8 +295,8 @@ class AppOiUiTest(unittest.TestCase):
             self.assertFalse(any(n.label == "Min OI Chg % (Day)" for n in at.number_input))
 
     def test_momentum_filter_allows_flat_prev_close_with_intraday_recovery(self):
-        from screener_filters import filter_and_sort_results
-        from table_config import SORT_OPTIONS
+        from ui.screener_filters import filter_and_sort_results
+        from ui.table_config import SORT_OPTIONS
 
         df = pd.DataFrame(
             [
@@ -343,15 +349,382 @@ class AppOiUiTest(unittest.TestCase):
             at.run()
             [b for b in at.button if "Scan Now" in b.label][0].click().run()
             self.assertIn("Signal", at.dataframe[0].value.columns)
-            at.segmented_control[0].set_value("🟢 Bullish").run()
+            [c for c in at.segmented_control if c.label == "Quick Signal Filter"][0].set_value("🟢 Bullish").run()
             self.assertEqual(list(at.dataframe[0].value["Symbol"]), ["RELIANCE"])
-            at.segmented_control[0].set_value("All").run()
+            [c for c in at.segmented_control if c.label == "Quick Signal Filter"][0].set_value("All").run()
             sort_sb = [s for s in at.selectbox if s.label == "Sort results by"][0]
             sort_sb.set_value("OI Chg Lots Day (High → Low)").run()
             self.assertEqual(list(at.exception), [])
             buildup_ms = [m for m in at.multiselect if m.label == "OI Buildup (Price Δ vs OI Δ)"][0]
             buildup_ms.set_value(["Short Covering"]).run()
             self.assertEqual(list(at.dataframe[0].value["Symbol"]), ["INFY"])
+
+    def test_upstox_and_fivepaisa_data_source_sidebar_controls(self):
+        at = AppTest.from_file(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"), default_timeout=15)
+        with patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")):
+            at.run()
+            src_ctrl = [c for c in at.segmented_control if c.label == "Data Source"][0]
+            src_ctrl.set_value("Upstox v3").run()
+            self.assertEqual(list(at.exception), [])
+            self.assertTrue(any(t.label == "Upstox Access Token (Daily)" for t in at.text_input))
+            self.assertTrue(any(c.label.startswith("Stream Live WSS") for c in at.checkbox))
+            self.assertFalse(any(s.label == "Parallel download threads" for s in at.slider))
+
+            src_ctrl = [c for c in at.segmented_control if c.label == "Data Source"][0]
+            src_ctrl.set_value("5paisa Xstream").run()
+            self.assertEqual(list(at.exception), [])
+            self.assertTrue(any(t.label == "5paisa Access Token (Daily)" for t in at.text_input))
+            self.assertTrue(any(t.label == "5paisa Client Code" for t in at.text_input))
+            self.assertTrue(any(c.label == "Stream Live WSS (MarketFeedV3)" for c in at.checkbox))
+            self.assertTrue(any(b.label == "Login via TOTP & Save Token" for b in at.button))
+
+    def test_empty_state_card_and_optional_chart_link_column(self):
+        sample_df = _build_sample_df(include_buildup=True)
+        at = AppTest.from_file(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"), default_timeout=15)
+        with (
+            patch.object(scanner, "run_scan", return_value=sample_df),
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+        ):
+            at.run()
+            self.assertTrue(any("Ready to scan" in m.value for m in at.markdown))
+            [b for b in at.button if "Scan Now" in b.label][0].click().run()
+            col_ms = [m for m in at.multiselect if m.label.startswith("Visible columns")][0]
+            col_ms.set_value(["Symbol", "Chart", "Range_Pos_Pct"]).run()
+            self.assertEqual(list(at.exception), [])
+            rendered = at.dataframe[0].value
+            self.assertEqual(list(rendered.columns), ["Symbol", "Chart", "Range_Pos_Pct"])
+            self.assertTrue(all(str(u).startswith("https://in.tradingview.com/chart/?symbol=NSE%3A") for u in rendered["Chart"]))
+
+    def test_auth_helpers_extract_oauth_param_and_jwt_status(self):
+        from ui.auth_helpers import extract_oauth_param, inspect_fivepaisa_jwt
+
+        self.assertEqual(
+            extract_oauth_param("https://my-app.streamlit.app/?code=AUTH123&state=xyz", ("code",)),
+            "AUTH123",
+        )
+        self.assertEqual(
+            extract_oauth_param("?requesttoken=REQ999&clientcode=500111", ("RequestToken", "requesttoken")),
+            "REQ999",
+        )
+        self.assertEqual(extract_oauth_param("  BARE_CODE  ", ("code",)), "BARE_CODE")
+
+        def _make_jwt(claims: dict) -> str:
+            hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode("ascii").rstrip("=")
+            body = base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).decode("ascii").rstrip("=")
+            return f"{hdr}.{body}.sig"
+
+        valid_jwt = _make_jwt({"ClientCode": "50011110", "exp": 2000000000})
+        valid_info = inspect_fivepaisa_jwt(valid_jwt, now_ts=1900000000.0)
+        self.assertTrue(valid_info["is_jwt"])
+        self.assertEqual(valid_info["client_code"], "50011110")
+        self.assertFalse(valid_info["is_expired"])
+        self.assertTrue(valid_info["exp_label"].endswith("IST"))
+
+        expired_info = inspect_fivepaisa_jwt(valid_jwt, now_ts=2100000000.0)
+        self.assertTrue(expired_info["is_expired"])
+
+        plain_info = inspect_fivepaisa_jwt("opaque-token")
+        self.assertFalse(plain_info["is_jwt"])
+        self.assertFalse(plain_info["is_expired"])
+        self.assertEqual(plain_info["client_code"], "")
+
+    def test_sidebar_token_url_paste_clear_jwt_expiry_and_query_params(self):
+        import providers
+
+        def _make_jwt(claims: dict) -> str:
+            hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode("ascii").rstrip("=")
+            body = base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).decode("ascii").rstrip("=")
+            return f"{hdr}.{body}.sig"
+
+        at = AppTest.from_file(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"), default_timeout=15)
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+            patch.object(providers, "exchange_upstox_auth_code", return_value=("UP_TOK_NEW", None)) as mock_exch,
+        ):
+            at.run()
+            [c for c in at.segmented_control if c.label == "Data Source"][0].set_value("Upstox v3").run()
+            self.assertTrue(any("Access token required" in c.value for c in at.caption))
+
+            [t for t in at.text_input if t.label == "API Key (client_id)"][0].set_value("CID1").run()
+            [t for t in at.text_input if t.label == "API Secret"][0].set_value("CSEC1").run()
+            [t for t in at.text_input if t.label == "2️⃣ Auth Code or Full Redirect URL"][0].set_value(
+                "http://localhost:8501/?code=AUTH_XYZ&state=ok"
+            ).run()
+            [b for b in at.button if b.label == "Exchange Code for Token"][0].click().run()
+
+            mock_exch.assert_called_once_with("AUTH_XYZ", "CID1", "CSEC1", "http://localhost:8501")
+            self.assertEqual(list(at.exception), [])
+            self.assertEqual(at.session_state.upstox_access_token, "UP_TOK_NEW")
+            self.assertEqual(
+                [t for t in at.text_input if t.label == "Upstox Access Token (Daily)"][0].value,
+                "UP_TOK_NEW",
+            )
+            self.assertTrue(any("Upstox token saved" in s.value for s in at.success))
+
+            # Clear button resets token cleanly without stale widget text
+            with patch.object(providers, "stop_upstox_stream"):
+                [b for b in at.button if b.label == "✕"][0].click().run()
+            self.assertEqual(at.session_state.upstox_access_token, "")
+            self.assertEqual(
+                [t for t in at.text_input if t.label == "Upstox Access Token (Daily)"][0].value,
+                "",
+            )
+
+            # Switch to 5paisa Xstream: test auto ClientCode extraction & expired JWT warning
+            [c for c in at.segmented_control if c.label == "Data Source"][0].set_value("5paisa Xstream").run()
+            valid_jwt = _make_jwt({"ClientCode": "55667788", "exp": 4102444800})
+            [t for t in at.text_input if t.label == "5paisa Access Token (Daily)"][0].set_value(valid_jwt).run()
+            self.assertEqual(
+                [t for t in at.text_input if t.label == "5paisa Client Code"][0].value,
+                "55667788",
+            )
+            self.assertTrue(any("JWT loaded · valid until" in c.value for c in at.caption))
+
+            expired_jwt = _make_jwt({"ClientCode": "55667788", "exp": 1700000000})
+            [t for t in at.text_input if t.label == "5paisa Access Token (Daily)"][0].set_value(expired_jwt).run()
+            self.assertTrue(any("5paisa JWT expired" in w.value for w in at.warning))
+
+        # Verify ?code=... OAuth callback query parameter auto-switches to Upstox v3 & captures code
+        at_qp = AppTest.from_file(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"), default_timeout=15)
+        at_qp.query_params["code"] = "AUTO_CODE_77"
+        with patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")):
+            at_qp.run()
+        self.assertEqual(list(at_qp.exception), [])
+        self.assertEqual(at_qp.session_state.data_source_choice, "Upstox v3")
+        self.assertEqual(
+            [t for t in at_qp.text_input if t.label == "2️⃣ Auth Code or Full Redirect URL"][0].value,
+            "AUTO_CODE_77",
+        )
+        self.assertNotIn("code", at_qp.query_params)
+
+    def test_cross_tab_oauth_state_handoff_and_local_token_persistence(self):
+        from urllib.parse import parse_qs, urlparse
+        import providers
+        import ui.auth_helpers as auth_helpers
+
+        # 1. Cross-tab OAuth state handoff WITHOUT st.secrets or local disk store
+        at_a = AppTest.from_file(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"), default_timeout=15)
+        with patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")):
+            at_a.run()
+            [c for c in at_a.segmented_control if c.label == "Data Source"][0].set_value("Upstox v3").run()
+            [t for t in at_a.text_input if t.label == "API Key (client_id)"][0].set_value("CID_TAB").run()
+            [t for t in at_a.text_input if t.label == "API Secret"][0].set_value("CSEC_TAB").run()
+
+            login_url = providers.build_upstox_login_url(
+                "CID_TAB",
+                "http://localhost:8501",
+                state=at_a.session_state._u_oauth_nonce,
+            )
+            state_nonce = parse_qs(urlparse(login_url).query)["state"][0]
+
+        at_b = AppTest.from_file(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"), default_timeout=15)
+        at_b.query_params["code"] = "REDIR_CODE_55"
+        at_b.query_params["state"] = state_nonce
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+            patch.object(providers, "exchange_upstox_auth_code", return_value=("TOK_CROSS_TAB", None)) as mock_exch,
+        ):
+            at_b.run()
+
+        mock_exch.assert_called_once_with("REDIR_CODE_55", "CID_TAB", "CSEC_TAB", "http://localhost:8501")
+        self.assertEqual(at_b.session_state.upstox_access_token, "TOK_CROSS_TAB")
+        self.assertIsNone(auth_helpers.pop_oauth_handoff(state_nonce))
+
+        # Original tab (at_a) automatically picks up TOK_CROSS_TAB via completed handoff nonce
+        with patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")):
+            at_a.run()
+        self.assertEqual(at_a.session_state.upstox_access_token, "TOK_CROSS_TAB")
+        self.assertEqual(
+            [t for t in at_a.text_input if t.label == "Upstox Access Token (Daily)"][0].value,
+            "TOK_CROSS_TAB",
+        )
+        self.assertTrue(any("synced automatically" in s.value for s in at_a.success))
+        self.assertIsNone(auth_helpers.pop_completed_oauth_token(state_nonce))
+
+        # 2. Local token/key store preserves today's token, expires yesterday's token, and checks localhost host
+        self.assertTrue(auth_helpers.is_local_host_request({"Host": "localhost:8501"}))
+        self.assertTrue(auth_helpers.is_local_host_request({"Host": "127.0.0.1:8501"}))
+        self.assertFalse(auth_helpers.is_local_host_request({"Host": "myscanner.streamlit.app"}))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok_file = Path(tmpdir) / "broker_tokens.json"
+            with patch.object(auth_helpers, "LOCAL_TOKENS_FILE", tok_file):
+                today_d = date(2026, 11, 28)
+                yesterday_d = date(2026, 11, 27)
+                auth_helpers.save_local_broker_auth(
+                    "upstox",
+                    {"access_token": "TOK_TODAY", "client_id": "CID_L", "client_secret": "CSEC_L"},
+                    today=today_d,
+                )
+                loaded_today = auth_helpers.load_local_broker_auth("upstox", today=today_d)
+                self.assertEqual(loaded_today["access_token"], "TOK_TODAY")
+                self.assertEqual(loaded_today["client_id"], "CID_L")
+
+                # Expired relative to next day -> access_token cleared while API keys stay saved
+                loaded_tomorrow = auth_helpers.load_local_broker_auth("upstox", today=date(2026, 11, 29))
+                self.assertEqual(loaded_tomorrow["access_token"], "")
+                self.assertEqual(loaded_tomorrow["client_id"], "CID_L")
+
+                auth_helpers.save_local_broker_auth("upstox", {}, clear_token=True, today=yesterday_d)
+                cleared = auth_helpers.load_local_broker_auth("upstox", today=today_d)
+                self.assertEqual(cleared["access_token"], "")
+                self.assertEqual(cleared["client_id"], "CID_L")
+
+    def test_detect_default_redirect_uri_and_secrets_override_in_session(self):
+        import streamlit as st
+        import ui.auth_helpers as auth_helpers
+
+        self.assertEqual(
+            auth_helpers.detect_default_redirect_uri("https://fno-vol.streamlit.app/?code=123", {}),
+            "https://fno-vol.streamlit.app",
+        )
+        self.assertEqual(
+            auth_helpers.detect_default_redirect_uri("https://fno-vol.streamlit.app/", {}),
+            "https://fno-vol.streamlit.app",
+        )
+        self.assertEqual(
+            auth_helpers.detect_default_redirect_uri(None, {"Host": "fno-vol.streamlit.app", "X-Forwarded-Proto": "https"}),
+            "https://fno-vol.streamlit.app",
+        )
+        self.assertEqual(
+            auth_helpers.detect_default_redirect_uri(None, {"Host": "localhost:8501"}),
+            "http://localhost:8501",
+        )
+        self.assertEqual(auth_helpers.detect_default_redirect_uri(None, {}), "http://localhost:8501")
+
+        # Hosted app URL auto-populates Redirect URI and updated st.secrets overrides stale session default
+        at = AppTest.from_file(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"), default_timeout=15)
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+            patch.object(type(st.context), "url", new="https://hosted-scanner.streamlit.app/"),
+        ):
+            at.run()
+            [c for c in at.segmented_control if c.label == "Data Source"][0].set_value("Upstox v3").run()
+            self.assertEqual(
+                [t for t in at.text_input if t.label == "Redirect URI"][0].value,
+                "https://hosted-scanner.streamlit.app",
+            )
+            at.secrets["upstox"] = {
+                "client_id": "CID_CLOUD",
+                "client_secret": "CSEC_CLOUD",
+                "redirect_uri": "https://custom-cloud.streamlit.app",
+            }
+            at.run()
+            self.assertEqual(at.session_state._u_redirect_uri, "https://custom-cloud.streamlit.app")
+            self.assertTrue(
+                any("https://custom-cloud.streamlit.app" in c.value for c in at.caption)
+            )
+            html_links = at.get("html")
+            self.assertTrue(html_links)
+            body = html_links[0].body
+            self.assertIn('id="upstox_same_tab_login"', body)
+            self.assertIn("https%3A%2F%2Fcustom-cloud.streamlit.app", body)
+            self.assertIn('setAttribute("target", "_top")', body)
+
+    def test_memoized_filter_and_csv_on_pure_ui_reruns(self):
+        import ui.screener_filters as screener_filters
+
+        sample_df = _build_sample_df(include_buildup=True)
+        at = AppTest.from_file(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"), default_timeout=15)
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS", "HDFCBANK.NS"], "Mock")),
+            patch.object(scanner, "run_scan", return_value=sample_df),
+            patch.object(
+                screener_filters,
+                "filter_and_sort_results",
+                wraps=screener_filters.filter_and_sort_results,
+            ) as mock_filter,
+        ):
+            at.run()
+            [b for b in at.button if "Scan Now" in b.label][0].click().run()
+            calls_after_scan = mock_filter.call_count
+            self.assertGreaterEqual(calls_after_scan, 1)
+
+            # Toggling signal pills or visible columns reuses memoized filter result without recomputing
+            [c for c in at.segmented_control if c.label == "Quick Signal Filter"][0].set_value("🔴 Bearish").run()
+            [m for m in at.multiselect if m.label.startswith("Visible columns")][0].set_value(["Symbol", "Ratio"]).run()
+            self.assertEqual(mock_filter.call_count, calls_after_scan)
+            self.assertEqual(list(at.dataframe[0].value.columns), ["Symbol", "Ratio"])
+
+    def test_fivepaisa_user_key_wired_to_provider_in_app(self):
+        sample_df = _build_sample_df(include_buildup=True)
+        captured = {}
+
+        def _fake_run_scan(*args, **kwargs):
+            captured["provider"] = kwargs.get("provider")
+            return sample_df
+
+        at = AppTest.from_file(os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"), default_timeout=15)
+        at.secrets["fivepaisa"] = {
+            "user_key": "UKEY_SECRET_5P",
+            "encryption_key": "EKEY_5P",
+            "user_id": "UID_5P",
+            "client_code": "50011110",
+        }
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+            patch.object(scanner, "run_scan", side_effect=_fake_run_scan),
+        ):
+            at.run()
+            [c for c in at.segmented_control if c.label == "Data Source"][0].set_value("5paisa Xstream").run()
+            [t for t in at.text_input if t.label == "5paisa Access Token (Daily)"][0].set_value("JWT_TOK_5P").run()
+            [b for b in at.button if "Scan Now" in b.label][0].click().run()
+
+        self.assertEqual(list(at.exception), [])
+        prov = captured.get("provider")
+        self.assertIsNotNone(prov)
+        self.assertEqual(prov.user_key, "UKEY_SECRET_5P")
+        self.assertEqual(prov.client_code, "50011110")
+
+    def test_holiday_weekend_auto_replay_ui_banner_and_run_scan_args(self):
+        from datetime import time
+
+        sample_df = _build_sample_df(include_buildup=True)
+        captured = {}
+
+        def _fake_run_scan(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = dict(kwargs)
+            df = sample_df.copy()
+            df.attrs["session_meta"] = {
+                "target_day": "2026-11-27",
+                "prev_day": "2026-11-26",
+                "cutoff": "15:30",
+                "is_replay": True,
+            }
+            df.attrs["provider_meta"] = {"provider": "yahoo", "mode": "replay"}
+            return df
+
+        at = AppTest.from_file("app.py", default_timeout=20)
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS", "HDFCBANK.NS"], "Mock")),
+            patch.object(
+                scanner,
+                "resolve_scan_session",
+                return_value=(date(2026, 11, 27), date(2026, 11, 26), time(15, 30), True),
+            ),
+            patch.object(scanner, "run_scan", side_effect=_fake_run_scan),
+        ):
+            at.run()
+            if "kwargs" not in captured:
+                [b for b in at.button if "Scan Now" in b.label][0].click().run()
+
+        self.assertEqual(list(at.exception), [])
+        kwargs = captured.get("kwargs", {})
+        self.assertEqual(kwargs.get("target_day"), date(2026, 11, 27))
+        self.assertEqual(kwargs.get("prev_day"), date(2026, 11, 26))
+        self.assertEqual(kwargs.get("cutoff_time"), time(15, 30))
+
+        metric_pairs = {m.label: m.value for m in at.metric}
+        self.assertIn("Last Session (vs Baseline)", metric_pairs)
+        self.assertEqual(metric_pairs["Last Session (vs Baseline)"], "27-Nov vs 26-Nov")
+
+        success_msgs = " ".join(s.value for s in at.success)
+        caption_msgs = " ".join(c.value for c in at.caption)
+        self.assertIn("Last Session", success_msgs)
+        self.assertIn("2026-11-27", success_msgs)
+        self.assertIn("2026-11-26", success_msgs)
+        self.assertTrue(len(caption_msgs) > 0)
 
 
 if __name__ == "__main__":

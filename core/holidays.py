@@ -7,14 +7,13 @@ Combines:
 
 from datetime import datetime, timedelta, date
 import json
-from pathlib import Path
 import threading
 import time as pytime
 from typing import Any, Dict, Optional, Set, Tuple
 
-from utils import IST, decode_json_response, fetch_nse_json, parse_nse_date as _parse_nse_date
+from core.utils import CACHE_DIR, IST, decode_json_response, fetch_nse_json, parse_nse_date as _parse_nse_date
 
-CACHE_FILE = Path(__file__).parent / ".cache" / "nse_holidays.json"
+CACHE_FILE = CACHE_DIR / "nse_holidays.json"
 
 # Built-in fallback NSE holidays 2025-2026
 HOLIDAYS: Set[date] = {
@@ -393,3 +392,18 @@ def is_market_open(now: datetime | None = None, background_refresh: bool = False
     t = now.time()
     return (t >= datetime.strptime("09:15", "%H:%M").time() and
             t <= datetime.strptime("15:30", "%H:%M").time())
+
+
+def is_wss_active_window(now: datetime | None = None, background_refresh: bool = False) -> bool:
+    """
+    Check whether live WebSocket streams should stay connected:
+    Mon-Fri (excluding NSE holidays), 09:05 - 15:35 IST (5m grace after 15:30 close).
+    """
+    if now is None:
+        now = datetime.now(IST)
+    holidays = get_holidays(background_refresh=background_refresh)
+    if now.weekday() >= 5 or now.date() in holidays:
+        return False
+    t = now.time()
+    return (t >= datetime.strptime("09:05", "%H:%M").time() and
+            t <= datetime.strptime("15:35", "%H:%M").time())
