@@ -422,6 +422,21 @@ class BaseMarketStream:
                 "error": self._last_error,
             }
 
+    def get_live_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Return latest in-memory quote snapshot for `symbol` (supports 0-volume indices too)."""
+        with self._state_lock:
+            state = self._quotes_by_sym.get(symbol)
+            if not state or state.get("ltp") is None:
+                return None
+            return {
+                "ltp": state.get("ltp"),
+                "day_open": state.get("day_open"),
+                "day_high": state.get("day_high"),
+                "day_low": state.get("day_low"),
+                "feed_date": state.get("feed_date"),
+                "tick_sec": state.get("last_ts_sec"),
+            }
+
     def get_today_summaries(
         self,
         symbols: Iterable[str],

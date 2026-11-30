@@ -7,13 +7,14 @@ and combine them in Portfolio Builder with additive or normalized capital alloca
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from pathlib import Path
 import re
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from core.holidays import IST, get_holidays
+from core.holidays import IST, get_holidays, is_market_open
 from core.orb_backtest import (
     ALLOC_ADDITIVE,
     ALLOC_NORMALIZED,
@@ -32,12 +33,25 @@ from core.orb_backtest import (
     combine_strategy_runs,
     compare_orb_variants,
     run_orb_backtest,
+    summarize_orb_trades,
 )
 from core.orb_data import (
     NIFTY_SYMBOL,
     UPSTOX_MIN_1M_DATE,
     load_symbol_1m_dataset,
     read_uploaded_ohlcv_bytes,
+)
+from core.orb_forward import (
+    DEFAULT_FORWARD_DIR,
+    EVENTS_FILENAME,
+    TRADES_FILENAME,
+    clear_forward_logs,
+    default_nifty_forward_recipes,
+    evaluate_and_record_forward_session,
+    import_forward_logs,
+    load_forward_events,
+    load_forward_trades,
+    save_forward_config,
 )
 
 _CUTOFF_OPTIONS: dict[str, int | None] = {
@@ -329,6 +343,10 @@ def _init_all_defaults(today_ist: date, default_stock_start: date, stock_options
         "orb_lab_thr_stk": 1.2,
         "orb_lab_name": _suggest_strategy_name(NIFTY_SYMBOL, "Breakout", 60, RANGE_GT, 0.5),
         "orb_port_alloc": "Additive (each strategy 1x)",
+        "orb_fwd_scope": "Active Portfolio Strategies",
+        "orb_fwd_auto": False,
+        "orb_fwd_interval_sec": 30,
+        "orb_fwd_target_date": today_ist,
     }
     for k, v in defaults.items():
         st.session_state.setdefault(k, v)
@@ -462,6 +480,62 @@ def _reset_video_portfolio(today_ist: date) -> None:
 
 def _clear_portfolio() -> None:
     st.session_state["orb_portfolio"] = []
+
+
+def _build_lab_recipe_from_state(
+    selected_symbol: str,
+    is_nifty_mode: bool,
+    sfx: str,
+    start_date: date,
+    end_date: date,
+    allow_dirs: list[str] | tuple[str, ...],
+    sl_mode: str,
+    fixed_sl_pct: float,
+    exit_minute: int,
+    cost_bps: float,
+    exclude_dtes: list[int] | tuple[int, ...],
+) -> dict:
+    """Build a canonical ORB recipe dict directly from current sidebar + Strategy Lab session state."""
+    mech_label = str(st.session_state.get("orb_lab_mech") or "Breakout")
+    mech_code = _MECH_LABELS.get(mech_label, MECH_BREAKOUT)
+    or_mins = int(st.session_state.get("orb_lab_or_mins") or 60)
+    op_label = str(st.session_state.get("orb_lab_range_op") or "Greater than (>)")
+    op_code = _RANGE_OP_LABELS.get(op_label, RANGE_GT)
+    default_thr = 0.5 if is_nifty_mode else 1.2
+    thr_val = float(st.session_state.get(f"orb_lab_thr_{sfx}", default_thr))
+    cutoff_lbl = str(st.session_state.get("orb_lab_cutoff") or "12:00 PM")
+    retest_win = int(st.session_state.get("orb_lab_retest_win") or 60)
+    strategy_label = str(st.session_state.get("orb_lab_name") or "").strip()
+
+    spec = SetupSpec(
+        name=f"{or_mins}m {mech_label}",
+        mechanism=mech_code,
+        or_minutes=or_mins,
+        range_op=op_code,
+        range_threshold_pct=thr_val,
+        cutoff_minute=_CUTOFF_OPTIONS.get(cutoff_lbl, 12 * 60),
+        retest_window_mins=retest_win,
+    )
+    effective_label = strategy_label or _suggest_strategy_name(
+        selected_symbol, mech_label, or_mins, op_code, thr_val
+    )
+    return {
+        "id": _slug_id(effective_label),
+        "label": effective_label,
+        "include": True,
+        "weight": 1.0,
+        "symbol": selected_symbol,
+        "is_nifty": is_nifty_mode,
+        "start_iso": start_date.isoformat(),
+        "end_iso": end_date.isoformat(),
+        "spec": spec,
+        "exit_minute": int(exit_minute),
+        "sl_mode": sl_mode,
+        "fixed_sl_pct": float(fixed_sl_pct),
+        "cost_bps": float(cost_bps),
+        "allow_directions": tuple(allow_dirs) if allow_dirs else ("Long", "Short"),
+        "exclude_dtes": tuple(sorted(exclude_dtes)),
+    }
 
 
 def _format_regime_insight(reg_df: pd.DataFrame, thr: float) -> str:
@@ -608,19 +682,19 @@ if toast_msg:
 
 st.title(":material/analytics: ORB strategy backtester")
 st.caption(
-    "Build and test **one decoupled ORB strategy at a time** in Strategy Lab, save your favorites, "
-    "and combine them in Portfolio Builder to evaluate combined returns, drawdown, and correlation."
+    "Build and test **one decoupled ORB strategy at a time** in Strategy Lab, combine strategies in Portfolio Builder, "
+    "or **Forward Test (Paper)** live sessions by logging triggered entries and exits directly to CSV without placing orders."
 )
 
 portfolio_recipes: list[dict] = list(st.session_state.get("orb_portfolio") or [])
 active_recipe_count = sum(1 for r in portfolio_recipes if r.get("include", True))
 
-nav_l, nav_r = st.columns([2.2, 1.0], vertical_alignment="center")
+nav_l, nav_r = st.columns([2.4, 0.9], vertical_alignment="center")
 with nav_l:
     workspace_mode = (
         st.segmented_control(
             "Workspace mode",
-            options=["Strategy Lab (Single)", "Portfolio Builder"],
+            options=["Strategy Lab (Single)", "Portfolio Builder", "Forward Test (Paper)"],
             selection_mode="single",
             label_visibility="collapsed",
             key="orb_workspace_mode",
@@ -1256,7 +1330,7 @@ if workspace_mode == "Strategy Lab (Single)":
 # ===========================================================================
 # MODE 2: PORTFOLIO BUILDER (COMBINE SAVED DECOUPLED STRATEGIES)
 # ===========================================================================
-else:
+elif workspace_mode == "Portfolio Builder":
     with st.container(border=True):
         pb_hdr_l, pb_hdr_r = st.columns([1.4, 1.6], vertical_alignment="center")
         with pb_hdr_l:
@@ -1661,3 +1735,421 @@ else:
                 height=440,
                 key="orb_port_log_table",
             )
+
+
+# ===========================================================================
+# MODE 3: FORWARD TEST (PAPER TRADING — DOCUMENT ENTRIES & EXITS TO FILE)
+# ===========================================================================
+else:
+    fwd_log_dir = Path(st.session_state.get("_orb_fwd_log_dir") or DEFAULT_FORWARD_DIR)
+    if st.session_state.get("orb_fwd_target_date") is None or st.session_state["orb_fwd_target_date"] > today_ist:
+        st.session_state["orb_fwd_target_date"] = today_ist
+
+    st.info(
+        "**Paper forward-test mode — zero broker orders are placed.** "
+        "Whenever an Entry or Exit (Stop Loss / EOD Close) triggers on a closed 1m candle, it is documented automatically to CSV files for later analysis.",
+        icon=":material/description:",
+    )
+
+    with st.container(border=True):
+        fc1, fc2, fc3 = st.columns([1.8, 1.3, 1.4], vertical_alignment="bottom")
+        with fc1:
+            fwd_scope = (
+                st.segmented_control(
+                    "Strategies to monitor",
+                    options=["Active Portfolio Strategies", "Current Strategy Lab Setup"],
+                    selection_mode="single",
+                    key="orb_fwd_scope",
+                )
+                or "Active Portfolio Strategies"
+            )
+        with fc2:
+            fwd_auto = st.toggle(
+                "Auto-monitor live (09:15–15:30 IST)",
+                key="orb_fwd_auto",
+                help="Polls completed 1m bars during NSE hours without flickering the page.",
+            )
+        with fc3:
+            with st.container(horizontal=True, vertical_alignment="bottom"):
+                fwd_interval_sec = int(
+                    st.selectbox(
+                        "Poll cadence",
+                        options=[15, 30, 60],
+                        format_func=lambda s: f"{s}s",
+                        disabled=(not fwd_auto),
+                        key="orb_fwd_interval_sec",
+                    )
+                )
+                check_now_clicked = st.button(
+                    "Check & Log Now",
+                    type="primary",
+                    icon=":material/play_arrow:",
+                    key="orb_fwd_check_now",
+                )
+
+        tool_l, tool_r = st.columns([2.4, 1.0], vertical_alignment="center")
+        with tool_l:
+            st.caption(
+                f"Journal files: `{fwd_log_dir / TRADES_FILENAME}` (trades) & `{fwd_log_dir / EVENTS_FILENAME}` (entry/exit events)"
+            )
+        with tool_r:
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                with st.popover("Session & Log Tools", icon=":material/folder_open:"):
+                    fwd_target_date = st.date_input(
+                        "Session date (IST)",
+                        min_value=today_ist - timedelta(days=7),
+                        max_value=today_ist,
+                        key="orb_fwd_target_date",
+                        help="Defaults to Today (IST). You can also select a recent session within 7 days to inspect/record missed triggers.",
+                    )
+                    st.divider()
+                    st.caption("Restore or merge backed-up CSV logs (useful on Streamlit Cloud):")
+                    up_tr = st.file_uploader(
+                        "Upload orb_forward_trades.csv",
+                        type=["csv"],
+                        key="orb_fwd_up_trades",
+                    )
+                    up_ev = st.file_uploader(
+                        "Upload orb_forward_events.csv",
+                        type=["csv"],
+                        key="orb_fwd_up_events",
+                    )
+                    if st.button(
+                        "Import CSV Backup",
+                        icon=":material/upload:",
+                        disabled=(up_tr is None and up_ev is None),
+                        key="orb_fwd_import_btn",
+                    ):
+                        n_t, n_e = import_forward_logs(
+                            trades_bytes=up_tr.getvalue() if up_tr is not None else None,
+                            events_bytes=up_ev.getvalue() if up_ev is not None else None,
+                            log_dir=fwd_log_dir,
+                        )
+                        st.session_state["_orb_toast_msg"] = f"Imported {n_t} trade(s) and {n_e} event(s) into forward logs."
+                        st.rerun()
+                    st.divider()
+                    cl_1, cl_2 = st.columns(2)
+                    with cl_1:
+                        if st.button("Clear date", icon=":material/event_busy:", key="orb_fwd_clear_day"):
+                            clear_forward_logs(log_dir=fwd_log_dir, date_filter=fwd_target_date)
+                            st.session_state["_orb_toast_msg"] = f"Cleared forward logs for {fwd_target_date.isoformat()}."
+                            st.rerun()
+                    with cl_2:
+                        if st.button("Clear all", icon=":material/delete_sweep:", key="orb_fwd_clear_all"):
+                            clear_forward_logs(log_dir=fwd_log_dir, date_filter=None)
+                            st.session_state["_orb_toast_msg"] = "Cleared all forward-test trade & event CSV logs."
+                            st.rerun()
+                    st.divider()
+                    st.caption("Headless background monitor (keeps logging even if browser closes):")
+                    st.code(".\\venv\\Scripts\\python.exe -m core.orb_forward --watch", language="bash")
+
+    if fwd_scope == "Current Strategy Lab Setup":
+        monitored_recipes = [
+            _build_lab_recipe_from_state(
+                selected_symbol=selected_symbol,
+                is_nifty_mode=is_nifty_mode,
+                sfx=sfx,
+                start_date=start_date,
+                end_date=end_date,
+                allow_dirs=allow_dirs,
+                sl_mode=sl_mode,
+                fixed_sl_pct=fixed_sl_pct,
+                exit_minute=exit_minute,
+                cost_bps=cost_bps,
+                exclude_dtes=exclude_dtes,
+            )
+        ]
+    else:
+        monitored_recipes = [r for r in portfolio_recipes if r.get("include", True)]
+
+    if not monitored_recipes:
+        st.warning("No active strategies selected for forward testing.")
+        if st.button("Load 3 NIFTY ORB defaults", icon=":material/library_add:", key="orb_fwd_load_def"):
+            _reset_video_portfolio(today_ist)
+            st.rerun()
+        st.stop()
+
+    fwd_target_date = st.session_state.get("orb_fwd_target_date") or today_ist
+    market_open_now = is_market_open(datetime.now(IST), background_refresh=True)
+    fwd_run_every = fwd_interval_sec if (fwd_auto and fwd_target_date == today_ist and market_open_now) else None
+
+    if fwd_auto and fwd_target_date == today_ist and not market_open_now:
+        st.caption(":material/schedule: NSE market is currently closed — live auto-polling will resume automatically during `09:15–15:30 IST` on trading days.")
+
+    try:
+        save_forward_config(monitored_recipes, log_dir=fwd_log_dir)
+    except Exception:
+        pass
+
+    @st.fragment(run_every=fwd_run_every)
+    def _render_forward_monitor() -> None:
+        bars_override = st.session_state.get("_orb_fwd_bars_override")
+        eval_as_of = st.session_state.get("_orb_fwd_as_of_override")
+
+        res = evaluate_and_record_forward_session(
+            recipes=monitored_recipes,
+            target_date=fwd_target_date,
+            as_of_ist=eval_as_of,
+            access_token=up_tok,
+            log_dir=fwd_log_dir,
+            holidays_set=holidays_set,
+            bars_by_symbol=bars_override,
+        )
+
+        for ev in res["newly_logged_entries"]:
+            st.toast(
+                f"PAPER ENTRY logged: {ev['Strategy']} {ev['Direction']} @ {ev['Price']:.2f} ({ev['Bar_Time']})",
+                icon=":material/login:",
+            )
+        for ev in res["newly_logged_exits"]:
+            st.toast(
+                f"PAPER EXIT logged: {ev['Strategy']} {ev['Reason']} @ {ev['Price']:.2f} ({ev['Net_Points']:+.2f} pts)",
+                icon=":material/logout:",
+            )
+
+        as_of_str = res["as_of_ist"].strftime("%d-%b %H:%M:%S IST")
+        sym_meta = res.get("symbol_meta") or {}
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.badge(
+                f"Session: {fwd_target_date.isoformat()}",
+                color="blue",
+                icon=":material/calendar_today:",
+            )
+            st.badge(
+                "Market OPEN" if res["market_open"] else "Market CLOSED",
+                color="green" if res["market_open"] else "gray",
+                icon=":material/sensors:" if res["market_open"] else ":material/bedtime:",
+            )
+            for sym_name, meta in sym_meta.items():
+                ltp_val = meta.get("live_ltp")
+                src_lbl = meta.get("data_source") or "Open API"
+                ltp_txt = f"{sym_name}: {ltp_val:,.2f} ({src_lbl})" if ltp_val is not None else f"{sym_name} ({src_lbl})"
+                st.badge(ltp_txt, color="violet", icon=":material/show_chart:")
+            st.badge(f"Checked {as_of_str}", color="gray", icon=":material/update:")
+
+        for sym_name, meta in sym_meta.items():
+            if meta.get("fallback_reason"):
+                st.caption(f":material/info: **{sym_name}** data fallback (`{meta.get('data_source')}`): {meta['fallback_reason']}")
+            if meta.get("error"):
+                st.warning(f"{sym_name} feed notice: {meta['error']}")
+
+        status_df = pd.DataFrame(res["statuses"])
+        with st.container(border=True):
+            st.subheader(f"Live strategy monitor ({len(monitored_recipes)} monitored)")
+            st.dataframe(
+                status_df[
+                    [
+                        "Strategy",
+                        "Symbol",
+                        "Setup",
+                        "State",
+                        "Direction",
+                        "DTE",
+                        "OR_Low",
+                        "OR_High",
+                        "OR_Pct",
+                        "Entry_Time",
+                        "Entry_Price",
+                        "SL_Level",
+                        "Exit_Time",
+                        "Exit_Price",
+                        "Points",
+                        "Detail",
+                    ]
+                ]
+                if not status_df.empty
+                else status_df,
+                column_config={
+                    "OR_Low": st.column_config.NumberColumn("OR Low", format="%.2f"),
+                    "OR_High": st.column_config.NumberColumn("OR High", format="%.2f"),
+                    "OR_Pct": st.column_config.NumberColumn("OR %", format="%.3f%%"),
+                    "Entry_Price": st.column_config.NumberColumn("Entry", format="%.2f"),
+                    "SL_Level": st.column_config.NumberColumn("SL", format="%.2f"),
+                    "Exit_Price": st.column_config.NumberColumn("Exit", format="%.2f"),
+                    "Points": st.column_config.NumberColumn("Pts (MTM/Net)", format="%+.2f"),
+                },
+                hide_index=True,
+                key="orb_fwd_status_tbl",
+            )
+
+        trades_df = res["trades_df"]
+        events_df = res["events_df"]
+        open_count = int((trades_df["Status"] == "OPEN").sum()) if not trades_df.empty else 0
+        closed_df = trades_df[trades_df["Status"] == "CLOSED"].copy() if not trades_df.empty else pd.DataFrame()
+
+        with st.container(border=True):
+            dl_l, dl_r = st.columns([2.0, 1.4], vertical_alignment="center")
+            with dl_l:
+                st.subheader("Documented files & analysis")
+                st.caption(
+                    f"**{len(events_df)}** logged events (`ENTRY` / `EXIT`) · **{len(trades_df)}** trades (**{open_count}** open, **{len(closed_df)}** closed)"
+                )
+            with dl_r:
+                with st.container(horizontal=True, horizontal_alignment="right"):
+                    t_csv_bytes = trades_df.to_csv(index=False).encode("utf-8") if not trades_df.empty else b""
+                    e_csv_bytes = events_df.to_csv(index=False).encode("utf-8") if not events_df.empty else b""
+                    st.download_button(
+                        "Trades CSV",
+                        icon=":material/download:",
+                        data=t_csv_bytes,
+                        file_name=TRADES_FILENAME,
+                        mime="text/csv",
+                        disabled=trades_df.empty,
+                        on_click="ignore",
+                        key="orb_fwd_dl_trades",
+                    )
+                    st.download_button(
+                        "Events CSV",
+                        icon=":material/download:",
+                        data=e_csv_bytes,
+                        file_name=EVENTS_FILENAME,
+                        mime="text/csv",
+                        disabled=events_df.empty,
+                        on_click="ignore",
+                        key="orb_fwd_dl_events",
+                    )
+
+            if not closed_df.empty:
+                closed_for_sum = closed_df.copy()
+                closed_for_sum["Date"] = pd.to_datetime(closed_for_sum["Date"]).dt.date
+                closed_for_sum["DTE"] = pd.to_numeric(closed_for_sum["DTE"], errors="coerce").fillna(0).astype(int)
+                closed_for_sum["Year"] = pd.to_numeric(closed_for_sum["Year"], errors="coerce").fillna(0).astype(int)
+                fwd_sum = summarize_orb_trades(
+                    closed_for_sum,
+                    total_sessions=int(closed_for_sum["Date"].nunique()),
+                )
+                fov = fwd_sum["overall"]
+                with st.container(horizontal=True):
+                    st.metric("Closed / Open", f"{fov['Trades']} / {open_count}", "Paper trades", border=True)
+                    st.metric("Win rate", f"{fov['Win_Rate_%']:.2f}%", f"Expectancy {fov['Expectancy_%']:+.3f}%", border=True)
+                    st.metric("Profit factor", f"{fov['Profit_Factor']:.2f}", f"Sharpe {fov['Sharpe']:.2f}", border=True)
+                    st.metric(
+                        "Forward return",
+                        f"{fov['Compounded_Ret_%']:+.2f}%",
+                        f"{fov['Total_Net_Pts']:+,.2f} pts · Simple {fov['Simple_Ret_%']:+.2f}%",
+                        border=True,
+                    )
+                    st.metric("Max drawdown", f"-{fov['Max_DD_%']:.2f}%", f"Best {fov['Best_%']:+.2f}% / Worst {fov['Worst_%']:+.2f}%", border=True)
+            else:
+                fwd_sum = None
+                with st.container(horizontal=True):
+                    st.metric("Open paper trades", f"{open_count}", "Awaiting SL / EOD exit", border=True)
+                    st.metric("Closed paper trades", "0", "Appears after first exit", border=True)
+                    st.metric("Logged events", f"{len(events_df)}", "ENTRY + EXIT records", border=True)
+
+            tab_ev, tab_tr, tab_an = st.tabs(
+                [
+                    ":material/event_list: Entry & Exit Events",
+                    ":material/table_view: Trade Journal",
+                    ":material/show_chart: Analysis & Equity",
+                ]
+            )
+
+            with tab_ev:
+                if events_df.empty:
+                    st.info("No Entry or Exit events documented yet.")
+                else:
+                    ev_disp = events_df.sort_values(["Date", "Bar_Time", "Event_Type"], ascending=[False, False, False]).reset_index(drop=True)
+                    st.dataframe(
+                        ev_disp,
+                        column_config={
+                            "Price": st.column_config.NumberColumn("Price", format="%.2f"),
+                            "SL_Level": st.column_config.NumberColumn("SL", format="%.2f"),
+                            "OR_High": st.column_config.NumberColumn("OR High", format="%.2f"),
+                            "OR_Low": st.column_config.NumberColumn("OR Low", format="%.2f"),
+                            "OR_Pct": st.column_config.NumberColumn("OR %", format="%.3f%%"),
+                            "Gross_Points": st.column_config.NumberColumn("Gross Pts", format="%.2f"),
+                            "Net_Points": st.column_config.NumberColumn("Net Pts", format="%.2f"),
+                            "Gross_Pct": st.column_config.NumberColumn("Gross %", format="%.4f%%"),
+                            "Net_Pct": st.column_config.NumberColumn("Net %", format="%.4f%%"),
+                        },
+                        hide_index=True,
+                        key="orb_fwd_events_tbl",
+                    )
+
+            with tab_tr:
+                if trades_df.empty:
+                    st.info("No forward trades documented yet.")
+                else:
+                    tj_c1, tj_c2 = st.columns(2)
+                    with tj_c1:
+                        st_filter = st.segmented_control(
+                            "Trade status",
+                            options=["All", "OPEN", "CLOSED"],
+                            default="All",
+                            key="orb_fwd_status_filter",
+                        ) or "All"
+                    with tj_c2:
+                        strat_choices = ["All Strategies"] + sorted(trades_df["Strategy"].dropna().unique().tolist())
+                        strat_filter = st.selectbox("Strategy", options=strat_choices, key="orb_fwd_strat_filter")
+
+                    t_disp = trades_df.copy()
+                    if st_filter != "All":
+                        t_disp = t_disp[t_disp["Status"] == st_filter]
+                    if strat_filter != "All Strategies":
+                        t_disp = t_disp[t_disp["Strategy"] == strat_filter]
+
+                    st.dataframe(
+                        t_disp,
+                        column_config={
+                            "OR_High": st.column_config.NumberColumn("OR High", format="%.2f"),
+                            "OR_Low": st.column_config.NumberColumn("OR Low", format="%.2f"),
+                            "OR_Pct": st.column_config.NumberColumn("OR %", format="%.3f%%"),
+                            "Entry_Price": st.column_config.NumberColumn("Entry", format="%.2f"),
+                            "SL_Level": st.column_config.NumberColumn("SL", format="%.2f"),
+                            "Exit_Price": st.column_config.NumberColumn("Exit", format="%.2f"),
+                            "Gross_Points": st.column_config.NumberColumn("Gross Pts", format="%.2f"),
+                            "Net_Points": st.column_config.NumberColumn("Net Pts", format="%.2f"),
+                            "Gross_Pct": st.column_config.NumberColumn("Gross %", format="%.4f%%"),
+                            "Net_Pct": st.column_config.NumberColumn("Net %", format="%.4f%%"),
+                        },
+                        hide_index=True,
+                        key="orb_fwd_journal_tbl",
+                    )
+
+            with tab_an:
+                if fwd_sum is None or closed_df.empty:
+                    st.info("Analysis charts and per-strategy scorecard appear after the first closed trade.")
+                else:
+                    eq_fwd = fwd_sum["equity_curve"].copy()
+                    if not eq_fwd.empty:
+                        eq_fwd["Date"] = pd.to_datetime(eq_fwd["Date"])
+                        f_chart = (
+                            alt.Chart(eq_fwd)
+                            .mark_area(line={"color": "#10b981", "strokeWidth": 2}, color="#10b981", opacity=0.16)
+                            .encode(
+                                x=alt.X("Date:T", title="Session Date"),
+                                y=alt.Y("Combined:Q", title="Cumulative Forward Return (%)"),
+                                tooltip=[
+                                    alt.Tooltip("Date:T", format="%Y-%m-%d"),
+                                    alt.Tooltip("Combined:Q", format=".2f", title="Return %"),
+                                ],
+                            )
+                            .properties(height=240)
+                        )
+                        st.altair_chart(f_chart)
+                    strat_group = (
+                        closed_df.groupby(["Strategy", "Setup", "Symbol"], as_index=False)
+                        .agg(
+                            Trades=("Trade_Key", "count"),
+                            Wins=("Net_Points", lambda s: int((pd.to_numeric(s, errors="coerce") > 0).sum())),
+                            Total_Net_Pts=("Net_Points", lambda s: round(float(pd.to_numeric(s, errors="coerce").sum()), 2)),
+                            Simple_Ret_Pct=("Net_Pct", lambda s: round(float(pd.to_numeric(s, errors="coerce").sum()), 3)),
+                        )
+                    )
+                    strat_group["Win_Rate_%"] = (
+                        (strat_group["Wins"] / strat_group["Trades"].clip(lower=1)) * 100.0
+                    ).round(2)
+                    st.dataframe(
+                        strat_group,
+                        column_config={
+                            "Total_Net_Pts": st.column_config.NumberColumn("Net Pts", format="%.2f"),
+                            "Simple_Ret_Pct": st.column_config.NumberColumn("Simple Ret %", format="%.3f%%"),
+                            "Win_Rate_%": st.column_config.NumberColumn("Win Rate", format="%.2f%%"),
+                        },
+                        hide_index=True,
+                        key="orb_fwd_scorecard_tbl",
+                    )
+
+    _render_forward_monitor()
+

@@ -1,0 +1,422 @@
+from datetime import date, datetime, time
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import pandas as pd
+from streamlit.testing.v1 import AppTest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+import core.orb_backtest as ob
+import core.orb_data as od
+import core.orb_forward as ofwd
+import core.universe as universe
+from core.utils import IST, localize_ist
+from providers.common.stream_base import BaseMarketStream
+
+
+def _build_session_bars(
+    session_date: date,
+    price_overrides: dict[tuple[int, int], tuple[float, float, float, float]],
+    base_price: float = 25000.0,
+) -> pd.DataFrame:
+    rows = []
+    for m in range(9 * 60 + 15, 15 * 60 + 30):
+        hh, mm = divmod(m, 60)
+        dt = localize_ist(datetime.combine(session_date, time(hh, mm)))
+        o, h, l, c = price_overrides.get(
+            (hh, mm),
+            (base_price, base_price + 5.0, base_price - 5.0, base_price),
+        )
+        rows.append(
+            {
+                "ts_sec": int(dt.timestamp()),
+                "date": session_date,
+                "minute_of_day": m,
+                "open": float(o),
+                "high": float(h),
+                "low": float(l),
+                "close": float(c),
+                "volume": 0.0,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+class _DummyResp:
+    def __init__(self, status_code: int, payload: dict):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class OrbForwardTest(unittest.TestCase):
+    def test_live_incremental_entry_then_open_then_sl_exit_and_idempotency(self):
+        d1 = date(2026, 11, 30)
+        # 60m OR > 0.50%: wide bar sets OR [24950 .. 25150] = 200/25000 = 0.80%
+        # Breakout Long at 10:40 close 25175 -> SL at 24950
+        # Price moves to 25210 at 10:55 (live MTM check), then stops out at 11:20 close 24930
+        bars = _build_session_bars(
+            d1,
+            {
+                (9, 15): (25000.0, 25050.0, 24950.0, 25000.0),
+                (9, 45): (25020.0, 25150.0, 24980.0, 25040.0),
+                (10, 40): (25140.0, 25180.0, 25135.0, 25175.0),
+                (10, 55): (25190.0, 25220.0, 25185.0, 25210.0),
+                (11, 20): (24960.0, 24965.0, 24925.0, 24930.0),
+            },
+        )
+        recipe = {
+            "id": "nifty_60m_bo",
+            "label": "NIFTY · 60m Breakout (> 0.50%)",
+            "include": True,
+            "symbol": od.NIFTY_SYMBOL,
+            "is_nifty": True,
+            "spec": ob.SetupSpec("60m Breakout", ob.MECH_BREAKOUT, 60, ob.RANGE_GT, 0.5, cutoff_minute=12 * 60),
+            "exit_minute": 15 * 60 + 29,
+            "sl_mode": ob.SL_OPPOSITE_BOUNDARY,
+            "fixed_sl_pct": 0.5,
+            "cost_bps": 0.0,
+            "allow_directions": ("Long", "Short"),
+            "exclude_dtes": (),
+        }
+        injected = {od.NIFTY_SYMBOL: (bars, {"data_source": "Mock Intraday", "live_ltp": 25210.0})}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_dir = Path(tmpdir)
+
+            # 1. At 10:10 IST -> OR still forming, zero file writes
+            r1 = ofwd.evaluate_and_record_forward_session(
+                [recipe],
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2026, 11, 30, 10, 10, 0)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            self.assertEqual(r1["statuses"][0]["State"], "OR_FORMING")
+            self.assertEqual(r1["newly_logged_entries"], [])
+            self.assertTrue(r1["trades_df"].empty)
+            self.assertTrue(r1["events_df"].empty)
+
+            # 2. At 10:40:20 IST -> 10:40 breakout candle is STILL FORMING, must NOT trigger entry yet
+            r2 = ofwd.evaluate_and_record_forward_session(
+                [recipe],
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2026, 11, 30, 10, 40, 20)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            self.assertEqual(r2["statuses"][0]["State"], "WAITING_SIGNAL")
+            self.assertEqual(r2["newly_logged_entries"], [])
+            self.assertTrue(r2["trades_df"].empty)
+
+            # 3. At 10:41:05 IST -> 10:40 candle closed -> immediately log ENTRY & Status=OPEN
+            r3 = ofwd.evaluate_and_record_forward_session(
+                [recipe],
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2026, 11, 30, 10, 41, 5)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol={od.NIFTY_SYMBOL: (bars, {"data_source": "Mock Intraday", "live_ltp": 25175.0})},
+            )
+            self.assertEqual(len(r3["newly_logged_entries"]), 1)
+            self.assertEqual(r3["newly_logged_exits"], [])
+            self.assertEqual(r3["statuses"][0]["State"], "OPEN")
+            tdf = ofwd.load_forward_trades(log_dir)
+            edf = ofwd.load_forward_events(log_dir)
+            self.assertEqual(len(tdf), 1)
+            self.assertEqual(tdf.iloc[0]["Status"], "OPEN")
+            self.assertEqual(tdf.iloc[0]["Entry_Time"], "10:40")
+            self.assertAlmostEqual(float(tdf.iloc[0]["Entry_Price"]), 25175.0)
+            self.assertAlmostEqual(float(tdf.iloc[0]["SL_Level"]), 24950.0)
+            self.assertEqual(len(edf), 1)
+            self.assertEqual(edf.iloc[0]["Event_Type"], "ENTRY")
+            entry_stamp = tdf.iloc[0]["Entry_Logged_At"]
+            self.assertIn("10:41:05", entry_stamp)
+
+            # 4. At 10:56:00 IST -> remains OPEN (no premature EOD exit!) & zero duplicate entries
+            r4 = ofwd.evaluate_and_record_forward_session(
+                [recipe],
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2026, 11, 30, 10, 56, 0)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            self.assertEqual(r4["statuses"][0]["State"], "OPEN")
+            self.assertAlmostEqual(float(r4["statuses"][0]["Points"]), 35.0)  # 25210 - 25175 live MTM
+            self.assertEqual(r4["newly_logged_entries"], [])
+            self.assertEqual(r4["newly_logged_exits"], [])
+
+            # 5. At 11:20:30 IST -> SL candle still forming -> still OPEN
+            r5 = ofwd.evaluate_and_record_forward_session(
+                [recipe],
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2026, 11, 30, 11, 20, 30)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            self.assertEqual(r5["statuses"][0]["State"], "OPEN")
+
+            # 6. At 11:21:05 IST -> 11:20 SL candle closed -> immediately log EXIT & update Status=CLOSED
+            r6 = ofwd.evaluate_and_record_forward_session(
+                [recipe],
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2026, 11, 30, 11, 21, 5)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            self.assertEqual(r6["newly_logged_entries"], [])
+            self.assertEqual(len(r6["newly_logged_exits"]), 1)
+            self.assertEqual(r6["statuses"][0]["State"], "CLOSED")
+            tdf2 = ofwd.load_forward_trades(log_dir)
+            edf2 = ofwd.load_forward_events(log_dir)
+            self.assertEqual(len(tdf2), 1)
+            self.assertEqual(tdf2.iloc[0]["Status"], "CLOSED")
+            self.assertEqual(tdf2.iloc[0]["Entry_Logged_At"], entry_stamp)
+            self.assertIn("11:21:05", tdf2.iloc[0]["Exit_Logged_At"])
+            self.assertEqual(tdf2.iloc[0]["Exit_Time"], "11:20")
+            self.assertEqual(tdf2.iloc[0]["Exit_Reason"], "Stop Loss")
+            self.assertAlmostEqual(float(tdf2.iloc[0]["Net_Points"]), -245.0)
+            self.assertEqual(list(edf2["Event_Type"]), ["ENTRY", "EXIT"])
+
+            # 7. At 15:35:00 IST -> still idempotent
+            r7 = ofwd.evaluate_and_record_forward_session(
+                [recipe],
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2026, 11, 30, 15, 35, 0)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            self.assertEqual(r7["newly_logged_entries"], [])
+            self.assertEqual(r7["newly_logged_exits"], [])
+            self.assertEqual(len(ofwd.load_forward_trades(log_dir)), 1)
+            self.assertEqual(len(ofwd.load_forward_events(log_dir)), 2)
+
+    def test_retest_and_reversal_substates_plus_eod_parity_with_backtest(self):
+        d1 = date(2025, 9, 9)  # 0 DTE Tuesday
+        # 5m OR [24995..25005] -> 1st breakout Long @ 09:22, Reversal Short @ 09:28 -> holds to 15:29 (24950)
+        # 30m OR [24980..25020] (0.16% <= 0.5%) -> 1st breakout Long @ 09:50, pullback @ 10:05, 2nd breakout @ 10:25 -> EOD 15:29
+        bars = _build_session_bars(
+            d1,
+            {
+                (9, 15): (25000.0, 25005.0, 24995.0, 25000.0),
+                (9, 22): (25003.0, 25015.0, 24980.0, 25012.0),  # 5m init Long & sets 30m low=24980
+                (9, 28): (24996.0, 24997.0, 24985.0, 24988.0),  # 5m Reversal SHORT @ 24988
+                (9, 40): (25010.0, 25020.0, 25000.0, 25010.0),  # 30m high = 25020 (0.16%)
+                (9, 50): (25015.0, 25035.0, 25010.0, 25030.0),  # 30m 1st breakout Long @ 09:50
+                **{(m // 60, m % 60): (25025.0, 25032.0, 25022.0, 25028.0) for m in range(9 * 60 + 51, 10 * 60 + 5)},
+                (10, 5): (25012.0, 25015.0, 24995.0, 25000.0),  # pullback inside [24980..25020]
+                **{(m // 60, m % 60): (25010.0, 25018.0, 25005.0, 25012.0) for m in range(10 * 60 + 6, 10 * 60 + 25)},
+                (10, 25): (25015.0, 25045.0, 25010.0, 25040.0), # 30m Retest LONG @ 10:25
+                (15, 29): (24952.0, 24955.0, 24945.0, 24950.0), # EOD close 24950
+            },
+        )
+        recipes = ofwd.default_nifty_forward_recipes()
+        injected = {od.NIFTY_SYMBOL: (bars, {"data_source": "Mock", "live_ltp": 25000.0})}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_dir = Path(tmpdir)
+
+            # At 09:24 -> 5m Reversal sees initial Long @ 09:22 waiting reversal
+            s_924 = ofwd.evaluate_and_record_forward_session(
+                recipes,
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2025, 9, 9, 9, 24, 0)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            by_id_924 = {r["Setup"]: r for r in s_924["statuses"]}
+            self.assertEqual(by_id_924["5m Reversal"]["State"], "WAITING_SIGNAL")
+            self.assertIn("Initial Long breakout @ 09:22", by_id_924["5m Reversal"]["Detail"])
+
+            # At 09:52 -> 30m Retest sees 1st breakout @ 09:50 waiting pullback
+            s_952 = ofwd.evaluate_and_record_forward_session(
+                recipes,
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2025, 9, 9, 9, 52, 0)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            by_id_952 = {r["Setup"]: r for r in s_952["statuses"]}
+            self.assertEqual(by_id_952["5m Reversal"]["State"], "CLOSED")  # 5m Reversal SL (>25015) hit @ 09:50 (25030)!
+            self.assertEqual(by_id_952["30m Retest"]["State"], "WAITING_SIGNAL")
+            self.assertIn("Waiting pullback", by_id_952["30m Retest"]["Detail"])
+
+            # At 10:06 -> 30m Retest confirms pullback @ 10:05
+            s_1006 = ofwd.evaluate_and_record_forward_session(
+                recipes,
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2025, 9, 9, 10, 6, 0)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            by_id_1006 = {r["Setup"]: r for r in s_1006["statuses"]}
+            self.assertIn("Pullback confirmed", by_id_1006["30m Retest"]["Detail"])
+
+            # At 15:30 -> 30m Retest entered @ 10:25 and exited EOD @ 15:29
+            s_eod = ofwd.evaluate_and_record_forward_session(
+                recipes,
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2025, 9, 9, 15, 30, 0)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol=injected,
+            )
+            fwd_trades = s_eod["trades_df"].sort_values("Entry_Time").reset_index(drop=True)
+            bt_trades, _ = ob.run_orb_backtest(bars, ob.OrbConfig(cost_bps_roundtrip=0.0), holidays_set=set())
+            bt_trades = bt_trades.sort_values("Entry_Time").reset_index(drop=True)
+
+            self.assertEqual(len(fwd_trades), len(bt_trades))
+            for col in ("Setup", "Direction", "Entry_Time", "Entry_Price", "SL_Level", "Exit_Time", "Exit_Price", "Exit_Reason", "Net_Points", "Net_Pct"):
+                for i in range(len(bt_trades)):
+                    self.assertEqual(fwd_trades.loc[i, col], bt_trades.loc[i, col], f"Mismatch in {col} row {i}")
+
+    def test_fetch_intraday_1m_upstox_primary_and_yahoo_fallback(self):
+        d_today = datetime.now(IST).date()
+        ts_open = int(localize_ist(datetime.combine(d_today, time(9, 15))).timestamp())
+        upstox_payload = {
+            "status": "success",
+            "data": {
+                "candles": [
+                    [datetime.fromtimestamp(ts_open, IST).isoformat(), 25500.0, 25520.0, 25490.0, 25510.0, 0, 0]
+                ]
+            },
+        }
+        dummy_stream = BaseMarketStream({od.NIFTY_INSTRUMENT_KEY: od.NIFTY_SYMBOL})
+        dummy_stream._quotes_by_sym[od.NIFTY_SYMBOL] = {
+            "feed_date": d_today,
+            "ltp": 25555.0,
+            "last_ts_sec": ts_open + 30,
+        }
+
+        with (
+            patch("core.orb_forward.requests.get", return_value=_DummyResp(200, upstox_payload)),
+            patch("core.orb_forward.get_active_upstox_stream", return_value=dummy_stream),
+        ):
+            df_u, meta_u = ofwd.fetch_intraday_1m_bars(od.NIFTY_SYMBOL, target_date=d_today, access_token="valid_tok")
+        self.assertEqual(len(df_u), 1)
+        self.assertEqual(meta_u["data_source"], "Upstox v3 Intraday")
+        self.assertAlmostEqual(float(meta_u["live_ltp"]), 25555.0)
+
+        # Upstox 401 -> clean fallback to Yahoo Open API
+        y_df = _build_session_bars(d_today, {}, base_price=25600.0)
+        y_bundle = {
+            "ts_sec": y_df["ts_sec"].to_numpy(),
+            "open": y_df["open"].to_numpy(),
+            "high": y_df["high"].to_numpy(),
+            "low": y_df["low"].to_numpy(),
+            "close": y_df["close"].to_numpy(),
+            "volume": y_df["volume"].to_numpy(),
+        }
+        with (
+            patch("core.orb_forward.requests.get", return_value=_DummyResp(401, {})),
+            patch("core.orb_forward.YahooProvider.fetch_bars", return_value=({"^NSEI": y_bundle}, set())),
+        ):
+            df_fb, meta_fb = ofwd.fetch_intraday_1m_bars(od.NIFTY_SYMBOL, target_date=d_today, access_token="expired_tok")
+        self.assertEqual(len(df_fb), len(y_df))
+        self.assertEqual(meta_fb["data_source"], "Upstox → Yahoo Open API")
+        self.assertIn("401", meta_fb["fallback_reason"])
+
+    def test_config_persistence_import_clear_and_cli(self):
+        d1 = date(2026, 11, 26)
+        bars = _build_session_bars(
+            d1,
+            {
+                (9, 15): (25000.0, 25160.0, 25000.0, 25080.0),
+                (10, 20): (25150.0, 25190.0, 25145.0, 25180.0),
+                (15, 29): (25220.0, 25230.0, 25210.0, 25225.0),
+            },
+        )
+        recipes = [ofwd.default_nifty_forward_recipes()[0]]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_dir = Path(tmpdir)
+            ofwd.save_forward_config(recipes, log_dir=log_dir)
+            loaded = ofwd.load_forward_config(log_dir=log_dir)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded[0]["label"], recipes[0]["label"])
+
+            with patch.object(
+                ofwd,
+                "fetch_intraday_1m_bars",
+                return_value=(bars, {"data_source": "Yahoo Finance (Open API)", "live_ltp": 25225.0}),
+            ):
+                rc = ofwd.main(["--date", d1.isoformat(), "--log-dir", str(log_dir)])
+            self.assertEqual(rc, 0)
+            t_bytes = (log_dir / ofwd.TRADES_FILENAME).read_bytes()
+            e_bytes = (log_dir / ofwd.EVENTS_FILENAME).read_bytes()
+            self.assertEqual(len(ofwd.load_forward_trades(log_dir)), 1)
+            self.assertEqual(len(ofwd.load_forward_events(log_dir)), 2)
+
+            # Clear date & re-import backup bytes cleanly
+            ofwd.clear_forward_logs(log_dir=log_dir, date_filter=d1)
+            self.assertTrue(ofwd.load_forward_trades(log_dir).empty)
+            n_t, n_e = ofwd.import_forward_logs(trades_bytes=t_bytes, events_bytes=e_bytes, log_dir=log_dir)
+            self.assertEqual((n_t, n_e), (1, 2))
+            ofwd.clear_forward_logs(log_dir=log_dir)
+            self.assertFalse((log_dir / ofwd.TRADES_FILENAME).exists())
+
+    def test_forward_test_workspace_mode_in_apptest(self):
+        today_ist = datetime.now(IST).date()
+        bars = _build_session_bars(
+            today_ist,
+            {
+                (9, 15): (25000.0, 25160.0, 25000.0, 25090.0),
+                (10, 25): (25150.0, 25190.0, 25145.0, 25180.0),
+                (15, 29): (25220.0, 25225.0, 25210.0, 25215.0),
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            at = AppTest.from_file("app_pages/orb_backtest.py", default_timeout=25)
+            at.session_state["_orb_fwd_log_dir"] = tmpdir
+            at.session_state["_orb_fwd_bars_override"] = {
+                od.NIFTY_SYMBOL: (bars, {"data_source": "Yahoo Finance (Open API)", "live_ltp": 25215.0})
+            }
+            at.session_state["_orb_fwd_as_of_override"] = localize_ist(datetime.combine(today_ist, time(10, 30)))
+
+            with (
+                patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+                patch.object(od, "fetch_upstox_1m_range", return_value=(od.empty_ohlcv_df(), 0, None)),
+            ):
+                at.run()
+                self.assertEqual(list(at.exception), [])
+                mode_ctrl = [c for c in at.button_group if getattr(c, "key", "") == "orb_workspace_mode"][0]
+                mode_ctrl.set_value("Forward Test (Paper)").run()
+                self.assertEqual(list(at.exception), [])
+
+                # Entry documented immediately to CSV with Status=OPEN
+                t_file = Path(tmpdir) / ofwd.TRADES_FILENAME
+                e_file = Path(tmpdir) / ofwd.EVENTS_FILENAME
+                self.assertTrue(t_file.exists())
+                self.assertTrue(e_file.exists())
+                tdf = pd.read_csv(t_file)
+                self.assertEqual(tdf.iloc[0]["Status"], "OPEN")
+                self.assertEqual(tdf.iloc[0]["Entry_Time"], "10:25")
+
+                # Advance simulated clock to EOD -> Exit logged to file automatically on Check Now
+                at.session_state["_orb_fwd_as_of_override"] = localize_ist(datetime.combine(today_ist, time(15, 31)))
+                at.button(key="orb_fwd_check_now").click().run()
+                self.assertEqual(list(at.exception), [])
+                tdf2 = pd.read_csv(t_file)
+                edf2 = pd.read_csv(e_file)
+                self.assertEqual(tdf2.iloc[0]["Status"], "CLOSED")
+                self.assertEqual(tdf2.iloc[0]["Exit_Reason"], "EOD Close")
+                self.assertEqual(list(edf2["Event_Type"]), ["ENTRY", "EXIT"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
