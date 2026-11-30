@@ -540,6 +540,147 @@ class UpstoxProviderTest(unittest.TestCase):
                     except OSError:
                         pass
 
+    def test_upstox_ws_authorize_redirect_and_403_stops_reconnect_and_refreshes_batch_quote(self):
+        # 1. /authorize 200 returns single-use authorizedRedirectUri, sends browser User-Agent, omits Authorization,
+        #    re-authorizes fresh on reconnect, and reuses the singleton stream across repeated get_or_start calls
+        auth_ok_1 = {
+            "status": "success",
+            "data": {"authorizedRedirectUri": "wss://ws.upstox.example/feed?requestId=1&code=xyz"},
+        }
+        auth_ok_2 = {
+            "status": "success",
+            "data": {"authorizedRedirectUri": "wss://ws.upstox.example/feed?requestId=2&code=fresh2"},
+        }
+        resp1 = MagicMock(status_code=200)
+        resp1.content = json.dumps(auth_ok_1).encode("utf-8")
+        resp1.json.return_value = auth_ok_1
+        resp2 = MagicMock(status_code=200)
+        resp2.content = json.dumps(auth_ok_2).encode("utf-8")
+        resp2.json.return_value = auth_ok_2
+        created_ws = []
+
+        class _FakeWsApp:
+            def __init__(self, url, **kwargs):
+                self.url = url
+                self.kwargs = kwargs
+                self.sock = None
+                created_ws.append(self)
+
+            def run_forever(self, **kwargs):
+                return None
+
+            def close(self, **kwargs):
+                return None
+
+        with (
+            patch.object(us_mod.requests, "get", side_effect=[resp1, resp2]) as mock_auth_get,
+            patch("websocket.WebSocketApp", side_effect=_FakeWsApp),
+        ):
+            stream_ok = us_mod.get_or_start_upstox_stream(
+                "tok_auth_ok", {"NSE_EQ|1": "RELIANCE.NS"}, auto_start=True
+            )
+            stream_rerun = us_mod.get_or_start_upstox_stream(
+                "tok_auth_ok", {"NSE_EQ|1": "RELIANCE.NS"}, auto_start=True
+            )
+            self.assertIs(stream_ok, stream_rerun)
+            self.assertEqual(mock_auth_get.call_count, 1)
+            self.assertEqual(mock_auth_get.call_args.kwargs["headers"]["User-Agent"], us_mod._BROWSER_USER_AGENT)
+            self.assertEqual(len(created_ws), 1)
+            self.assertEqual(created_ws[0].url, "wss://ws.upstox.example/feed?requestId=1&code=xyz")
+            self.assertEqual(created_ws[0].kwargs.get("header"), {"User-Agent": us_mod._BROWSER_USER_AGENT})
+            self.assertNotIn("Authorization", created_ws[0].kwargs.get("header", {}))
+
+            # Simulating a reconnect must fetch a fresh single-use authorizedRedirectUri rather than reusing #1
+            stream_ok._streamer.connect()
+            self.assertEqual(mock_auth_get.call_count, 2)
+            self.assertEqual(created_ws[1].url, "wss://ws.upstox.example/feed?requestId=2&code=fresh2")
+
+        # 2. Direct 403 handshake error on Streamer halts auto-reconnect (handle_close must NOT reconnect)
+        with patch.object(stream_ok._streamer, "connect") as mock_reconnect:
+            stream_ok._streamer.handle_error(
+                None,
+                "Handshake status 403 Forbidden -+-+- {'date': 'Mon, 30 Nov 2026 04:18:23 GMT'} -+-+- None",
+            )
+            stream_ok._streamer.handle_close(None, 1006, "")
+        self.assertEqual(mock_reconnect.call_count, 0)
+        self.assertTrue(stream_ok._streamer.disconnect_valid)
+        self.assertFalse(stream_ok._streamer.enable_auto_reconnect)
+        st_after_403 = stream_ok.get_status()
+        self.assertFalse(st_after_403["ws_connected"])
+        self.assertFalse(st_after_403["ws_started"])
+        self.assertTrue(st_after_403["ws_blocked"])
+        self.assertIn("Handshake status 403 Forbidden", st_after_403["error"] or "")
+        self.assertNotIn("-+-+-", st_after_403["error"] or "")
+        stream_ok.stop()
+
+        # 3. /authorize 403 enters cooldown and provider keeps refreshing live Batch Quote on every scan
+        today = date(2026, 11, 27)
+        tick1_sec = int(h.IST.localize(datetime(2026, 11, 27, 10, 15)).timestamp())
+        tick2_sec = int(h.IST.localize(datetime(2026, 11, 27, 10, 16)).timestamp())
+        snap1 = [
+            {
+                "sym": "RELIANCE.NS",
+                "feed_date": today,
+                "tick_sec": tick1_sec,
+                "ltp": 1525.0,
+                "day_open": 1500.0,
+                "day_high": 1528.0,
+                "day_low": 1495.0,
+                "atp": 1515.0,
+                "vtt": 90000.0,
+            }
+        ]
+        snap2 = [
+            {
+                "sym": "RELIANCE.NS",
+                "feed_date": today,
+                "tick_sec": tick2_sec,
+                "ltp": 1540.0,
+                "day_open": 1500.0,
+                "day_high": 1542.0,
+                "day_low": 1495.0,
+                "atp": 1522.0,
+                "vtt": 115000.0,
+            }
+        ]
+        auth_403_resp = MagicMock(status_code=403)
+        auth_403_payload = {"status": "error", "errors": [{"errorCode": "UDAPI100067", "message": "Max WS sessions reached"}]}
+        auth_403_resp.content = json.dumps(auth_403_payload).encode("utf-8")
+        auth_403_resp.json.return_value = auth_403_payload
+
+        prov = up_mod.UpstoxProvider("tok_403_live", use_live_ws=True, eq_map={"RELIANCE": "NSE_EQ|1"})
+        with (
+            patch.object(us_mod.requests, "get", return_value=auth_403_resp) as mock_auth_403,
+            patch("websocket.WebSocketApp", side_effect=AssertionError("Should not open WS after /authorize 403")),
+            patch.object(up_mod, "is_market_open", return_value=True),
+            patch.object(prov, "_start_background_intraday_seed"),
+            patch.object(prov, "_fetch_batch_quotes_sync", side_effect=[(snap1, True), (snap2, True)]) as mock_bq,
+        ):
+            s1, m1 = prov.fetch_today_summaries(["RELIANCE.NS"], today, time(10, 15, 30), "1m")
+            s2, m2 = prov.fetch_today_summaries(["RELIANCE.NS"], today, time(10, 16, 30), "1m")
+
+            self.assertEqual(mock_auth_403.call_count, 1)  # blocked cooldown stops repeat handshakes
+            self.assertEqual(mock_bq.call_count, 2)  # Scan #2 must NOT freeze on Scan #1 snapshots
+            self.assertEqual(m1["mode"], "batch_quote")
+            self.assertEqual(m2["mode"], "batch_quote")
+            self.assertTrue(m2["ws_blocked"])
+            self.assertFalse(m2["ws_connected"])
+            self.assertIn("403 Forbidden", m2["error"] or "")
+            self.assertEqual(s1["RELIANCE.NS"][:2], (90000.0, 1525.0))
+            self.assertEqual(s2["RELIANCE.NS"][:2], (115000.0, 1540.0))
+
+            # Once WS connects cleanly, Scan #3 serves directly from memory with 0 REST calls
+            with us_mod._STREAM_LOCK:
+                live_stream = us_mod._ACTIVE_STREAMS[us_mod._token_fingerprint("tok_403_live")]
+            live_stream._on_open()
+            s3, m3 = prov.fetch_today_summaries(["RELIANCE.NS"], today, time(10, 16, 45), "1m")
+            self.assertEqual(mock_bq.call_count, 2)
+            self.assertEqual(m3["mode"], "wss")
+            self.assertTrue(m3["ws_connected"])
+            self.assertFalse(m3["ws_blocked"])
+            self.assertIsNone(m3["error"])
+            self.assertEqual(s3["RELIANCE.NS"][:2], (115000.0, 1540.0))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

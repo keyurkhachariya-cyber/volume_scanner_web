@@ -33,6 +33,15 @@ st.markdown(
     """
     <style>
         [data-testid="stMainBlockContainer"] { padding-top: 2.2rem; padding-bottom: 1rem; }
+        [data-stale="true"],
+        [data-testid="stMainBlockContainer"] [data-stale="true"],
+        [data-testid="stSidebar"] [data-stale="true"],
+        [data-testid="stExpander"],
+        [data-testid="stExpander"] > summary,
+        [data-testid="stTab"] {
+            opacity: 1 !important;
+            transition: none !important;
+        }
         [data-testid="stSidebarUserContent"] { padding-top: 1.25rem; }
         [data-testid="stMetricLabel"] { margin-bottom: 0.1rem; }
         [data-testid="stMetricValue"] { font-size: 1.45rem; line-height: 1.2; }
@@ -127,6 +136,18 @@ if "_last_interval" not in st.session_state:
     st.session_state._last_interval = None
 if "_scan_started_by_interval" not in st.session_state:
     st.session_state._scan_started_by_interval = {}
+if "_last_ws_ticks_by_interval" not in st.session_state:
+    st.session_state._last_ws_ticks_by_interval = {}
+if "_ws_auto_armed_key" not in st.session_state:
+    st.session_state._ws_auto_armed_key = None
+st.session_state.setdefault("auto_refresh_enabled", False)
+st.session_state.setdefault("auto_refresh_sec_wss", 1)
+st.session_state.setdefault("auto_refresh_sec_rest", 60)
+st.session_state.setdefault("auto_reshuffle_rows", True)
+if "_locked_symbol_order" not in st.session_state:
+    st.session_state._locked_symbol_order = []
+if "_locked_sort_key" not in st.session_state:
+    st.session_state._locked_sort_key = None
 if "_local_persist_enabled" not in st.session_state:
     st.session_state._local_persist_enabled = _detect_local_browser()
 if "_upstox_cleared_explicitly" not in st.session_state:

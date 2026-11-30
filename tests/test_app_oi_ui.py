@@ -726,6 +726,271 @@ class AppOiUiTest(unittest.TestCase):
         self.assertIn("2026-11-26", success_msgs)
         self.assertTrue(len(caption_msgs) > 0)
 
+    def test_live_wss_instant_1s_updates_auto_arm_and_cadence_tolerance(self):
+        from datetime import datetime, timedelta
+        from core.holidays import IST
+        import providers
+        import ui.screener_filters as screener_filters
+
+        # 1. Verify sub-second cadence tolerance for 1s WSS vs standard 60s REST
+        base_dt = datetime(2026, 11, 30, 10, 15, 0, tzinfo=IST)
+        self.assertFalse(
+            screener_filters.should_auto_scan(
+                now=base_dt + timedelta(seconds=0.4),
+                last_scan_dt=base_dt,
+                refresh_seconds=1,
+                market_open=True,
+                holidays_set=set(),
+                skip_auto_scan=False,
+            )
+        )
+        self.assertTrue(
+            screener_filters.should_auto_scan(
+                now=base_dt + timedelta(seconds=0.75),
+                last_scan_dt=base_dt,
+                refresh_seconds=1,
+                market_open=True,
+                holidays_set=set(),
+                skip_auto_scan=False,
+            )
+        )
+        self.assertFalse(
+            screener_filters.should_auto_scan(
+                now=base_dt + timedelta(seconds=58.5),
+                last_scan_dt=base_dt,
+                refresh_seconds=60,
+                market_open=True,
+                holidays_set=set(),
+                skip_auto_scan=False,
+            )
+        )
+
+        # 2. Verify connected Upstox WSS auto-arms 1s auto-refresh, passes oi_background_refresh=True on warm ticks,
+        # skips idle seconds when tick count is unchanged in the same minute, and respects manual pause.
+        sample_df = _build_sample_df(include_buildup=True)
+        scan_calls = []
+        ws_state = {"ws_connected": True, "ws_started": True, "ticks": 100}
+
+        def _fake_run_scan(*args, **kwargs):
+            scan_calls.append(dict(kwargs))
+            df = sample_df.copy()
+            df.attrs["provider_meta"] = {"provider": "upstox", "mode": "wss", **ws_state}
+            return df
+
+        at = AppTest.from_file(
+            os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"),
+            default_timeout=15,
+        )
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+            patch.object(providers, "get_upstox_stream_status", side_effect=lambda tok: dict(ws_state) if tok else None),
+            patch("core.holidays.is_market_open", return_value=True),
+            patch.object(scanner, "run_scan", side_effect=_fake_run_scan),
+        ):
+            at.run()
+            [c for c in at.segmented_control if c.label == "Data Source"][0].set_value("Upstox v3").run()
+            [t for t in at.text_input if t.label == "Upstox Access Token (Daily)"][0].set_value("TOK_LIVE_1S").run()
+
+            self.assertEqual(list(at.exception), [])
+            self.assertTrue(at.session_state.auto_refresh_enabled)
+            interval_sb = [s for s in at.selectbox if s.label == "Auto-refresh interval"][0]
+            self.assertEqual(
+                list(interval_sb.options),
+                ["1 second (Instant WSS)", "2 seconds", "5 seconds", "10 seconds", "30 seconds", "1 minute"],
+            )
+            self.assertEqual(interval_sb.value, 1)
+            self.assertTrue(any("Live WSS streaming" in c.value for c in at.caption))
+            self.assertEqual(len(scan_calls), 1)
+            self.assertFalse(scan_calls[0].get("oi_background_refresh"))
+
+            # Idle 1s tick (same minute, ticks still == 100) -> skips redundant run_scan
+            anchor_now = datetime.now(IST)
+            at.session_state.scan_times_by_interval["1m__upstox"] = anchor_now
+            at.session_state._scan_started_by_interval["1m__upstox"] = anchor_now - timedelta(seconds=2)
+            at.run()
+            self.assertEqual(len(scan_calls), 1)
+
+            # New WSS ticks arrive (ticks: 100 -> 145) -> immediately updates with oi_background_refresh=True
+            ws_state["ticks"] = 145
+            at.session_state._scan_started_by_interval["1m__upstox"] = datetime.now(IST) - timedelta(seconds=2)
+            at.run()
+            self.assertEqual(len(scan_calls), 2)
+            self.assertTrue(scan_calls[-1].get("oi_background_refresh"))
+
+            # Unchecking Auto-refresh manually stays paused cleanly
+            [c for c in at.checkbox if c.label == "Auto-refresh"][0].set_value(False).run()
+            self.assertFalse(at.session_state.auto_refresh_enabled)
+
+        # Stream status lookup helpers return None when inactive (unpatched real functions)
+        self.assertIsNone(providers.get_upstox_stream_status("missing_tok_test"))
+        self.assertIsNone(providers.get_fivepaisa_stream_status("missing_tok_test", "0000"))
+
+    def test_rows_reshuffle_on_live_value_changes_and_freeze_toggle(self):
+        from datetime import datetime, timedelta
+        from core.holidays import IST
+        import providers
+        import ui.screener_filters as screener_filters
+        import ui.table_config as table_config
+
+        # 1. Deterministic tie-breaking: equal Ratio ties break alphabetically by Symbol cleanly
+        tie_df = pd.DataFrame(
+            [
+                {"Symbol": "WIPRO", "Ratio": 2.0, "Vol_Today": 100000, "Pct_Change": 1.0},
+                {"Symbol": "AXISBANK", "Ratio": 2.0, "Vol_Today": 100000, "Pct_Change": 1.0},
+            ]
+        )
+        sorted_ties = screener_filters.filter_and_sort_results(
+            raw_df=tie_df,
+            min_ratio=0.0,
+            min_volume=0,
+            exclude_gap_up=False,
+            exclude_gap_down=False,
+            gap_threshold=0.5,
+            include_oi=False,
+            min_oi_chg_pct=None,
+            oi_buildup_filter=(),
+            sort_by="Ratio (High → Low)",
+            sort_options=table_config.SORT_OPTIONS,
+        )[0]
+        self.assertEqual(list(sorted_ties["Symbol"]), ["AXISBANK", "WIPRO"])
+
+        # 2. Live WSS updates dynamically reshuffle rows when values overtake higher-ranked symbols,
+        # and toggling Auto-reshuffle OFF freezes symbol order while values still update live.
+        ws_state = {"ws_connected": True, "ws_started": True, "ticks": 10}
+        scan_step = [0]
+
+        def _dynamic_scan(*args, **kwargs):
+            df = _build_sample_df(include_buildup=True)
+            step = scan_step[0]
+            if step == 1:
+                # Tick 2: SBIN surges above HDFCBANK on Ratio (1.8 -> 6.5) and Biggest Mover (Pct -4.2%)
+                df.loc[df["Symbol"] == "SBIN", "Ratio"] = 6.5
+                df.loc[df["Symbol"] == "SBIN", "Pct_Change"] = -4.2
+            elif step >= 2:
+                # Tick 3: SBIN remains 6.5, RELIANCE surges to Ratio 9.9!
+                df.loc[df["Symbol"] == "SBIN", "Ratio"] = 6.5
+                df.loc[df["Symbol"] == "SBIN", "Pct_Change"] = -4.2
+                df.loc[df["Symbol"] == "RELIANCE", "Ratio"] = 9.9
+            df.attrs["provider_meta"] = {"provider": "upstox", "mode": "wss", **ws_state}
+            return df
+
+        at = AppTest.from_file(
+            os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py"),
+            default_timeout=15,
+        )
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS", "HDFCBANK.NS", "SBIN.NS"], "Mock")),
+            patch.object(providers, "get_upstox_stream_status", side_effect=lambda tok: dict(ws_state) if tok else None),
+            patch("core.holidays.is_market_open", return_value=True),
+            patch.object(scanner, "run_scan", side_effect=_dynamic_scan),
+        ):
+            at.run()
+            [c for c in at.segmented_control if c.label == "Data Source"][0].set_value("Upstox v3").run()
+            [t for t in at.text_input if t.label == "Upstox Access Token (Daily)"][0].set_value("TOK_RESHUFFLE").run()
+
+            # Initial order by Ratio (High -> Low): HDFCBANK (4.0) first, SBIN (1.8) last
+            syms_0 = list(at.dataframe[0].value["Symbol"])
+            self.assertEqual(syms_0[0], "HDFCBANK")
+            self.assertEqual(syms_0[-1], "SBIN")
+
+            # Live WSS update step 1: SBIN jumps to Ratio 6.5 -> reshuffles automatically to #1!
+            scan_step[0] = 1
+            ws_state["ticks"] = 25
+            at.session_state._scan_started_by_interval["1m__upstox"] = datetime.now(IST) - timedelta(seconds=2)
+            at.run()
+            self.assertEqual(list(at.exception), [])
+            syms_1 = list(at.dataframe[0].value["Symbol"])
+            self.assertEqual(syms_1[0], "SBIN")
+            self.assertEqual(syms_1[1], "HDFCBANK")
+
+            # Also verify new Biggest Movers sort option reshuffles cleanly
+            [s for s in at.selectbox if s.label == "Sort results by"][0].set_value("|Price % Chg| (Biggest Movers)").run()
+            self.assertEqual(list(at.dataframe[0].value["Symbol"])[0], "SBIN")  # |-4.2%| is largest
+            [s for s in at.selectbox if s.label == "Sort results by"][0].set_value("Ratio (High → Low)").run()
+
+            # Turn OFF Auto-reshuffle -> order locks at syms_1 while RELIANCE Ratio surges to 9.9!
+            [t for t in at.toggle if t.label == "Auto-reshuffle rows (live sort)"][0].set_value(False).run()
+            scan_step[0] = 2
+            ws_state["ticks"] = 50
+            at.session_state._scan_started_by_interval["1m__upstox"] = datetime.now(IST) - timedelta(seconds=2)
+            at.run()
+            frozen_df = at.dataframe[0].value
+            self.assertEqual(list(frozen_df["Symbol"]), syms_1)  # SBIN stays #1
+            self.assertEqual(float(frozen_df.loc[frozen_df["Symbol"] == "RELIANCE", "Ratio"].iloc[0]), 9.9)
+
+            # Turn Auto-reshuffle back ON -> RELIANCE immediately snaps to #1!
+            [t for t in at.toggle if t.label == "Auto-reshuffle rows (live sort)"][0].set_value(True).run()
+            self.assertEqual(list(at.exception), [])
+            self.assertEqual(list(at.dataframe[0].value["Symbol"])[0], "RELIANCE")
+
+    def test_anti_flicker_styler_uuid_deferred_csv_and_no_empty_resets(self):
+        from datetime import datetime, timedelta
+        import pandas as pd
+        from streamlit.elements.arrow import marshall_styler
+        from streamlit.proto.ArrowData_pb2 import ArrowData
+        from core.holidays import IST
+        import providers
+        import ui.screener_filters as sf
+
+        # 1. style_scanner_df skips Styler overhead when no rows have signals,
+        #    and uses a fixed deterministic UUID when signals are present
+        df_plain = pd.DataFrame({"Symbol": ["RELIANCE"], "LTP": [1500.0], "Signal": [""]})
+        out_plain = sf.style_scanner_df(df_plain, df_plain["Signal"])
+        self.assertIsInstance(out_plain, pd.DataFrame)
+
+        df_sig_1 = pd.DataFrame({"Symbol": ["RELIANCE"], "LTP": [1500.0], "Signal": ["🟢 Bullish"]})
+        df_sig_2 = pd.DataFrame({"Symbol": ["RELIANCE"], "LTP": [1505.0], "Signal": ["🟢 Bullish"]})
+        p1, p2 = ArrowData(), ArrowData()
+        marshall_styler(p1, sf.style_scanner_df(df_sig_1, df_sig_1["Signal"]), "fallback")
+        marshall_styler(p2, sf.style_scanner_df(df_sig_2, df_sig_2["Signal"]), "fallback")
+        self.assertEqual(p1.styler.uuid, "scanner_tbl")
+        self.assertEqual(p1.styler.uuid, p2.styler.uuid)
+        self.assertEqual(p1.styler.styles, p2.styler.styles)
+
+        # 2. render_scanner avoids EmptyProto layout wipes (col2.empty / info_slot = st.empty)
+        app_path = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py")
+        with open(app_path, encoding="utf-8") as f:
+            app_src = f.read()
+        self.assertNotIn("prev_day_slot = col2.empty()", app_src)
+        self.assertNotIn("info_slot = st.empty()", app_src)
+        self.assertIn("info_slot = st.container()", app_src)
+
+        # 3. Deferred CSV payload + monotonic table height during live auto-refresh ticks
+        sample_df = _build_sample_df(include_buildup=True)
+        ws_state = {"ws_connected": True, "ws_started": True, "ticks": 10}
+        step = [0]
+
+        def _tick_scan(*args, **kwargs):
+            df = sample_df.copy()
+            if step[0] == 1:
+                df = df.iloc[:1].copy()
+            df.attrs["provider_meta"] = {"provider": "upstox", "mode": "wss", **ws_state}
+            return df
+
+        at = AppTest.from_file(app_path, default_timeout=15)
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS", "HDFCBANK.NS"], "Mock")),
+            patch.object(providers, "get_upstox_stream_status", side_effect=lambda tok: dict(ws_state) if tok else None),
+            patch("core.holidays.is_market_open", return_value=True),
+            patch.object(scanner, "run_scan", side_effect=_tick_scan),
+        ):
+            at.run()
+            [c for c in at.segmented_control if c.label == "Data Source"][0].set_value("Upstox v3").run()
+            [t for t in at.text_input if t.label == "Upstox Access Token (Daily)"][0].set_value("TOK_ANTIFLICK").run()
+            self.assertEqual(list(at.exception), [])
+            dl_btns = at.get("download_button")
+            self.assertEqual(len(dl_btns), 1)
+            self.assertFalse(dl_btns[0].disabled)
+            h_before = at.session_state._live_table_height_state[1]
+
+            step[0] = 1
+            ws_state["ticks"] = 20
+            at.session_state._scan_started_by_interval["1m__upstox"] = datetime.now(IST) - timedelta(seconds=2)
+            at.run()
+            self.assertEqual(list(at.exception), [])
+            # Table height does not shrink/jitter during live auto-refresh
+            self.assertGreaterEqual(at.session_state._live_table_height_state[1], h_before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

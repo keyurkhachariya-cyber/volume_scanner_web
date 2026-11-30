@@ -42,6 +42,7 @@ _LAST_FETCH_MONO: float = 0.0
 _COOLDOWN_UNTIL_MONO: float = 0.0
 _CONSECUTIVE_FAILURES: int = 0
 _LAST_ERROR: Optional[str] = None
+_OI_REFRESH_INFLIGHT: bool = False
 
 # Latest cached snapshot: (trading_date, nse_ts_str, {symbol: {"oi", "oi_prev", "oi_chg", "oi_chg_pct"}})
 _CACHED_SNAPSHOT: Optional[Tuple[date, str, Dict[str, Dict[str, Optional[float]]]]] = None
@@ -193,17 +194,60 @@ def _fetch_nse_oi_raw(timeout: int = 6) -> Any:
     return _decode_json_response(resp)
 
 
+def _fetch_and_store_oi_locked(timeout: int = 6) -> Dict[str, Any]:
+    """Fetch fresh NSE OI under _FETCH_LOCK and update module cache/cooldown state."""
+    global _LAST_FETCH_MONO, _COOLDOWN_UNTIL_MONO, _CONSECUTIVE_FAILURES, _LAST_ERROR, _CACHED_SNAPSHOT
+
+    try:
+        payload = _fetch_nse_oi_raw(timeout=timeout)
+        trading_date, _, nse_ts_str, rows = _parse_oi_payload(payload)
+    except Exception as exc:
+        with _STATE_LOCK:
+            _close_session_locked()
+            _CONSECUTIVE_FAILURES += 1
+            backoff = min(
+                _MAX_BACKOFF_SECONDS,
+                _BASE_BACKOFF_SECONDS * (2 ** (_CONSECUTIVE_FAILURES - 1)),
+            )
+            now_mono = pytime.monotonic()
+            _COOLDOWN_UNTIL_MONO = now_mono + backoff
+            _LAST_ERROR = str(exc)
+            return _build_snapshot_result_locked(now_mono, from_cache=True, error_msg=_LAST_ERROR)
+
+    with _STATE_LOCK:
+        _CONSECUTIVE_FAILURES = 0
+        _COOLDOWN_UNTIL_MONO = 0.0
+        _LAST_ERROR = None
+        _LAST_FETCH_MONO = pytime.monotonic()
+        _CACHED_SNAPSHOT = (trading_date, nse_ts_str, rows)
+        return _build_snapshot_result_locked(_LAST_FETCH_MONO, from_cache=False)
+
+
+def _refresh_oi_async(timeout: int) -> None:
+    global _OI_REFRESH_INFLIGHT
+    try:
+        with _FETCH_LOCK:
+            _fetch_and_store_oi_locked(timeout=timeout)
+    finally:
+        with _STATE_LOCK:
+            _OI_REFRESH_INFLIGHT = False
+
+
 def get_oi_snapshot(
     force_refresh: bool = False,
     min_interval_seconds: float = _MIN_FETCH_INTERVAL_SECONDS,
     timeout: int = 6,
+    background_refresh: bool = False,
 ) -> Dict[str, Any]:
     """
     Fetch latest NSE F&O OI & Day Change in OI with strict rate-limit protection.
+    When background_refresh=True and a prior cached snapshot exists, triggers an async
+    refresh when stale and returns the cached snapshot immediately so live 1s WSS ticks
+    never stall waiting on NSE HTTP I/O.
     Returns dict with keys:
       by_symbol, nse_timestamp, from_cache, cooldown_seconds, error.
     """
-    global _LAST_FETCH_MONO, _COOLDOWN_UNTIL_MONO, _CONSECUTIVE_FAILURES, _LAST_ERROR, _CACHED_SNAPSHOT
+    global _OI_REFRESH_INFLIGHT
 
     now_ist = datetime.now(IST)
     market_open = is_market_open(now_ist)
@@ -221,39 +265,27 @@ def get_oi_snapshot(
         return None
 
     with _STATE_LOCK:
-        cached = _can_serve_cached(pytime.monotonic())
+        now_mono = pytime.monotonic()
+        cached = _can_serve_cached(now_mono)
         if cached is not None:
             return cached
+        if background_refresh and _CACHED_SNAPSHOT is not None:
+            if not _OI_REFRESH_INFLIGHT:
+                _OI_REFRESH_INFLIGHT = True
+                threading.Thread(
+                    target=_refresh_oi_async,
+                    args=(timeout,),
+                    daemon=True,
+                    name="nse_oi_bg_refresh",
+                ).start()
+            return _build_snapshot_result_locked(now_mono, from_cache=True, error_msg=_LAST_ERROR)
 
     with _FETCH_LOCK:
         with _STATE_LOCK:
             cached = _can_serve_cached(pytime.monotonic())
             if cached is not None:
                 return cached
-
-        try:
-            payload = _fetch_nse_oi_raw(timeout=timeout)
-            trading_date, _, nse_ts_str, rows = _parse_oi_payload(payload)
-        except Exception as exc:
-            with _STATE_LOCK:
-                _close_session_locked()
-                _CONSECUTIVE_FAILURES += 1
-                backoff = min(
-                    _MAX_BACKOFF_SECONDS,
-                    _BASE_BACKOFF_SECONDS * (2 ** (_CONSECUTIVE_FAILURES - 1)),
-                )
-                now_mono = pytime.monotonic()
-                _COOLDOWN_UNTIL_MONO = now_mono + backoff
-                _LAST_ERROR = str(exc)
-                return _build_snapshot_result_locked(now_mono, from_cache=True, error_msg=_LAST_ERROR)
-
-        with _STATE_LOCK:
-            _CONSECUTIVE_FAILURES = 0
-            _COOLDOWN_UNTIL_MONO = 0.0
-            _LAST_ERROR = None
-            _LAST_FETCH_MONO = pytime.monotonic()
-            _CACHED_SNAPSHOT = (trading_date, nse_ts_str, rows)
-            return _build_snapshot_result_locked(_LAST_FETCH_MONO, from_cache=False)
+        return _fetch_and_store_oi_locked(timeout=timeout)
 
 
 OI_BUILDUP_OPTIONS: Tuple[str, ...] = (

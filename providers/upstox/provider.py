@@ -22,13 +22,20 @@ from core.utils import IST, decode_json_response, localize_ist
 from providers.base import ArrayBundle, TodaySummary
 from providers.common.http_runtime import fetch_json_urls_async
 from providers.common.stream_base import (
+    aggregate_fut_oi_by_symbol,
+    backfill_stream_fut_oi_seed,
     parse_quote_ts_sec,
     secret_fingerprint,
     snapshots_to_summaries,
     to_float,
 )
-from providers.upstox.instruments import resolve_instrument_keys
+from providers.upstox.instruments import (
+    get_upstox_fno_underlyings,
+    resolve_fut_keys,
+    resolve_instrument_keys,
+)
 from providers.upstox.stream import (
+    get_active_upstox_stream,
     get_or_start_upstox_stream,
     stop_upstox_stream,
 )
@@ -44,10 +51,16 @@ _MARKET_OPEN_WALL = time(9, 15)
 _MARKET_CLOSE_WALL = time(15, 30)
 _PRE_SEED_SKIP_CUTOFF = time(9, 20)
 _EMPTY_TODAY_COOLDOWN_SEC = 30.0
+_OI_LIVE_TTL_SEC = 15.0
+_OI_CLOSED_TTL_SEC = 300.0
 
 _SEED_LOCK = threading.Lock()
 _INFLIGHT_SEEDS: Set[Tuple[str, date]] = set()
 _EMPTY_TODAY_UNTIL: Dict[Tuple[str, date], float] = {}
+_OI_CACHE_LOCK = threading.Lock()
+_OI_CACHE: Dict[str, Tuple[float, date, Dict[str, Any]]] = {}
+_OI_SEED_CACHE: Dict[str, Tuple[date, List[Dict[str, Any]]]] = {}
+_OI_BG_INFLIGHT: Set[str] = set()
 
 
 def build_upstox_login_url(client_id: str, redirect_uri: str, state: str = "") -> str:
@@ -232,6 +245,44 @@ def _parse_upstox_batch_quotes(
     return snapshots
 
 
+def _parse_upstox_v3_fut_quotes(
+    payload: Any,
+    fut_key_to_base: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """Parse GET /v3/market-quote/quotes payload into Futures OI entries {key, oi, oi_prev, ts_sec}."""
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        return []
+    data = payload.get("data")
+    if not isinstance(data, dict) or not data:
+        return []
+
+    out: List[Dict[str, Any]] = []
+    for entry_key, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        ikey = str(entry.get("instrument_token") or "").strip()
+        if not ikey or ikey not in fut_key_to_base:
+            alt_key = str(entry_key).replace(":", "|", 1).strip()
+            if alt_key in fut_key_to_base:
+                ikey = alt_key
+        if not ikey or ikey not in fut_key_to_base:
+            continue
+        oi_val = to_float(entry.get("oi"))
+        if oi_val is None or oi_val < 0.0:
+            continue
+        prev_oi_val = to_float(entry.get("previous_oi"))
+        ts_sec = parse_quote_ts_sec(entry.get("last_trade_time")) or parse_quote_ts_sec(entry.get("timestamp"))
+        out.append(
+            {
+                "key": ikey,
+                "oi": oi_val,
+                "oi_prev": prev_oi_val,
+                "ts_sec": ts_sec,
+            }
+        )
+    return out
+
+
 class UpstoxProvider:
     """Upstox v3 Historical/Intraday REST + 1-call Batch Quote + live MarketDataStreamerV3 provider."""
 
@@ -246,10 +297,12 @@ class UpstoxProvider:
         access_token: str,
         use_live_ws: bool = True,
         eq_map: Optional[Dict[str, str]] = None,
+        fut_map: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> None:
         self.access_token = (access_token or "").strip()
         self.use_live_ws = bool(use_live_ws)
         self._eq_map_override = eq_map
+        self._fut_map_override = fut_map
         self._lock = threading.Lock()
         self._last_error: Optional[str] = None
         self._auth_failed: bool = False
@@ -287,15 +340,15 @@ class UpstoxProvider:
             return f"{_UPSTOX_API_BASE}/v3/historical-candle/{enc_key}/minutes/{iv_num}/{to_str}/{from_str}"
         return f"{_UPSTOX_API_BASE}/v3/historical-candle/intraday/{enc_key}/minutes/{iv_num}"
 
-    def _fetch_batch_quotes_sync(
+    def _fetch_quotes_endpoint_sync(
         self,
-        sym_to_key: Dict[str, str],
-        key_to_sym: Dict[str, str],
-        today: date,
+        keys: List[str],
+        endpoint_path: str,
+        parse_fn: Any,
         timeout: int = 10,
+        mark_auth_failed: bool = True,
     ) -> Tuple[List[Dict[str, Any]], bool]:
-        """Fetch /v2/market-quote/quotes in 500-key batches (1 single HTTP GET for <=500 F&O stocks)."""
-        keys = list(sym_to_key.values())
+        """Fetch /v2 or /v3 market-quote/quotes in 500-key batches over shared HTTP/2 session."""
         if not keys:
             return [], True
 
@@ -310,7 +363,7 @@ class UpstoxProvider:
             for i in range(0, len(keys), _UPSTOX_BATCH_QUOTE_MAX)
         ]
 
-        if not self._is_auth_failed():
+        if mark_auth_failed and not self._is_auth_failed():
             self._set_error(None)
 
         async def _run() -> Tuple[List[Dict[str, Any]], bool]:
@@ -321,15 +374,15 @@ class UpstoxProvider:
             ok_all = True
             try:
                 for chunk_keys in chunks:
-                    url = f"{_UPSTOX_API_BASE}/v2/market-quote/quotes?instrument_key={_url_quote(chunk_keys, safe=',|')}"
+                    url = f"{_UPSTOX_API_BASE}{endpoint_path}?instrument_key={_url_quote(chunk_keys, safe=',|')}"
                     chunk_ok = False
                     for attempt in range(2):
                         resp = await sess.get(url, headers=headers, timeout=timeout)
                         code = int(resp.status_code)
                         if code in (401, 403):
                             self._set_error(
-                                "Upstox access token expired or invalid (HTTP 401/403). Generate a fresh daily token.",
-                                auth_failed=True,
+                                f"Upstox access denied on {endpoint_path} (HTTP {code}).",
+                                auth_failed=mark_auth_failed,
                             )
                             return [], False
                         if code == 429:
@@ -343,12 +396,12 @@ class UpstoxProvider:
                                 await asyncio.sleep(0.5)
                                 continue
                             break
-                        snapshots.extend(_parse_upstox_batch_quotes(decode_json_response(resp), key_to_sym, today))
+                        snapshots.extend(parse_fn(decode_json_response(resp)))
                         chunk_ok = True
                         break
                     if not chunk_ok:
                         ok_all = False
-                if ok_all and not self._is_auth_failed():
+                if ok_all and mark_auth_failed and not self._is_auth_failed():
                     self._set_error(None)
                 return snapshots, ok_all
             finally:
@@ -359,6 +412,36 @@ class UpstoxProvider:
             return yahoo_client._run_coro_sync(_run)
         except Exception:
             return [], False
+
+    def _fetch_batch_quotes_sync(
+        self,
+        sym_to_key: Dict[str, str],
+        key_to_sym: Dict[str, str],
+        today: date,
+        timeout: int = 10,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Fetch /v2/market-quote/quotes in 500-key batches (1 single HTTP GET for <=500 F&O stocks)."""
+        return self._fetch_quotes_endpoint_sync(
+            keys=list(sym_to_key.values()),
+            endpoint_path="/v2/market-quote/quotes",
+            parse_fn=lambda payload: _parse_upstox_batch_quotes(payload, key_to_sym, today),
+            timeout=timeout,
+            mark_auth_failed=True,
+        )
+
+    def _fetch_fut_oi_v3_sync(
+        self,
+        fut_key_to_base: Dict[str, str],
+        timeout: int = 10,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Fetch /v3/market-quote/quotes (oi + previous_oi) in 500-key batches for active FUTs."""
+        return self._fetch_quotes_endpoint_sync(
+            keys=list(fut_key_to_base.keys()),
+            endpoint_path="/v3/market-quote/quotes",
+            parse_fn=lambda payload: _parse_upstox_v3_fut_quotes(payload, fut_key_to_base),
+            timeout=timeout,
+            mark_auth_failed=False,
+        )
 
     def _start_background_intraday_seed(
         self,
@@ -413,15 +496,17 @@ class UpstoxProvider:
             return {}, {sym for sym, _ in tasks}
 
         sym_urls: List[Tuple[str, str]] = []
+        unmapped_syms: Set[str] = set()
         for sym, _ in tasks:
             ikey = sym_to_key.get(sym)
             if not ikey:
+                unmapped_syms.add(sym)
                 continue
             s_str, e_str = symbol_ranges.get(sym, (start, end)) if symbol_ranges else (start, end)
             sym_urls.append((sym, self._build_candle_url(ikey, interval, s_str, e_str)))
 
         if not sym_urls:
-            return {}, set()
+            return {}, unmapped_syms
 
         headers = {
             "Accept": "application/json",
@@ -456,10 +541,12 @@ class UpstoxProvider:
                 failed |= {sym for sym, _ in sym_urls if sym not in results}
             elif not failed:
                 self._set_error(None)
+            if unmapped_syms:
+                failed |= unmapped_syms
             return results, failed
         except Exception as exc:
             self._set_error(f"Upstox candle fetch error: {exc}")
-            return {}, {sym for sym, _ in sym_urls}
+            return {}, {sym for sym, _ in tasks}
 
     def fetch_today_summaries(
         self,
@@ -536,23 +623,28 @@ class UpstoxProvider:
             else:
                 self._start_background_intraday_seed(stream, list(sym_to_key.keys()), today)
 
+        status_before = stream.get_status()
+        ws_connected_now = bool(status_before.get("ws_connected"))
+
         bar_interval_sec = 300 if interval == "5m" else 60
         summaries = stream.get_today_summaries(symbols, today, cutoff, bar_interval_sec=bar_interval_sec)
 
-        # If WS has 0 today summaries yet (cold connect, weekend, or post-close), use 1-call Batch Quote (~0.2s)
-        if not summaries:
+        # Refresh via 1-call Batch Quote (~0.2s) whenever WS has no summaries yet OR market is open and
+        # WebSocket is not live-connected (e.g. 403/disconnected) so prices and volumes never freeze at Scan #1.
+        if (not summaries) or (market_open_now and not ws_connected_now):
             cooldown_key = (tok_fp, today)
             in_cooldown = False
             if not market_open_now:
                 with _SEED_LOCK:
                     in_cooldown = pytime.monotonic() < _EMPTY_TODAY_UNTIL.get(cooldown_key, 0.0)
             if in_cooldown:
-                meta.update(stream.get_status())
+                meta.update(status_before)
                 meta["mode"] = "closed_cached"
                 return {}, meta
 
             snapshots, ok = self._fetch_batch_quotes_sync(sym_to_key, key_to_sym, today)
             if self._is_auth_failed():
+                meta.update(stream.get_status())
                 meta["error"] = self.get_last_error()
                 return {}, meta
             if snapshots:
@@ -562,7 +654,7 @@ class UpstoxProvider:
                     # Post-close review on a trading day: backfill 1m burst quietly in background too
                     self._start_background_intraday_seed(stream, list(sym_to_key.keys()), today)
                 meta["mode"] = "batch_quote"
-            elif ok and not market_open_now:
+            elif (not summaries) and ok and not market_open_now:
                 with _SEED_LOCK:
                     _EMPTY_TODAY_UNTIL[cooldown_key] = pytime.monotonic() + _EMPTY_TODAY_COOLDOWN_SEC
                 meta.update(stream.get_status())
@@ -581,3 +673,199 @@ class UpstoxProvider:
 
         meta["mode"] = "rest_fallback"
         return None, meta
+
+    def fetch_oi_snapshot(
+        self,
+        symbols: List[str],
+        background_refresh: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Fetch Futures OI + previous_oi directly from Upstox v3 (/v3/market-quote/quotes + live WSS)
+        aggregated across active monthly FUT contracts per underlying symbol.
+        """
+        if not self.access_token:
+            return {
+                "by_symbol": {},
+                "source": self.provider_id,
+                "source_label": "Upstox FUT OI",
+                "needs_fallback": True,
+                "error": "Upstox access token is missing",
+            }
+        try:
+            sym_to_fut_keys, fut_key_to_base = resolve_fut_keys(symbols, fut_map=self._fut_map_override)
+        except Exception as exc:
+            return {
+                "by_symbol": {},
+                "source": self.provider_id,
+                "source_label": "Upstox FUT OI",
+                "needs_fallback": True,
+                "error": f"Failed loading Upstox FUT instruments: {exc}",
+            }
+        if not sym_to_fut_keys:
+            return None
+
+        now_ist = datetime.now(IST)
+        today_ist = now_ist.date()
+        tok_fp = secret_fingerprint(self.access_token)
+
+        # Backfill deferred FUT OI seed onto newly created stream even during cached hits
+        active_stream = get_active_upstox_stream(self.access_token) if self.use_live_ws else None
+        if active_stream is not None:
+            backfill_stream_fut_oi_seed(
+                stream=active_stream,
+                fut_key_to_sym=fut_key_to_base,
+                today_ist=today_ist,
+                cache_lock=_OI_CACHE_LOCK,
+                oi_cache=_OI_CACHE,
+                oi_seed_cache=_OI_SEED_CACHE,
+                tok_fp=tok_fp,
+            )
+            active_status = active_stream.get_status()
+            if active_status.get("ws_connected"):
+                active_stream.ensure_instruments({}, fut_key_to_sym=fut_key_to_base)
+                if active_status.get("fut_ticks", 0) > 0:
+                    ws_rows, latest_ts = active_stream.get_fut_oi_by_symbol(sym_to_fut_keys)
+                    if ws_rows and any(r.get("oi_prev") is not None for r in ws_rows.values()):
+                        ts_dt = datetime.fromtimestamp(latest_ts, IST) if latest_ts else now_ist
+                        return {
+                            "by_symbol": ws_rows,
+                            "source": self.provider_id,
+                            "source_label": "Upstox FUT OI (WSS)",
+                            "nse_timestamp": ts_dt.strftime("%d-%b-%Y %H:%M:%S"),
+                            "from_cache": False,
+                            "cooldown_seconds": 0.0,
+                            "error": None,
+                        }
+
+        ttl = _OI_LIVE_TTL_SEC if is_market_open(now_ist, background_refresh=True) else _OI_CLOSED_TTL_SEC
+        with _OI_CACHE_LOCK:
+            cached_entry = _OI_CACHE.get(tok_fp)
+            if cached_entry is not None:
+                c_mono, c_day, c_snap = cached_entry
+                if c_day == today_ist and (pytime.monotonic() - c_mono) < ttl:
+                    out_cached = dict(c_snap)
+                    out_cached["from_cache"] = True
+                    return out_cached
+                if background_refresh and c_day == today_ist and tok_fp not in _OI_BG_INFLIGHT:
+                    _OI_BG_INFLIGHT.add(tok_fp)
+
+                    def _bg_refresh() -> None:
+                        try:
+                            self._refresh_upstox_oi_cache(sym_to_fut_keys, fut_key_to_base, tok_fp, today_ist)
+                        finally:
+                            with _OI_CACHE_LOCK:
+                                _OI_BG_INFLIGHT.discard(tok_fp)
+
+                    threading.Thread(target=_bg_refresh, name="upstox_oi_bg", daemon=True).start()
+                    out_cached = dict(c_snap)
+                    out_cached["from_cache"] = True
+                    return out_cached
+
+        return self._refresh_upstox_oi_cache(sym_to_fut_keys, fut_key_to_base, tok_fp, today_ist)
+
+    def _refresh_upstox_oi_cache(
+        self,
+        sym_to_fut_keys: Dict[str, List[str]],
+        fut_key_to_base: Dict[str, str],
+        tok_fp: str,
+        today_ist: date,
+    ) -> Dict[str, Any]:
+        entries, ok = self._fetch_fut_oi_v3_sync(fut_key_to_base)
+        if not entries:
+            return {
+                "by_symbol": {},
+                "source": self.provider_id,
+                "source_label": "Upstox FUT OI",
+                "needs_fallback": True,
+                "error": self.get_last_error() or ("Upstox /v3/market-quote/quotes returned no FUT OI" if ok else "Upstox FUT OI fetch failed"),
+            }
+
+        oi_by_key: Dict[str, float] = {}
+        prev_oi_by_key: Dict[str, Optional[float]] = {}
+        max_ts: Optional[int] = None
+        for item in entries:
+            ikey = item["key"]
+            oi_by_key[ikey] = float(item["oi"])
+            if item.get("oi_prev") is not None:
+                prev_oi_by_key[ikey] = float(item["oi_prev"])
+            if item.get("ts_sec") is not None:
+                max_ts = int(item["ts_sec"]) if max_ts is None else max(max_ts, int(item["ts_sec"]))
+
+        rows = aggregate_fut_oi_by_symbol(
+            sym_to_fut_keys=sym_to_fut_keys,
+            oi_by_key=oi_by_key,
+            prev_oi_by_key=prev_oi_by_key,
+        )
+        if not rows:
+            return {
+                "by_symbol": {},
+                "source": self.provider_id,
+                "source_label": "Upstox FUT OI",
+                "needs_fallback": True,
+                "error": "No valid Upstox FUT OI rows decoded",
+            }
+
+        stream = get_active_upstox_stream(self.access_token) if self.use_live_ws else None
+        if stream is not None:
+            stream.ensure_instruments({}, fut_key_to_sym=fut_key_to_base)
+            stream.seed_fut_oi_snapshots(entries, seed_date=today_ist)
+
+        ts_dt = datetime.fromtimestamp(max_ts, IST) if max_ts else datetime.now(IST)
+        snap = {
+            "by_symbol": rows,
+            "source": self.provider_id,
+            "source_label": "Upstox FUT OI",
+            "nse_timestamp": ts_dt.strftime("%d-%b-%Y %H:%M:%S"),
+            "from_cache": False,
+            "cooldown_seconds": 0.0,
+            "error": None,
+        }
+        with _OI_CACHE_LOCK:
+            _OI_CACHE[tok_fp] = (pytime.monotonic(), today_ist, snap)
+            _OI_SEED_CACHE[tok_fp] = (today_ist, list(entries))
+        return dict(snap)
+
+    def fetch_fno_universe(self, timeout: int = 20) -> Optional[List[str]]:
+        """Derive active NSE equity F&O stock list directly from Upstox instrument master."""
+        del timeout
+        syms = get_upstox_fno_underlyings(force_refresh=True)
+        return syms or None
+
+    def fetch_holidays(self, timeout: int = 6) -> Optional[Set[date]]:
+        """Fetch NSE/NFO trading holidays from Upstox /v2/market/holidays."""
+        import requests
+
+        if not self.access_token:
+            return None
+        resp = requests.get(
+            f"{_UPSTOX_API_BASE}/v2/market/holidays",
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {self.access_token}",
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return None
+        payload = decode_json_response(resp)
+        items = (payload or {}).get("data") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return None
+        hols: Set[date] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            htype = str(item.get("holiday_type") or "").strip().upper()
+            if htype and htype != "TRADING_HOLIDAY":
+                continue
+            closed = {str(ex).strip().upper() for ex in (item.get("closed_exchanges") or [])}
+            if closed and not ({"NSE", "NFO"} & closed):
+                continue
+            dt_str = str(item.get("date") or "").strip()
+            if not dt_str:
+                continue
+            try:
+                hols.add(date.fromisoformat(dt_str))
+            except ValueError:
+                continue
+        return hols or None

@@ -489,6 +489,69 @@ class OiModuleTest(unittest.TestCase):
         with patch.object(oi, "_orjson", fake_orjson):
             self.assertEqual(oi._decode_json_response(RespBytes()), {"ok": True})
 
+    def test_background_refresh_returns_cached_oi_without_blocking(self):
+        import threading
+
+        _reset_oi_state()
+        oi._OI_REFRESH_INFLIGHT = False
+        p_old = _make_payload(
+            "26-Nov-2026 13:30:00",
+            "26-Nov-2026",
+            [{"symbol": "RELIANCE", "latestOI": 1000, "prevOI": 900}],
+        )
+        p_new = _make_payload(
+            "26-Nov-2026 13:32:00",
+            "26-Nov-2026",
+            [{"symbol": "RELIANCE", "latestOI": 1400, "prevOI": 900}],
+        )
+        now = [1000.0]
+        fetch_started = threading.Event()
+        release_fetch = threading.Event()
+        fetch_finished = threading.Event()
+
+        def _fake_fetch(timeout=6):
+            if now[0] < 1020.0:
+                return p_old
+            fetch_started.set()
+            release_fetch.wait(timeout=3.0)
+            return p_new
+
+        orig_refresh_async = oi._refresh_oi_async
+
+        def _wrapped_refresh(timeout):
+            try:
+                orig_refresh_async(timeout)
+            finally:
+                fetch_finished.set()
+
+        try:
+            with (
+                patch.object(oi.pytime, "monotonic", side_effect=lambda: now[0]),
+                patch.object(oi, "is_market_open", return_value=True),
+                patch.object(oi, "_fetch_nse_oi_raw", side_effect=_fake_fetch),
+                patch.object(oi, "_refresh_oi_async", side_effect=_wrapped_refresh),
+            ):
+                r0 = oi.get_oi_snapshot()
+                self.assertEqual(r0["by_symbol"]["RELIANCE"]["oi"], 1000.0)
+
+                # Advance past 45s cache TTL while _fetch_nse_oi_raw blocks on release_fetch:
+                # background_refresh=True must return immediately with old cached snapshot!
+                now[0] = 1060.0
+                r_fast = oi.get_oi_snapshot(background_refresh=True)
+                self.assertTrue(r_fast["from_cache"])
+                self.assertEqual(r_fast["by_symbol"]["RELIANCE"]["oi"], 1000.0)
+                self.assertTrue(fetch_started.wait(timeout=2.0))
+
+                # Unblock background worker -> cache silently updates to 1400
+                release_fetch.set()
+                self.assertTrue(fetch_finished.wait(timeout=2.0))
+                r_after = oi.get_oi_snapshot()
+                self.assertEqual(r_after["by_symbol"]["RELIANCE"]["oi"], 1400.0)
+        finally:
+            release_fetch.set()
+            oi._OI_REFRESH_INFLIGHT = False
+            _reset_oi_state()
+
 
 if __name__ == "__main__":
     unittest.main()

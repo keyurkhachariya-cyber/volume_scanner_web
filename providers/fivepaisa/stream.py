@@ -82,12 +82,14 @@ def build_market_feed_subscribe_payloads(
     scrip_codes: Sequence[str],
     operation: str = "Subscribe",
     batch_size: int = _SUBSCRIBE_BATCH_SIZE,
+    exch_type: str = "C",
 ) -> List[Dict[str, Any]]:
     """Build chunked MarketFeedV3 JSON payloads (50 scrips per frame by default)."""
     codes = [str(c).strip() for c in scrip_codes if str(c).strip()]
     if not codes:
         return []
     step = max(1, int(batch_size))
+    etype = str(exch_type or "C").strip().upper() or "C"
     payloads: List[Dict[str, Any]] = []
     for idx in range(0, len(codes), step):
         chunk = codes[idx : idx + step]
@@ -99,7 +101,7 @@ def build_market_feed_subscribe_payloads(
                 "MarketFeedData": [
                     {
                         "Exch": "N",
-                        "ExchType": "C",
+                        "ExchType": etype,
                         "ScripCode": int(code) if code.isdigit() else code,
                     }
                     for code in chunk
@@ -219,28 +221,55 @@ class FivePaisaMarketStream(BaseMarketStream):
             self._thread = t
         t.start()
 
-    def ensure_instruments(self, key_to_sym: Dict[str, str]) -> None:
-        """Register additional scrip mappings and subscribe new codes if socket is open."""
-        new_codes: List[str] = []
+    def ensure_instruments(
+        self,
+        key_to_sym: Dict[str, str],
+        fut_key_to_sym: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Register additional cash equity or futures mappings and subscribe any unsubscribed codes if live."""
+        pending_eq: List[str] = []
+        pending_fut: List[str] = []
         with self._state_lock:
             for code, sym in key_to_sym.items():
                 code_str = str(code).strip()
-                if code_str not in self.key_to_sym:
-                    new_codes.append(code_str)
                 self.key_to_sym[code_str] = sym
                 self._sym_base_to_sym[sym.removesuffix(".NS").removesuffix(".BO").strip().upper()] = sym
+            if fut_key_to_sym:
+                for fcode, fsym in fut_key_to_sym.items():
+                    code_str = str(fcode).strip()
+                    if not code_str:
+                        continue
+                    self._fut_key_to_sym[code_str] = fsym.removesuffix(".NS").removesuffix(".BO").strip().upper()
             ws_app = self._ws_app
             connected = self._connected
             client_code = self.client_code
+            if connected and ws_app is not None:
+                pending_eq = sorted(c for c in self.key_to_sym if f"C:{c}" not in self._subscribed_keys)
+                pending_fut = sorted(c for c in self._fut_key_to_sym if f"D:{c}" not in self._subscribed_keys)
 
-        if new_codes and ws_app is not None and connected:
-            self._send_subscribe_batches(ws_app, client_code, sorted(new_codes))
+        if ws_app is not None and connected:
+            if pending_eq:
+                self._send_subscribe_batches(ws_app, client_code, pending_eq, exch_type="C")
+            if pending_fut:
+                self._send_subscribe_batches(ws_app, client_code, pending_fut, exch_type="D")
 
-    def _send_subscribe_batches(self, ws_app: Any, client_code: str, codes: Sequence[str]) -> None:
-        payloads = build_market_feed_subscribe_payloads(client_code, codes)
+    def _send_subscribe_batches(
+        self,
+        ws_app: Any,
+        client_code: str,
+        codes: Sequence[str],
+        exch_type: str = "C",
+    ) -> None:
+        etype = str(exch_type or "C").strip().upper() or "C"
+        payloads = build_market_feed_subscribe_payloads(client_code, codes, exch_type=etype)
         for idx, payload in enumerate(payloads):
             try:
                 ws_app.send(json.dumps(payload))
+                with self._state_lock:
+                    for item in payload.get("MarketFeedData") or []:
+                        sc = str(item.get("ScripCode") or "").strip()
+                        if sc:
+                            self._subscribed_keys.add(f"{etype}:{sc}")
                 if idx + 1 < len(payloads):
                     pytime.sleep(0.05)
             except Exception as exc:
@@ -327,14 +356,19 @@ class FivePaisaMarketStream(BaseMarketStream):
         with self._state_lock:
             self._connected = True
             self._last_error = None
+            self._subscribed_keys.clear()
             codes = sorted(self.key_to_sym.keys())
+            fut_codes = sorted(self._fut_key_to_sym.keys())
             client_code = self.client_code
         if codes:
-            self._send_subscribe_batches(ws_app, client_code, codes)
+            self._send_subscribe_batches(ws_app, client_code, codes, exch_type="C")
+        if fut_codes:
+            self._send_subscribe_batches(ws_app, client_code, fut_codes, exch_type="D")
 
     def _on_close(self, *args: Any) -> None:
         with self._state_lock:
             self._connected = False
+            self._subscribed_keys.clear()
 
     def _on_error(self, *args: Any) -> None:
         error = args[-1] if args else "Unknown WebSocket error"
@@ -362,7 +396,12 @@ class FivePaisaMarketStream(BaseMarketStream):
                     if tick.get("Token") not in (None, "")
                     else tick.get("ScripCode", tick.get("Scripcode"))
                 )
-                sym = self.key_to_sym.get(str(raw_code).strip()) if raw_code not in (None, "") else None
+                code_str = str(raw_code).strip() if raw_code not in (None, "") else ""
+                if code_str and code_str in self._fut_key_to_sym:
+                    self._ingest_fut_tick_locked(code_str, tick)
+                    self._tick_count += 1
+                    continue
+                sym = self.key_to_sym.get(code_str) if code_str else None
                 if sym is None:
                     tsym = str(tick.get("Symbol") or "").strip().upper()
                     sym = self._sym_base_to_sym.get(tsym)
@@ -370,6 +409,18 @@ class FivePaisaMarketStream(BaseMarketStream):
                     continue
                 self._ingest_tick_locked(sym, tick)
                 self._tick_count += 1
+
+    def _ingest_fut_tick_locked(self, fut_code: str, tick: Dict[str, Any]) -> None:
+        oi_val = to_float(
+            tick.get("OpenInterest")
+            if tick.get("OpenInterest") is not None
+            else tick.get("OI", tick.get("oi"))
+        )
+        if oi_val is None:
+            return
+        tick_sec = _parse_tick_epoch_sec(tick)
+        feed_date = datetime.fromtimestamp(tick_sec, IST).date() if tick_sec is not None else None
+        self._apply_fut_oi_tick_locked(fut_code, oi_val, tick_sec=tick_sec, feed_date=feed_date)
 
     def _ingest_tick_locked(self, sym: str, tick: Dict[str, Any]) -> None:
         ltp = to_float(tick.get("LastRate") if tick.get("LastRate") is not None else tick.get("LTP"))
@@ -406,6 +457,7 @@ def get_or_start_fivepaisa_stream(
     client_code: str,
     key_to_sym: Dict[str, str],
     auto_start: bool = True,
+    fut_key_to_sym: Optional[Dict[str, str]] = None,
 ) -> Optional[FivePaisaMarketStream]:
     """Return singleton FivePaisaMarketStream for (client_code, token), stopping stale streams."""
     token = (access_token or "").strip()
@@ -428,7 +480,7 @@ def get_or_start_fivepaisa_stream(
     for stale in stale_streams:
         stale.stop()
 
-    stream.ensure_instruments(key_to_sym)
+    stream.ensure_instruments(key_to_sym, fut_key_to_sym=fut_key_to_sym)
     if auto_start:
         stream.start()
         register_stream_stopper("fivepaisa", stop_fivepaisa_stream)
@@ -439,6 +491,39 @@ def get_or_start_fivepaisa_stream(
         if not has_started:
             unregister_stream_stopper("fivepaisa")
     return stream
+
+
+def get_active_fivepaisa_stream(
+    access_token: str,
+    client_code: Optional[str] = None,
+) -> Optional[FivePaisaMarketStream]:
+    """Return active FivePaisaMarketStream if already registered, without starting a new socket."""
+    token = (access_token or "").strip()
+    if not token:
+        return None
+    ccode = (client_code or "").strip() or extract_client_code_from_jwt(token)
+    if not ccode:
+        return None
+    fp = secret_fingerprint(ccode, token)
+    with _STREAM_LOCK:
+        return _ACTIVE_STREAMS.get(fp)
+
+
+def get_fivepaisa_stream_status(
+    access_token: str,
+    client_code: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return live MarketFeedV3 stream status without starting or making network requests."""
+    token = (access_token or "").strip()
+    if not token:
+        return None
+    ccode = (client_code or "").strip() or extract_client_code_from_jwt(token)
+    if not ccode:
+        return None
+    fp = secret_fingerprint(ccode, token)
+    with _STREAM_LOCK:
+        stream = _ACTIVE_STREAMS.get(fp)
+    return stream.get_status() if stream is not None else None
 
 
 def stop_fivepaisa_stream(access_token: Optional[str] = None, client_code: Optional[str] = None) -> None:

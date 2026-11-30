@@ -12,6 +12,7 @@ import base64
 from datetime import date, datetime, time, timedelta
 import hashlib
 import hmac
+import json
 import re
 import struct
 import threading
@@ -21,20 +22,27 @@ from urllib.parse import urlencode
 
 import numpy as np
 
-from core.holidays import get_holidays, is_market_open, is_wss_active_window
-from core.utils import IST, decode_json_response, localize_ist
+from core.holidays import get_holidays, get_previous_trading_day, is_market_open, is_wss_active_window
+from core.utils import CACHE_DIR, IST, decode_json_response, localize_ist
 from providers.base import ArrayBundle, TodaySummary
 from providers.common.http_runtime import fetch_json_urls_async
 from providers.common.stream_base import (
+    aggregate_fut_oi_by_symbol,
+    backfill_stream_fut_oi_seed,
     parse_quote_ts_sec,
     secret_fingerprint,
     snapshots_to_summaries,
     to_float,
 )
-from providers.fivepaisa.instruments import resolve_scrip_codes
+from providers.fivepaisa.instruments import (
+    get_fivepaisa_fno_underlyings,
+    resolve_fut_scrip_codes,
+    resolve_scrip_codes,
+)
 from providers.fivepaisa.stream import (
     decode_jwt_claims,
     extract_client_code_from_jwt,
+    get_active_fivepaisa_stream,
     get_or_start_fivepaisa_stream,
     stop_fivepaisa_stream,
 )
@@ -56,10 +64,27 @@ _MARKET_OPEN_WALL = time(9, 15)
 _MARKET_CLOSE_WALL = time(15, 30)
 _PRE_SEED_SKIP_CUTOFF = time(9, 20)
 _EMPTY_TODAY_COOLDOWN_SEC = 30.0
+_OI_LIVE_TTL_SEC = 20.0
+_OI_CLOSED_TTL_SEC = 300.0
+FIVEPAISA_FUT_OI_BASELINE_FILE = CACHE_DIR / "fivepaisa_fut_oi_baselines.json"
 
 _SEED_LOCK = threading.Lock()
 _INFLIGHT_SEEDS: Set[Tuple[str, date]] = set()
 _EMPTY_TODAY_UNTIL: Dict[Tuple[str, date], float] = {}
+_OI_CACHE_LOCK = threading.Lock()
+_OI_CACHE: Dict[str, Tuple[float, date, Dict[str, Any]]] = {}
+_OI_SEED_CACHE: Dict[str, Tuple[date, List[Dict[str, Any]]]] = {}
+_OI_BG_INFLIGHT: Set[str] = set()
+
+
+def _should_save_closing_oi_baseline(now_ist: datetime, today_ist: date) -> bool:
+    """Persist closing 5paisa FUT OI baseline only on actual trading days after 15:30 IST close."""
+    return (
+        today_ist.weekday() < 5
+        and today_ist not in get_holidays(background_refresh=True)
+        and not is_market_open(now_ist, background_refresh=True)
+        and now_ist.time() >= _MARKET_CLOSE_WALL
+    )
 
 
 def generate_totp_code(totp_or_secret: str, for_time: Optional[float] = None) -> str:
@@ -362,6 +387,98 @@ def _parse_fivepaisa_market_feed(
     return snapshots, True
 
 
+def _parse_fivepaisa_fut_oi_feed(
+    payload: Any,
+    fut_code_to_base: Dict[str, str],
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Parse POST /V1/MarketFeed (ExchType='D') response into Futures OI entries {key, oi, ts_sec}."""
+    if not isinstance(payload, dict):
+        return [], False
+    head = payload.get("head")
+    if isinstance(head, dict) and head.get("status") not in (0, "0", None):
+        return [], False
+    body = payload.get("body")
+    if not isinstance(body, dict) or body.get("Status") not in (0, "0", None):
+        return [], False
+    raw_items = body.get("Data")
+    if not isinstance(raw_items, list):
+        raw_items = body.get("MarketFeedData") if raw_items is None else raw_items
+    if raw_items is None:
+        return [], True
+    if not isinstance(raw_items, list):
+        return [], True
+
+    entries: List[Dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_code = (
+            item.get("Token")
+            if item.get("Token") not in (None, "")
+            else item.get("ScripCode", item.get("Scripcode"))
+        )
+        code_str = str(raw_code or "").strip()
+        if not code_str or code_str not in fut_code_to_base:
+            continue
+        oi_val = to_float(
+            item.get("OpenInterest")
+            if item.get("OpenInterest") is not None
+            else item.get("OI", item.get("oi"))
+        )
+        if oi_val is None or oi_val < 0.0:
+            continue
+        ts_sec = None
+        for ts_key in ("LastTradedTime", "LastTradeTime", "TickDt"):
+            ts_sec = parse_quote_ts_sec(item.get(ts_key))
+            if ts_sec is not None:
+                break
+        entries.append({"key": code_str, "oi": oi_val, "ts_sec": ts_sec})
+    return entries, True
+
+
+def _load_fut_oi_baseline(prev_day: date) -> Dict[str, Optional[float]]:
+    """Load saved 5paisa closing Futures OI baseline {BASE_SYM: oi} for prev_day if present."""
+    if not FIVEPAISA_FUT_OI_BASELINE_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(FIVEPAISA_FUT_OI_BASELINE_FILE.read_text(encoding="utf-8"))
+        day_map = raw.get(prev_day.isoformat()) if isinstance(raw, dict) else None
+        if isinstance(day_map, dict):
+            return {
+                str(k).upper(): float(v)
+                for k, v in day_map.items()
+                if to_float(v) is not None
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _save_fut_oi_baseline(trading_day: date, rows: Dict[str, Dict[str, Optional[float]]]) -> None:
+    """Persist closing 5paisa Futures OI snapshot for next trading day's oi_prev baseline."""
+    snap = {
+        str(sym).upper(): float(rec["oi"])
+        for sym, rec in rows.items()
+        if isinstance(rec, dict) and to_float(rec.get("oi")) is not None and float(rec["oi"]) >= 0.0
+    }
+    if not snap:
+        return
+    try:
+        existing: Dict[str, Any] = {}
+        if FIVEPAISA_FUT_OI_BASELINE_FILE.exists():
+            loaded = json.loads(FIVEPAISA_FUT_OI_BASELINE_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        existing[trading_day.isoformat()] = snap
+        # Keep only most recent 10 trading days cleanly
+        recent_keys = sorted(existing.keys())[-10:]
+        pruned = {k: existing[k] for k in recent_keys}
+        FIVEPAISA_FUT_OI_BASELINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        FIVEPAISA_FUT_OI_BASELINE_FILE.write_text(json.dumps(pruned), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _resolve_market_windows(today: date, cutoff: time) -> Tuple[bool, bool]:
     """Return (market_open_now, wss_active_now) for a given IST date and time."""
     now_ist = datetime.combine(today, cutoff, tzinfo=IST)
@@ -401,12 +518,14 @@ class FivePaisaProvider:
         use_live_ws: bool = True,
         eq_map: Optional[Dict[str, str]] = None,
         user_key: str = "",
+        fo_map: Optional[Dict[str, list]] = None,
     ) -> None:
         self.access_token = (access_token or "").strip()
         self.client_code = (client_code or "").strip() or extract_client_code_from_jwt(self.access_token)
         self.user_key = (user_key or "").strip() or _extract_user_key_from_jwt(self.access_token)
         self.use_live_ws = bool(use_live_ws)
         self._eq_map_override = eq_map
+        self._fo_map_override = fo_map
         self._lock = threading.Lock()
         self._last_error: Optional[str] = None
         self._auth_failed: bool = False
@@ -482,20 +601,17 @@ class FivePaisaProvider:
             meta["mode"] = "rest_seed"
         return seeded_bundles, failed, False
 
-    def _fetch_batch_quotes_sync(
+    def _post_market_feed_sync(
         self,
-        sym_to_code: Dict[str, str],
-        code_to_sym: Dict[str, str],
-        today: date,
+        codes: List[str],
+        exch_type: str,
+        parse_fn: Any,
         timeout: int = 10,
+        mark_auth_failed: bool = True,
     ) -> Tuple[List[Dict[str, Any]], bool]:
-        """
-        Fetch POST /V1/MarketFeed in 50-scrip chunks concurrently (5 POSTs for ~218 F&O stocks)
-        on the shared persistent HTTP/2 session, matching Upstox Batch Quote speed (~0.25s)
-        within 5paisa's 50-scrip and rate-limit constraints.
-        """
-        codes = [str(c).strip() for c in sym_to_code.values() if str(c).strip()]
-        if not codes:
+        """Shared chunked POST /V1/MarketFeed runner for ExchType 'C' (cash) or 'D' (Futures OI)."""
+        clean_codes = [str(c).strip() for c in codes if str(c).strip()]
+        if not clean_codes:
             return [], True
         if not (self.access_token and self.client_code and self.user_key):
             return [], False
@@ -507,9 +623,10 @@ class FivePaisaProvider:
             "Content-Type": "application/json",
             "Authorization": f"bearer {self.access_token}",
         }
+        etype = str(exch_type or "C").strip().upper() or "C"
         chunks = [
-            codes[i : i + _FIVEPAISA_BATCH_FEED_MAX]
-            for i in range(0, len(codes), _FIVEPAISA_BATCH_FEED_MAX)
+            clean_codes[i : i + _FIVEPAISA_BATCH_FEED_MAX]
+            for i in range(0, len(clean_codes), _FIVEPAISA_BATCH_FEED_MAX)
         ]
         limiter_key = f"fivepaisa_mf:{secret_fingerprint(self.user_key, self.client_code, self.access_token)}"
 
@@ -531,17 +648,17 @@ class FivePaisaProvider:
 
             async def _post_chunk(chunk_idx: int) -> Tuple[int, List[Dict[str, Any]], bool, bool]:
                 async with sem:
-                    if self._is_auth_failed():
+                    if mark_auth_failed and self._is_auth_failed():
                         return chunk_idx, [], False, False
                     await limiter.acquire()
-                    if self._is_auth_failed():
+                    if mark_auth_failed and self._is_auth_failed():
                         return chunk_idx, [], False, False
                     payload = {
                         "head": {"Key": self.user_key},
                         "body": {
                             "ClientCode": self.client_code,
                             "MarketFeedData": [
-                                {"Exch": "N", "ExchType": "C", "ScripCode": code, "ScripData": ""}
+                                {"Exch": "N", "ExchType": etype, "ScripCode": code, "ScripData": ""}
                                 for code in chunks[chunk_idx]
                             ],
                             "LastRequestTime": "/Date(0)/",
@@ -554,7 +671,7 @@ class FivePaisaProvider:
                         if code in (401, 403):
                             self._set_error(
                                 "5paisa access token expired or invalid (HTTP 401/403). Run TOTP/OAuth login again.",
-                                auth_failed=True,
+                                auth_failed=mark_auth_failed,
                             )
                             return chunk_idx, [], False, False
                         if code == 429:
@@ -562,12 +679,12 @@ class FivePaisaProvider:
                             return chunk_idx, [], False, True
                         if code != 200:
                             return chunk_idx, [], False, code >= 500
-                        snaps, ok = _parse_fivepaisa_market_feed(decode_json_response(resp), code_to_sym, today)
+                        snaps, ok = parse_fn(decode_json_response(resp))
                         return chunk_idx, snaps, ok, False
                     except Exception:
                         return chunk_idx, [], False, True
 
-            if not self._is_auth_failed():
+            if mark_auth_failed and not self._is_auth_failed():
                 self._set_error(None)
             snapshots: List[Dict[str, Any]] = []
             retry_indices: List[int] = []
@@ -577,14 +694,14 @@ class FivePaisaProvider:
                 for idx, chunk_snaps, ok, retryable in wave1:
                     if ok:
                         snapshots.extend(chunk_snaps)
-                    elif self._is_auth_failed():
+                    elif mark_auth_failed and self._is_auth_failed():
                         return [], False
                     else:
                         ok_all = False
                         if retryable:
                             retry_indices.append(idx)
 
-                if retry_indices and not self._is_auth_failed():
+                if retry_indices and (not mark_auth_failed or not self._is_auth_failed()):
                     await asyncio.sleep(1.25 if "429" in (self.get_last_error() or "") else 0.5)
                     wave2 = await asyncio.gather(*(_post_chunk(i) for i in retry_indices))
                     retried_ok = True
@@ -596,9 +713,9 @@ class FivePaisaProvider:
                     # Only clear wave1 failure if every failed chunk was retried and succeeded cleanly
                     ok_all = retried_ok and (len(retry_indices) == sum(1 for _, _, ok, _ in wave1 if not ok))
 
-                if ok_all and not self._is_auth_failed():
+                if ok_all and mark_auth_failed and not self._is_auth_failed():
                     self._set_error(None)
-                return snapshots, (ok_all and not self._is_auth_failed())
+                return snapshots, (ok_all and (not mark_auth_failed or not self._is_auth_failed()))
             finally:
                 if close_ephemeral:
                     await sess.__aexit__(None, None, None)
@@ -607,6 +724,36 @@ class FivePaisaProvider:
             return yahoo_client._run_coro_sync(_run)
         except Exception:
             return [], False
+
+    def _fetch_batch_quotes_sync(
+        self,
+        sym_to_code: Dict[str, str],
+        code_to_sym: Dict[str, str],
+        today: date,
+        timeout: int = 10,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Fetch POST /V1/MarketFeed (ExchType='C') in 50-scrip chunks concurrently."""
+        return self._post_market_feed_sync(
+            codes=list(sym_to_code.values()),
+            exch_type="C",
+            parse_fn=lambda payload: _parse_fivepaisa_market_feed(payload, code_to_sym, today),
+            timeout=timeout,
+            mark_auth_failed=True,
+        )
+
+    def _fetch_fut_oi_feed_sync(
+        self,
+        fut_code_to_base: Dict[str, str],
+        timeout: int = 10,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Fetch POST /V1/MarketFeed (ExchType='D') in 50-scrip chunks for live Futures OpenInterest."""
+        return self._post_market_feed_sync(
+            codes=list(fut_code_to_base.keys()),
+            exch_type="D",
+            parse_fn=lambda payload: _parse_fivepaisa_fut_oi_feed(payload, fut_code_to_base),
+            timeout=timeout,
+            mark_auth_failed=False,
+        )
 
     def fetch_bars(
         self,
@@ -633,15 +780,17 @@ class FivePaisaProvider:
             return {}, {sym for sym, _ in tasks}
 
         sym_urls: List[Tuple[str, str]] = []
+        unmapped_syms: Set[str] = set()
         for sym, _ in tasks:
             code = sym_to_code.get(sym)
             if not code:
+                unmapped_syms.add(sym)
                 continue
             s_str, e_str = symbol_ranges.get(sym, (start, end)) if symbol_ranges else (start, end)
             sym_urls.append((sym, self._build_candle_url(code, interval, s_str, e_str)))
 
         if not sym_urls:
-            return {}, set()
+            return {}, unmapped_syms
 
         headers = {
             "Accept": "application/json",
@@ -677,10 +826,12 @@ class FivePaisaProvider:
                 failed |= {sym for sym, _ in sym_urls if sym not in results}
             elif not failed:
                 self._set_error(None)
+            if unmapped_syms:
+                failed |= unmapped_syms
             return results, failed
         except Exception as exc:
             self._set_error(f"5paisa candle fetch error: {exc}")
-            return {}, {sym for sym, _ in sym_urls}
+            return {}, {sym for sym, _ in tasks}
 
     def fetch_today_summaries(
         self,
@@ -862,3 +1013,190 @@ class FivePaisaProvider:
 
         meta["mode"] = "rest_fallback"
         return None, meta
+
+    def fetch_oi_snapshot(
+        self,
+        symbols: List[str],
+        background_refresh: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Fetch Futures Open Interest directly from 5paisa (MarketFeedV3 WSS or V1/MarketFeed ExchType='D')
+        with local closing baseline tracking for oi_prev; signals Open API fallback when prev_oi
+        baseline is missing or 5paisa feed fails.
+        """
+        if not self.access_token:
+            return {
+                "by_symbol": {},
+                "source": self.provider_id,
+                "source_label": "5paisa FUT OI",
+                "needs_fallback": True,
+                "error": "5paisa access token is missing",
+            }
+        try:
+            sym_to_codes, code_to_base = resolve_fut_scrip_codes(symbols, fo_map=self._fo_map_override)
+        except Exception as exc:
+            return {
+                "by_symbol": {},
+                "source": self.provider_id,
+                "source_label": "5paisa FUT OI",
+                "needs_fallback": True,
+                "error": f"Failed loading 5paisa F&O ScripMaster: {exc}",
+            }
+        if not sym_to_codes:
+            return None
+
+        now_ist = datetime.now(IST)
+        today_ist = now_ist.date()
+        prev_day = get_previous_trading_day(today_ist)
+        prev_oi_by_sym = _load_fut_oi_baseline(prev_day)
+        tok_fp = secret_fingerprint(self.client_code, self.access_token)
+
+        # Backfill deferred FUT OI seed onto newly created stream even during cached hits
+        active_stream = get_active_fivepaisa_stream(self.access_token, self.client_code) if (self.use_live_ws and self.client_code) else None
+        if active_stream is not None:
+            backfill_stream_fut_oi_seed(
+                stream=active_stream,
+                fut_key_to_sym=code_to_base,
+                today_ist=today_ist,
+                cache_lock=_OI_CACHE_LOCK,
+                oi_cache=_OI_CACHE,
+                oi_seed_cache=_OI_SEED_CACHE,
+                tok_fp=tok_fp,
+            )
+            active_status = active_stream.get_status()
+            if active_status.get("ws_connected"):
+                active_stream.ensure_instruments({}, fut_key_to_sym=code_to_base)
+                if active_status.get("fut_ticks", 0) > 0:
+                    ws_rows, latest_ts = active_stream.get_fut_oi_by_symbol(
+                        sym_to_codes, prev_oi_by_sym=prev_oi_by_sym or None
+                    )
+                    if ws_rows:
+                        if _should_save_closing_oi_baseline(now_ist, today_ist):
+                            _save_fut_oi_baseline(today_ist, ws_rows)
+                        ts_dt = datetime.fromtimestamp(latest_ts, IST) if latest_ts else now_ist
+                        has_prev = any(r.get("oi_prev") is not None for r in ws_rows.values())
+                        return {
+                            "by_symbol": ws_rows,
+                            "source": self.provider_id,
+                            "source_label": "5paisa FUT OI (WSS)",
+                            "nse_timestamp": ts_dt.strftime("%d-%b-%Y %H:%M:%S"),
+                            "from_cache": False,
+                            "cooldown_seconds": 0.0,
+                            "needs_fallback": not has_prev,
+                            "error": (
+                                f"5paisa prev_oi baseline unavailable for {prev_day.isoformat()}"
+                                if not has_prev
+                                else None
+                            ),
+                        }
+
+        if not (self.user_key and self.client_code):
+            return {
+                "by_symbol": {},
+                "source": self.provider_id,
+                "source_label": "5paisa FUT OI",
+                "needs_fallback": True,
+                "error": "5paisa UserKey/ClientCode required for REST Futures OI feed",
+            }
+
+        ttl = _OI_LIVE_TTL_SEC if is_market_open(now_ist, background_refresh=True) else _OI_CLOSED_TTL_SEC
+        with _OI_CACHE_LOCK:
+            cached_entry = _OI_CACHE.get(tok_fp)
+            if cached_entry is not None:
+                c_mono, c_day, c_snap = cached_entry
+                if c_day == today_ist and (pytime.monotonic() - c_mono) < ttl:
+                    out_cached = dict(c_snap)
+                    out_cached["from_cache"] = True
+                    return out_cached
+                if background_refresh and c_day == today_ist and tok_fp not in _OI_BG_INFLIGHT:
+                    _OI_BG_INFLIGHT.add(tok_fp)
+
+                    def _bg_refresh() -> None:
+                        try:
+                            self._refresh_fivepaisa_oi_cache(
+                                sym_to_codes, code_to_base, prev_oi_by_sym, tok_fp, today_ist, prev_day
+                            )
+                        finally:
+                            with _OI_CACHE_LOCK:
+                                _OI_BG_INFLIGHT.discard(tok_fp)
+
+                    threading.Thread(target=_bg_refresh, name="fivepaisa_oi_bg", daemon=True).start()
+                    out_cached = dict(c_snap)
+                    out_cached["from_cache"] = True
+                    return out_cached
+
+        return self._refresh_fivepaisa_oi_cache(
+            sym_to_codes, code_to_base, prev_oi_by_sym, tok_fp, today_ist, prev_day
+        )
+
+    def _refresh_fivepaisa_oi_cache(
+        self,
+        sym_to_codes: Dict[str, List[str]],
+        code_to_base: Dict[str, str],
+        prev_oi_by_sym: Dict[str, Optional[float]],
+        tok_fp: str,
+        today_ist: date,
+        prev_day: date,
+    ) -> Dict[str, Any]:
+        entries, ok = self._fetch_fut_oi_feed_sync(code_to_base)
+        if not entries:
+            return {
+                "by_symbol": {},
+                "source": self.provider_id,
+                "source_label": "5paisa FUT OI",
+                "needs_fallback": True,
+                "error": self.get_last_error() or ("5paisa MarketFeed returned no FUT OI" if ok else "5paisa FUT OI fetch failed"),
+            }
+
+        oi_by_key: Dict[str, float] = {}
+        max_ts: Optional[int] = None
+        for item in entries:
+            oi_by_key[item["key"]] = float(item["oi"])
+            if item.get("ts_sec") is not None:
+                max_ts = int(item["ts_sec"]) if max_ts is None else max(max_ts, int(item["ts_sec"]))
+
+        rows = aggregate_fut_oi_by_symbol(
+            sym_to_fut_keys=sym_to_codes,
+            oi_by_key=oi_by_key,
+            prev_oi_by_sym=prev_oi_by_sym or None,
+        )
+        now_ist = datetime.now(IST)
+        if rows and _should_save_closing_oi_baseline(now_ist, today_ist):
+            _save_fut_oi_baseline(today_ist, rows)
+
+        stream = get_active_fivepaisa_stream(self.access_token, self.client_code) if (self.use_live_ws and self.client_code) else None
+        if stream is not None:
+            stream.ensure_instruments({}, fut_key_to_sym=code_to_base)
+            stream.seed_fut_oi_snapshots(entries, seed_date=today_ist)
+
+        has_prev = any(r.get("oi_prev") is not None for r in rows.values())
+        ts_dt = datetime.fromtimestamp(max_ts, IST) if max_ts else now_ist
+        snap = {
+            "by_symbol": rows,
+            "source": self.provider_id,
+            "source_label": "5paisa FUT OI",
+            "nse_timestamp": ts_dt.strftime("%d-%b-%Y %H:%M:%S"),
+            "from_cache": False,
+            "cooldown_seconds": 0.0,
+            "needs_fallback": not has_prev,
+            "error": (
+                f"5paisa prev_oi baseline unavailable for {prev_day.isoformat()}"
+                if not has_prev
+                else None
+            ),
+        }
+        with _OI_CACHE_LOCK:
+            _OI_CACHE[tok_fp] = (pytime.monotonic(), today_ist, snap)
+            _OI_SEED_CACHE[tok_fp] = (today_ist, list(entries))
+        return dict(snap)
+
+    def fetch_fno_universe(self, timeout: int = 25) -> Optional[List[str]]:
+        """Derive active NSE equity F&O stock list directly from 5paisa ScripMaster."""
+        del timeout
+        syms = get_fivepaisa_fno_underlyings(force_refresh=True)
+        return syms or None
+
+    def fetch_holidays(self, timeout: int = 6) -> Optional[Set[date]]:
+        """5paisa Xstream API does not expose a dedicated market holiday master endpoint."""
+        del timeout
+        return None
