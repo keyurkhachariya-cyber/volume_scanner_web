@@ -536,23 +536,28 @@ class UpstoxProvider:
             else:
                 self._start_background_intraday_seed(stream, list(sym_to_key.keys()), today)
 
+        status_before = stream.get_status()
+        ws_connected_now = bool(status_before.get("ws_connected"))
+
         bar_interval_sec = 300 if interval == "5m" else 60
         summaries = stream.get_today_summaries(symbols, today, cutoff, bar_interval_sec=bar_interval_sec)
 
-        # If WS has 0 today summaries yet (cold connect, weekend, or post-close), use 1-call Batch Quote (~0.2s)
-        if not summaries:
+        # Refresh via 1-call Batch Quote (~0.2s) whenever WS has no summaries yet OR market is open and
+        # WebSocket is not live-connected (e.g. 403/disconnected) so prices and volumes never freeze at Scan #1.
+        if (not summaries) or (market_open_now and not ws_connected_now):
             cooldown_key = (tok_fp, today)
             in_cooldown = False
             if not market_open_now:
                 with _SEED_LOCK:
                     in_cooldown = pytime.monotonic() < _EMPTY_TODAY_UNTIL.get(cooldown_key, 0.0)
             if in_cooldown:
-                meta.update(stream.get_status())
+                meta.update(status_before)
                 meta["mode"] = "closed_cached"
                 return {}, meta
 
             snapshots, ok = self._fetch_batch_quotes_sync(sym_to_key, key_to_sym, today)
             if self._is_auth_failed():
+                meta.update(stream.get_status())
                 meta["error"] = self.get_last_error()
                 return {}, meta
             if snapshots:
@@ -562,7 +567,7 @@ class UpstoxProvider:
                     # Post-close review on a trading day: backfill 1m burst quietly in background too
                     self._start_background_intraday_seed(stream, list(sym_to_key.keys()), today)
                 meta["mode"] = "batch_quote"
-            elif ok and not market_open_now:
+            elif (not summaries) and ok and not market_open_now:
                 with _SEED_LOCK:
                     _EMPTY_TODAY_UNTIL[cooldown_key] = pytime.monotonic() + _EMPTY_TODAY_COOLDOWN_SEC
                 meta.update(stream.get_status())

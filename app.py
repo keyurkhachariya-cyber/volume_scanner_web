@@ -1189,6 +1189,7 @@ with st.sidebar:
         fivepaisa_live_ws,
     )
     ws_stream_connected = bool(active_ws_status and active_ws_status.get("ws_connected"))
+    ws_stream_blocked = bool(active_ws_status and active_ws_status.get("ws_blocked"))
     if not live_ws_active:
         st.session_state._ws_auto_armed_key = None
     elif ws_stream_connected and is_market_open(datetime.now(IST), background_refresh=True):
@@ -1375,6 +1376,11 @@ def render_scanner(
         fivepaisa_live_ws,
     )
     stream_connected_now = bool(stream_status and stream_status.get("ws_connected"))
+    stream_blocked_now = bool(stream_status and stream_status.get("ws_blocked"))
+    effective_refresh_seconds = int(refresh_seconds)
+    if live_ws_selected and market_open and not stream_connected_now:
+        min_fallback_sec = 15 if stream_blocked_now else 10
+        effective_refresh_seconds = max(effective_refresh_seconds, min_fallback_sec)
     cur_ws_ticks = stream_status.get("ticks") if isinstance(stream_status, dict) else None
     warm_wss_ready = (
         market_open
@@ -1390,7 +1396,7 @@ def render_scanner(
         should_scan = _should_auto_scan(
             now=now,
             last_scan_dt=cadence_last_dt,
-            refresh_seconds=refresh_seconds,
+            refresh_seconds=effective_refresh_seconds,
             market_open=market_open,
             holidays_set=holidays_set,
             skip_auto_scan=skip_once,
@@ -1531,7 +1537,14 @@ def render_scanner(
                         fivepaisa_client_code,
                         fivepaisa_live_ws,
                     )
-                    if post_ws and (post_ws.get("ws_connected") or post_ws.get("ws_started")):
+                    if post_ws and (
+                        post_ws.get("ws_connected")
+                        or (
+                            post_ws.get("ws_started")
+                            and not post_ws.get("ws_blocked")
+                            and not post_ws.get("error")
+                        )
+                    ):
                         arm_k = _ws_arm_key(data_source, upstox_token, fivepaisa_token, fivepaisa_client_code)
                         if arm_k and arm_k != st.session_state.get("_ws_auto_armed_key"):
                             st.session_state._ws_auto_armed_key = arm_k
@@ -1546,9 +1559,13 @@ def render_scanner(
                 info_slot.caption(
                     f"⚡ **Live WSS streaming** (every {refresh_seconds}s directly from WebSocket memory feed — zero REST polling)."
                 )
+            elif live_ws_selected and not stream_connected_now:
+                info_slot.caption(
+                    f"⏱️ **Auto-refresh active** via Batch Quote REST (every {effective_refresh_seconds}s — WebSocket not connected)."
+                )
             else:
                 info_slot.caption(
-                    f"⏱️ **Auto-refresh active** (every {refresh_seconds}s). "
+                    f"⏱️ **Auto-refresh active** (every {effective_refresh_seconds}s). "
                     "Updating in the background without full-page reloads."
                 )
         else:
@@ -1861,9 +1878,14 @@ def render_scanner(
 
 
 # Bind fragment dynamically with run_every when auto_refresh is enabled
+fragment_run_every = (
+    (max(refresh_seconds, 15) if (live_ws_active and ws_stream_blocked and not ws_stream_connected) else refresh_seconds)
+    if auto_refresh
+    else None
+)
 scanner_fragment = st.fragment(
     render_scanner,
-    run_every=refresh_seconds if auto_refresh else None,
+    run_every=fragment_run_every,
 )
 
 scanner_fragment(

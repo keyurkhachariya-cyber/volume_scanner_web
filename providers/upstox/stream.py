@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import atexit
 from datetime import date, datetime
+import ssl
 import threading
 import time as pytime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from core.utils import IST
+import requests
+
+from core.utils import IST, decode_json_response
 from providers.common.stream_base import (
     BaseMarketStream,
     register_stream_stopper,
@@ -23,6 +26,161 @@ from providers.common.stream_base import (
 
 _STREAM_LOCK = threading.Lock()
 _ACTIVE_STREAMS: Dict[str, "UpstoxMarketStream"] = {}
+_UPSTOX_WS_AUTHORIZE_URL = "https://api.upstox.com/v3/feed/market-data-feed/authorize"
+_UPSTOX_WS_FEED_URL = "wss://api.upstox.com/v3/feed/market-data-feed"
+_WS_BLOCKED_COOLDOWN_SEC = 120.0
+
+
+def _format_ws_error(raw_error: Any, status_code: Optional[int] = None) -> Tuple[str, bool]:
+    """Normalize Upstox WS errors and flag fatal 401/403 handshake or token rejections."""
+    raw_text = str(raw_error or "").strip()
+    head = raw_text.split(" -+-+- ", 1)[0].strip() if " -+-+- " in raw_text else raw_text
+    low = head.lower()
+
+    is_401 = (status_code == 401) or ("401" in low) or ("unauthorized" in low) or ("udapi100050" in low)
+    is_403 = (status_code == 403) or ("403" in low) or ("forbidden" in low) or ("udapi100067" in low)
+
+    if is_403:
+        detail = head or "Handshake status 403 Forbidden"
+        if "403" not in detail:
+            detail = f"403 Forbidden ({detail})"
+        return (
+            f"{detail} — close other open Upstox/bot WS streams (max 2 concurrent on standard plans / 5 on Upstox Plus) "
+            "or verify a fresh standard OAuth token. Using live Batch Quote REST fallback.",
+            True,
+        )
+    if is_401:
+        detail = head or "401 Unauthorized"
+        if "401" not in detail:
+            detail = f"401 Unauthorized ({detail})"
+        return (
+            f"{detail} — Upstox access token expired or invalid. Generate a fresh token in the sidebar.",
+            True,
+        )
+    return (head or raw_text, False)
+
+
+def _safe_decode_json(resp: Any) -> Any:
+    """Decode JSON body safely even when edge gateways return non-JSON HTML."""
+    try:
+        return decode_json_response(resp)
+    except Exception:
+        return None
+
+
+def _authorize_ws_feed_url(access_token: str) -> Tuple[str, Dict[str, str], Optional[str], bool]:
+    """Fetch a single-use authorized WSS URL from Upstox v3 authorize API, or fall back cleanly."""
+    token = (access_token or "").strip()
+    fallback_headers = {"Authorization": f"Bearer {token}"}
+    try:
+        resp = requests.get(
+            _UPSTOX_WS_AUTHORIZE_URL,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=(3.0, 4.0),
+        )
+    except Exception:
+        return _UPSTOX_WS_FEED_URL, fallback_headers, None, False
+
+    if resp.status_code == 200:
+        payload = _safe_decode_json(resp)
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            if isinstance(data, dict):
+                uri = str(
+                    data.get("authorizedRedirectUri") or data.get("authorized_redirect_uri") or ""
+                ).strip()
+                if uri.startswith(("ws://", "wss://")):
+                    return uri, {}, None, False
+        return _UPSTOX_WS_FEED_URL, fallback_headers, None, False
+
+    if resp.status_code in (401, 403):
+        payload = _safe_decode_json(resp)
+        detail = f"HTTP {resp.status_code}"
+        if isinstance(payload, dict):
+            errs = payload.get("errors")
+            if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+                code = str(errs[0].get("errorCode") or "").strip()
+                msg = str(errs[0].get("message") or "").strip()
+                joined = ": ".join(p for p in (code, msg) if p)
+                if joined:
+                    detail = joined
+        clean_msg, fatal = _format_ws_error(detail, status_code=resp.status_code)
+        return "", {}, clean_msg, fatal
+
+    return _UPSTOX_WS_FEED_URL, fallback_headers, None, False
+
+
+def _create_market_data_streamer(
+    upstox_client_mod: Any,
+    api_client: Any,
+    keys: List[str],
+    authorize_fn: Callable[[], Tuple[str, Dict[str, str], Optional[str], bool]],
+) -> Any:
+    """Create a MarketDataStreamerV3 that resolves /authorize first when using the real SDK."""
+    streamer_cls = getattr(upstox_client_mod, "MarketDataStreamerV3", None)
+    feeder_cls = getattr(upstox_client_mod, "MarketDataFeederV3", None)
+    if feeder_cls is None:
+        try:
+            from upstox_client.feeder.market_data_feeder_v3 import MarketDataFeederV3 as _FeederV3
+
+            feeder_cls = _FeederV3
+        except Exception:
+            feeder_cls = None
+    if not (isinstance(streamer_cls, type) and isinstance(feeder_cls, type)):
+        return streamer_cls(api_client, keys, "full")
+
+    import websocket
+
+    class _AuthorizedMarketDataFeederV3(feeder_cls):  # type: ignore[misc,valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._authorize_fn = authorize_fn
+            super().__init__(*args, **kwargs)
+
+        def connect(self) -> None:
+            if self.ws and self.ws.sock:
+                return
+            ws_url, headers, auth_err, fatal = self._authorize_fn()
+            if auth_err and fatal:
+                if self.on_error:
+                    self.on_error(None, auth_err)
+                return
+            sslopt = {
+                "cert_reqs": ssl.CERT_NONE,
+                "check_hostname": False,
+            }
+            ws_kwargs: Dict[str, Any] = {
+                "on_open": self.on_open,
+                "on_message": self.on_message,
+                "on_error": self.on_error,
+                "on_close": self.on_close,
+            }
+            if headers:
+                ws_kwargs["header"] = headers
+            self.ws = websocket.WebSocketApp(ws_url, **ws_kwargs)
+            threading.Thread(
+                target=self.ws.run_forever,
+                kwargs={"sslopt": sslopt},
+                daemon=True,
+            ).start()
+
+        def disconnect(self) -> None:
+            if self.ws is not None:
+                super().disconnect()
+
+    class _AuthorizedMarketDataStreamerV3(streamer_cls):  # type: ignore[misc,valid-type]
+        def connect(self) -> None:
+            self.feeder = _AuthorizedMarketDataFeederV3(
+                api_client=self.api_client,
+                instrumentKeys=self.instrumentKeys,
+                mode=self.mode,
+                on_open=self.handle_open,
+                on_message=self.handle_message,
+                on_error=self.handle_error,
+                on_close=self.handle_close,
+            )
+            self.feeder.connect()
+
+    return _AuthorizedMarketDataStreamerV3(api_client, keys, "full")
 
 
 def _extract_market_ff(feed_entry: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -48,11 +206,30 @@ class UpstoxMarketStream(BaseMarketStream):
         super().__init__(key_to_sym)
         self.access_token = access_token.strip()
         self._streamer: Any = None
+        self._blocked_until: float = 0.0
 
-    def start(self) -> None:
-        """Start MarketDataStreamerV3 in background thread if not already active."""
+    def is_ws_blocked(self) -> bool:
+        """Return True while WebSocket reconnects are paused after a 401/403 rejection."""
+        with self._state_lock:
+            return pytime.monotonic() < self._blocked_until
+
+    def get_status(self) -> Dict[str, Any]:
+        """Return stream status including whether 401/403 cooldown is active."""
+        status = super().get_status()
+        status["ws_blocked"] = self.is_ws_blocked()
+        return status
+
+    def _authorize_ws_url(self) -> Tuple[str, Dict[str, str], Optional[str], bool]:
+        return _authorize_ws_feed_url(self.access_token)
+
+    def start(self, force: bool = False) -> None:
+        """Start MarketDataStreamerV3 in background thread if not already active or blocked."""
         with self._state_lock:
             if self._started and not self._stop_requested:
+                return
+            if force:
+                self._blocked_until = 0.0
+            elif pytime.monotonic() < self._blocked_until:
                 return
             self._stop_requested = False
             self._last_error = None
@@ -66,7 +243,12 @@ class UpstoxMarketStream(BaseMarketStream):
         configuration = upstox_client.Configuration()
         configuration.access_token = self.access_token
         api_client = upstox_client.ApiClient(configuration)
-        streamer = upstox_client.MarketDataStreamerV3(api_client, keys, "full")
+        streamer = _create_market_data_streamer(
+            upstox_client,
+            api_client,
+            keys,
+            self._authorize_ws_url,
+        )
         streamer.auto_reconnect(True, interval=3, retry_count=10)
         streamer.on("open", self._on_open)
         streamer.on("message", self._on_message)
@@ -118,7 +300,10 @@ class UpstoxMarketStream(BaseMarketStream):
 
     def _on_open(self, *args: Any) -> None:
         with self._state_lock:
+            self._started = True
+            self._stop_requested = False
             self._connected = True
+            self._blocked_until = 0.0
             self._last_error = None
 
     def _on_close(self, *args: Any) -> None:
@@ -126,16 +311,32 @@ class UpstoxMarketStream(BaseMarketStream):
             self._connected = False
 
     def _on_error(self, error: Any) -> None:
-        err_text = str(error)
+        clean_msg, is_fatal = _format_ws_error(error)
+        streamer_to_halt: Any = None
         with self._state_lock:
-            self._last_error = err_text
-            if "401" in err_text or "Unauthorized" in err_text:
+            self._last_error = clean_msg
+            if is_fatal:
                 self._connected = False
+                self._started = False
                 self._stop_requested = True
+                self._blocked_until = pytime.monotonic() + _WS_BLOCKED_COOLDOWN_SEC
+                streamer_to_halt = self._streamer
+
+        if streamer_to_halt is not None:
+            try:
+                # Prevent Streamer.handle_close() from relaunching auto-reconnect on 401/403
+                streamer_to_halt.disconnect_valid = True
+            except Exception:
+                pass
+            try:
+                streamer_to_halt.auto_reconnect(False)
+            except Exception:
+                pass
 
     def _on_reconnect_stopped(self, reason: Any) -> None:
         with self._state_lock:
             self._connected = False
+            self._started = False
             if not self._last_error:
                 self._last_error = f"Upstox WS reconnect stopped: {reason}"
 
