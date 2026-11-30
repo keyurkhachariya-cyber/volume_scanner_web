@@ -120,18 +120,30 @@ def _save_disk_holidays(synced_date: date, holidays_set: Set[date]) -> None:
         pass
 
 
-def _fetch_and_store_holidays(today: date) -> Optional[Set[date]]:
+def update_holidays_cache(
+    holidays_set: Set[date] | list[date] | tuple[date, ...],
+    synced_date: Optional[date] = None,
+) -> Set[date]:
+    """Merge live/broker holidays with fallback years, save to disk, and update memory cache."""
     global _HOLIDAYS_MEMORY, _NSE_HOLIDAY_COOLDOWN_UNTIL
+    live_set = set(holidays_set)
+    if not live_set:
+        return set()
+    ref_day = synced_date or datetime.now(IST).date()
+    live_years = {d.year for d in live_set}
+    merged = live_set | {d for d in HOLIDAYS if d.year not in live_years}
+    _save_disk_holidays(ref_day, merged)
+    with _STATE_LOCK:
+        _HOLIDAYS_MEMORY = (ref_day, merged)
+        _NSE_HOLIDAY_COOLDOWN_UNTIL = 0.0
+    return set(merged)
+
+
+def _fetch_and_store_holidays(today: date) -> Optional[Set[date]]:
+    global _NSE_HOLIDAY_COOLDOWN_UNTIL
     try:
         live_set = fetch_nse_holidays()
-        # Keep built-in historical holidays from prior years while trusting NSE for fetched years
-        live_years = {d.year for d in live_set}
-        merged = live_set | {d for d in HOLIDAYS if d.year not in live_years}
-        _save_disk_holidays(today, merged)
-        with _STATE_LOCK:
-            _HOLIDAYS_MEMORY = (today, merged)
-            _NSE_HOLIDAY_COOLDOWN_UNTIL = 0.0
-        return merged
+        return update_holidays_cache(live_set, synced_date=today)
     except Exception:
         with _STATE_LOCK:
             _NSE_HOLIDAY_COOLDOWN_UNTIL = pytime.monotonic() + _RETRY_COOLDOWN_SECONDS

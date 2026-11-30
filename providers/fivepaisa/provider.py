@@ -28,6 +28,7 @@ from providers.base import ArrayBundle, TodaySummary
 from providers.common.http_runtime import fetch_json_urls_async
 from providers.common.stream_base import (
     aggregate_fut_oi_by_symbol,
+    backfill_stream_fut_oi_seed,
     parse_quote_ts_sec,
     secret_fingerprint,
     snapshots_to_summaries,
@@ -72,7 +73,18 @@ _INFLIGHT_SEEDS: Set[Tuple[str, date]] = set()
 _EMPTY_TODAY_UNTIL: Dict[Tuple[str, date], float] = {}
 _OI_CACHE_LOCK = threading.Lock()
 _OI_CACHE: Dict[str, Tuple[float, date, Dict[str, Any]]] = {}
+_OI_SEED_CACHE: Dict[str, Tuple[date, List[Dict[str, Any]]]] = {}
 _OI_BG_INFLIGHT: Set[str] = set()
+
+
+def _should_save_closing_oi_baseline(now_ist: datetime, today_ist: date) -> bool:
+    """Persist closing 5paisa FUT OI baseline only on actual trading days after 15:30 IST close."""
+    return (
+        today_ist.weekday() < 5
+        and today_ist not in get_holidays(background_refresh=True)
+        and not is_market_open(now_ist, background_refresh=True)
+        and now_ist.time() >= _MARKET_CLOSE_WALL
+    )
 
 
 def generate_totp_code(totp_or_secret: str, for_time: Optional[float] = None) -> str:
@@ -768,15 +780,17 @@ class FivePaisaProvider:
             return {}, {sym for sym, _ in tasks}
 
         sym_urls: List[Tuple[str, str]] = []
+        unmapped_syms: Set[str] = set()
         for sym, _ in tasks:
             code = sym_to_code.get(sym)
             if not code:
+                unmapped_syms.add(sym)
                 continue
             s_str, e_str = symbol_ranges.get(sym, (start, end)) if symbol_ranges else (start, end)
             sym_urls.append((sym, self._build_candle_url(code, interval, s_str, e_str)))
 
         if not sym_urls:
-            return {}, set()
+            return {}, unmapped_syms
 
         headers = {
             "Accept": "application/json",
@@ -812,10 +826,12 @@ class FivePaisaProvider:
                 failed |= {sym for sym, _ in sym_urls if sym not in results}
             elif not failed:
                 self._set_error(None)
+            if unmapped_syms:
+                failed |= unmapped_syms
             return results, failed
         except Exception as exc:
             self._set_error(f"5paisa candle fetch error: {exc}")
-            return {}, {sym for sym, _ in sym_urls}
+            return {}, {sym for sym, _ in tasks}
 
     def fetch_today_summaries(
         self,
@@ -1035,9 +1051,18 @@ class FivePaisaProvider:
         prev_oi_by_sym = _load_fut_oi_baseline(prev_day)
         tok_fp = secret_fingerprint(self.client_code, self.access_token)
 
-        # Live WSS path ONLY once connected AND live FUT ticks have actually arrived
+        # Backfill deferred FUT OI seed onto newly created stream even during cached hits
         active_stream = get_active_fivepaisa_stream(self.access_token, self.client_code) if (self.use_live_ws and self.client_code) else None
         if active_stream is not None:
+            backfill_stream_fut_oi_seed(
+                stream=active_stream,
+                fut_key_to_sym=code_to_base,
+                today_ist=today_ist,
+                cache_lock=_OI_CACHE_LOCK,
+                oi_cache=_OI_CACHE,
+                oi_seed_cache=_OI_SEED_CACHE,
+                tok_fp=tok_fp,
+            )
             active_status = active_stream.get_status()
             if active_status.get("ws_connected"):
                 active_stream.ensure_instruments({}, fut_key_to_sym=code_to_base)
@@ -1046,7 +1071,7 @@ class FivePaisaProvider:
                         sym_to_codes, prev_oi_by_sym=prev_oi_by_sym or None
                     )
                     if ws_rows:
-                        if not is_market_open(now_ist, background_refresh=True) and now_ist.time() >= _MARKET_CLOSE_WALL:
+                        if _should_save_closing_oi_baseline(now_ist, today_ist):
                             _save_fut_oi_baseline(today_ist, ws_rows)
                         ts_dt = datetime.fromtimestamp(latest_ts, IST) if latest_ts else now_ist
                         has_prev = any(r.get("oi_prev") is not None for r in ws_rows.values())
@@ -1136,7 +1161,7 @@ class FivePaisaProvider:
             prev_oi_by_sym=prev_oi_by_sym or None,
         )
         now_ist = datetime.now(IST)
-        if rows and not is_market_open(now_ist, background_refresh=True) and now_ist.time() >= _MARKET_CLOSE_WALL:
+        if rows and _should_save_closing_oi_baseline(now_ist, today_ist):
             _save_fut_oi_baseline(today_ist, rows)
 
         stream = get_active_fivepaisa_stream(self.access_token, self.client_code) if (self.use_live_ws and self.client_code) else None
@@ -1162,6 +1187,7 @@ class FivePaisaProvider:
         }
         with _OI_CACHE_LOCK:
             _OI_CACHE[tok_fp] = (pytime.monotonic(), today_ist, snap)
+            _OI_SEED_CACHE[tok_fp] = (today_ist, list(entries))
         return dict(snap)
 
     def fetch_fno_universe(self, timeout: int = 25) -> Optional[List[str]]:

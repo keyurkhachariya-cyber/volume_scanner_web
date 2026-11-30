@@ -23,6 +23,7 @@ from providers.base import ArrayBundle, TodaySummary
 from providers.common.http_runtime import fetch_json_urls_async
 from providers.common.stream_base import (
     aggregate_fut_oi_by_symbol,
+    backfill_stream_fut_oi_seed,
     parse_quote_ts_sec,
     secret_fingerprint,
     snapshots_to_summaries,
@@ -58,6 +59,7 @@ _INFLIGHT_SEEDS: Set[Tuple[str, date]] = set()
 _EMPTY_TODAY_UNTIL: Dict[Tuple[str, date], float] = {}
 _OI_CACHE_LOCK = threading.Lock()
 _OI_CACHE: Dict[str, Tuple[float, date, Dict[str, Any]]] = {}
+_OI_SEED_CACHE: Dict[str, Tuple[date, List[Dict[str, Any]]]] = {}
 _OI_BG_INFLIGHT: Set[str] = set()
 
 
@@ -494,15 +496,17 @@ class UpstoxProvider:
             return {}, {sym for sym, _ in tasks}
 
         sym_urls: List[Tuple[str, str]] = []
+        unmapped_syms: Set[str] = set()
         for sym, _ in tasks:
             ikey = sym_to_key.get(sym)
             if not ikey:
+                unmapped_syms.add(sym)
                 continue
             s_str, e_str = symbol_ranges.get(sym, (start, end)) if symbol_ranges else (start, end)
             sym_urls.append((sym, self._build_candle_url(ikey, interval, s_str, e_str)))
 
         if not sym_urls:
-            return {}, set()
+            return {}, unmapped_syms
 
         headers = {
             "Accept": "application/json",
@@ -537,10 +541,12 @@ class UpstoxProvider:
                 failed |= {sym for sym, _ in sym_urls if sym not in results}
             elif not failed:
                 self._set_error(None)
+            if unmapped_syms:
+                failed |= unmapped_syms
             return results, failed
         except Exception as exc:
             self._set_error(f"Upstox candle fetch error: {exc}")
-            return {}, {sym for sym, _ in sym_urls}
+            return {}, {sym for sym, _ in tasks}
 
     def fetch_today_summaries(
         self,
@@ -702,9 +708,18 @@ class UpstoxProvider:
         today_ist = now_ist.date()
         tok_fp = secret_fingerprint(self.access_token)
 
-        # Fast zero-REST path ONLY once connected WSS has BOTH seeded previous_oi AND received live FUT ticks
+        # Backfill deferred FUT OI seed onto newly created stream even during cached hits
         active_stream = get_active_upstox_stream(self.access_token) if self.use_live_ws else None
         if active_stream is not None:
+            backfill_stream_fut_oi_seed(
+                stream=active_stream,
+                fut_key_to_sym=fut_key_to_base,
+                today_ist=today_ist,
+                cache_lock=_OI_CACHE_LOCK,
+                oi_cache=_OI_CACHE,
+                oi_seed_cache=_OI_SEED_CACHE,
+                tok_fp=tok_fp,
+            )
             active_status = active_stream.get_status()
             if active_status.get("ws_connected"):
                 active_stream.ensure_instruments({}, fut_key_to_sym=fut_key_to_base)
@@ -807,6 +822,7 @@ class UpstoxProvider:
         }
         with _OI_CACHE_LOCK:
             _OI_CACHE[tok_fp] = (pytime.monotonic(), today_ist, snap)
+            _OI_SEED_CACHE[tok_fp] = (today_ist, list(entries))
         return dict(snap)
 
     def fetch_fno_universe(self, timeout: int = 20) -> Optional[List[str]]:

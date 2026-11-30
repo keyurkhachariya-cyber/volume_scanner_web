@@ -72,6 +72,11 @@ st.markdown(
     """
     <style>
         [data-testid="stMainBlockContainer"] { padding-top: 2.2rem; padding-bottom: 1rem; }
+        [data-testid="stMainBlockContainer"] [data-stale="true"],
+        [data-testid="stFragment"] [data-stale="true"] {
+            opacity: 1 !important;
+            transition: none !important;
+        }
         [data-testid="stSidebarUserContent"] { padding-top: 1.25rem; }
         [data-testid="stMetricLabel"] { margin-bottom: 0.1rem; }
         [data-testid="stMetricValue"] { font-size: 1.45rem; line-height: 1.2; }
@@ -1056,6 +1061,17 @@ with st.sidebar:
     use_fivepaisa = data_source == "5paisa Xstream"
     wss_window_open = is_wss_active_window(background_refresh=True)
 
+    # Stop this session's previously connected broker socket immediately when switching data source
+    if not use_upstox:
+        prev_up_tok = str(st.session_state.get("upstox_access_token") or "").strip()
+        if prev_up_tok:
+            stop_upstox_stream(prev_up_tok)
+    if not use_fivepaisa:
+        prev_fp_tok = str(st.session_state.get("fivepaisa_access_token") or "").strip()
+        if prev_fp_tok:
+            prev_fp_cc = str(st.session_state.get("fivepaisa_client_code") or "").strip()
+            stop_fivepaisa_stream(prev_fp_tok, prev_fp_cc)
+
     oauth_error_notice = st.session_state.pop("_oauth_error_notice", None)
     if oauth_error_notice:
         st.error(oauth_error_notice)
@@ -1261,6 +1277,11 @@ with st.sidebar:
                 key="auto_refresh_sec_rest",
                 help="Interval between automated background updates while NSE is open.",
             )
+    if auto_refresh:
+        st.markdown(
+            "<style>[data-testid='stStatusWidget'] { visibility: hidden !important; }</style>",
+            unsafe_allow_html=True,
+        )
     st.divider()
     if st.button("🔄 Sync NSE F&O List", width="stretch"):
         sync_adapter = _build_active_provider_adapter(
@@ -1682,149 +1703,14 @@ def render_scanner(
     df, gap_missing, gap_excluded_count, oi_missing, oi_excluded_count, momentum_missing, momentum_excluded_count = filter_result
 
     has_signals = include_oi and (not df.empty) and ("Signal" in df.columns)
-    table_df = df
-    sig_choice = "All"
-
-    with results_slot:
-        if df.empty:
-            if last_scan_dt is None and empty_scan_dt is None:
-                with st.container(border=True):
-                    st.markdown(f"**Ready to scan {len(symbols)} NSE F&O stocks**")
-                    oi_label = "On" if include_oi else "Off"
-                    st.caption(
-                        f"Source: **{data_source}** · Interval: **{interval}** · "
-                        f"Min Ratio: **{min_ratio:.1f}×** · Min Volume: **{min_volume:,}** · NSE OI: **{oi_label}**"
-                    )
-                    st.caption(
-                        "Click **🔄 Scan Now** above (or enable **Auto-refresh** in the sidebar). "
-                        f"Highlights: {SIGNAL_BULLISH} (Ratio > 1.0×, OI Chg > +10%, % Chg > +1.5%) · "
-                        f"{SIGNAL_BEARISH} (Ratio > 1.0×, OI Chg > +10%, % Chg < -1.5%)."
-                    )
-            elif not raw_df.empty:
-                st.warning("No stocks matched the current filters. Try lowering the Minimum Ratio or Volume.")
-        else:
-            st.session_state.selected_columns = [
-                c for c in st.session_state.selected_columns if c in ALL_COLUMNS
-            ]
-            if has_signals:
-                bullish_count = int((df["Signal"] == SIGNAL_BULLISH).sum())
-                bearish_count = int((df["Signal"] == SIGNAL_BEARISH).sum())
-                total_count = len(df)
-                col_sig_summary, col_sig_pills, col_cols_btn, col_csv_btn = st.columns(
-                    [2.5, 2.0, 1.0, 0.85], vertical_alignment="center"
-                )
-                with col_sig_summary:
-                    st.markdown(
-                        f"**Signals:** &nbsp;{SIGNAL_BULLISH}: **{bullish_count}** &nbsp;|&nbsp; "
-                        f"{SIGNAL_BEARISH}: **{bearish_count}** &nbsp;|&nbsp; **All:** {total_count}"
-                    )
-                    st.caption("Highlight rule: Ratio > 1.0×, OI Chg > +10%, % Chg > +1.5% / < -1.5%")
-                with col_sig_pills:
-                    sig_choice = (
-                        st.segmented_control(
-                            "Quick Signal Filter",
-                            options=["All", SIGNAL_BULLISH, SIGNAL_BEARISH],
-                            default="All",
-                            selection_mode="single",
-                            label_visibility="collapsed",
-                            key="quick_signal_filter",
-                            on_change=_mark_ui_interaction,
-                        )
-                        or "All"
-                    )
-                if sig_choice in (SIGNAL_BULLISH, SIGNAL_BEARISH):
-                    table_df = df[df["Signal"] == sig_choice].reset_index(drop=True)
-            else:
-                col_plain_summary, col_cols_btn, col_csv_btn = st.columns(
-                    [4.5, 1.0, 0.85], vertical_alignment="center"
-                )
-                with col_plain_summary:
-                    st.caption(f"Showing **{len(table_df)}** stocks · NSE OI disabled")
-
-            if not table_df.empty and "Chart" in st.session_state.selected_columns and "Symbol" in table_df.columns:
-                table_df = table_df.assign(
-                    Chart="https://in.tradingview.com/chart/?symbol=NSE%3A" + table_df["Symbol"].astype(str)
-                )
-
-            with col_cols_btn:
-                with st.popover("⚙️ Columns", width="stretch", help="Customize columns and live row sorting behavior."):
-                    st.multiselect(
-                        "Visible columns (add, remove, or reorder)",
-                        options=ALL_COLUMNS,
-                        format_func=lambda col: COLUMN_LABELS.get(col, col),
-                        key="selected_columns",
-                        on_change=_mark_ui_interaction,
-                    )
-                    st.toggle(
-                        "Auto-reshuffle rows (live sort)",
-                        key="auto_reshuffle_rows",
-                        on_change=_mark_ui_interaction,
-                        help=(
-                            "Automatically reorder rows on every live update using 'Sort results by' in the sidebar. "
-                            "Turn off to freeze symbol order while numbers continue updating."
-                        ),
-                    )
-                    st.button("Reset to Default", on_click=_reset_default_columns)
-
-            auto_reshuffle = bool(st.session_state.get("auto_reshuffle_rows", True))
-            lock_scope = (snapshot_key, sort_by, sig_choice)
-            if (
-                auto_reshuffle
-                or not st.session_state._locked_symbol_order
-                or st.session_state._locked_sort_key != lock_scope
-            ):
-                if "Symbol" in table_df.columns:
-                    st.session_state._locked_symbol_order = table_df["Symbol"].tolist()
-                    st.session_state._locked_sort_key = lock_scope
-            else:
-                table_df = apply_locked_symbol_order(table_df, st.session_state._locked_symbol_order)
-
-            visible_cols = [c for c in st.session_state.selected_columns if c in table_df.columns]
-            csv_data = b""
-            csv_ts = (last_scan_dt or now).strftime("%Y%m%d_%H%M")
-            if not table_df.empty and visible_cols:
-                display_df = table_df[visible_cols]
-                csv_cache_key = (filter_cache_key, sig_choice, auto_reshuffle, tuple(visible_cols))
-                cached_csv = st.session_state.get("_csv_export_cache")
-                if cached_csv is not None and cached_csv[0] == csv_cache_key:
-                    csv_data = cached_csv[1]
-                else:
-                    csv_data = display_df.to_csv(index=False).encode("utf-8")
-                    st.session_state._csv_export_cache = (csv_cache_key, csv_data)
-            with col_csv_btn:
-                st.download_button(
-                    "⬇️ CSV",
-                    data=csv_data,
-                    file_name=f"relative_volume_{interval}_{csv_ts}.csv",
-                    mime="text/csv",
-                    key=f"download_csv_{interval}",
-                    width="stretch",
-                    disabled=(table_df.empty or not visible_cols),
-                    on_click="ignore",
-                )
-
-            if table_df.empty:
-                st.info(f"No **{sig_choice}** stocks matched the current scan and filters.")
-            elif not visible_cols:
-                st.warning("Select at least one column in **⚙️ Columns** to display results.")
-            else:
-                active_config = {c: COLUMN_CONFIG[c] for c in visible_cols if c in COLUMN_CONFIG}
-                table_data = (
-                    _style_scanner_df(display_df, table_df["Signal"])
-                    if has_signals
-                    else display_df
-                )
-                table_height = min(620, max(240, 40 + 35 * len(display_df)))
-
-                st.dataframe(
-                    table_data,
-                    width="stretch",
-                    height=table_height,
-                    hide_index=True,
-                    column_config=active_config,
-                    placeholder="—",
-                    key="scanner_table",
-                )
+    sig_choice = st.session_state.get("quick_signal_filter") or "All"
+    if not has_signals or sig_choice not in ("All", SIGNAL_BULLISH, SIGNAL_BEARISH):
+        sig_choice = "All"
+    table_df = (
+        df[df["Signal"] == sig_choice].reset_index(drop=True)
+        if has_signals and sig_choice in (SIGNAL_BULLISH, SIGNAL_BEARISH)
+        else df
+    )
 
     with status_slot:
         if last_scan_dt is not None:
@@ -1850,6 +1736,10 @@ def render_scanner(
             prov_note = ""
             prov_labels = {"upstox": "Upstox", "fivepaisa": "5paisa"}
             prov_id = prov_meta.get("provider") if isinstance(prov_meta, dict) else None
+            fb_prov = prov_meta.get("fallback_provider") if isinstance(prov_meta, dict) else None
+            fb_syms = int(prov_meta.get("fallback_symbols") or 0) if isinstance(prov_meta, dict) else 0
+            fb_labels = {"yahoo": "Yahoo Open API"}
+            fb_name = fb_labels.get(fb_prov, str(fb_prov)) if fb_prov else ""
             if prov_id in prov_labels:
                 p_name = prov_labels[prov_id]
                 mode = prov_meta.get("mode")
@@ -1862,10 +1752,26 @@ def render_scanner(
                     prov_note = f" | {p_name} Post-Close Cached"
                 elif mode == "rest_seed":
                     prov_note = f" | {p_name} Seeded REST"
+                elif mode == "rest_fallback" and fb_name:
+                    prov_note = (
+                        f" | {p_name} → {fb_name} 📅 Last Session"
+                        if replay_done
+                        else f" | {p_name} → {fb_name}"
+                    )
                 elif mode == "replay":
-                    prov_note = f" | {p_name} 📅 Last Session"
+                    prov_note = (
+                        f" | {p_name} → {fb_name} 📅 Last Session"
+                        if fb_name and fb_syms >= len(raw_df)
+                        else f" | {p_name} 📅 Last Session"
+                    )
                 else:
-                    prov_note = f" | {p_name} REST"
+                    prov_note = (
+                        f" | {p_name} → {fb_name}"
+                        if fb_name and fb_syms >= len(raw_df)
+                        else f" | {p_name} REST"
+                    )
+                if fb_name and 0 < fb_syms < len(raw_df) and fb_name not in prov_note:
+                    prov_note += f" (+{fb_syms} {fb_name})"
             elif replay_done:
                 prov_note = " | Yahoo 📅 Last Session"
 
@@ -1929,6 +1835,148 @@ def render_scanner(
                 )
         elif st.session_state.results_by_interval:
             st.info(f"No **{data_source} ({interval})** snapshot yet — click **Scan Now** to fetch {interval} bars.")
+
+    with results_slot:
+        if df.empty:
+            if last_scan_dt is None and empty_scan_dt is None:
+                with st.container(border=True):
+                    st.markdown(f"**Ready to scan {len(symbols)} NSE F&O stocks**")
+                    oi_label = "On" if include_oi else "Off"
+                    st.caption(
+                        f"Source: **{data_source}** · Interval: **{interval}** · "
+                        f"Min Ratio: **{min_ratio:.1f}×** · Min Volume: **{min_volume:,}** · NSE OI: **{oi_label}**"
+                    )
+                    st.caption(
+                        "Click **🔄 Scan Now** above (or enable **Auto-refresh** in the sidebar). "
+                        f"Highlights: {SIGNAL_BULLISH} (Ratio > 1.0×, OI Chg > +10%, % Chg > +1.5%) · "
+                        f"{SIGNAL_BEARISH} (Ratio > 1.0×, OI Chg > +10%, % Chg < -1.5%)."
+                    )
+            elif not raw_df.empty:
+                st.warning("No stocks matched the current filters. Try lowering the Minimum Ratio or Volume.")
+        else:
+            st.session_state.selected_columns = [
+                c for c in st.session_state.selected_columns if c in ALL_COLUMNS
+            ]
+            if has_signals:
+                bullish_count = int((df["Signal"] == SIGNAL_BULLISH).sum())
+                bearish_count = int((df["Signal"] == SIGNAL_BEARISH).sum())
+                total_count = len(df)
+                col_sig_summary, col_sig_pills, col_cols_btn, col_csv_btn = st.columns(
+                    [2.5, 2.0, 1.0, 0.85], vertical_alignment="center"
+                )
+                with col_sig_summary:
+                    st.markdown(
+                        f"**Signals:** &nbsp;{SIGNAL_BULLISH}: **{bullish_count}** &nbsp;|&nbsp; "
+                        f"{SIGNAL_BEARISH}: **{bearish_count}** &nbsp;|&nbsp; **All:** {total_count}"
+                    )
+                    st.caption("Highlight rule: Ratio > 1.0×, OI Chg > +10%, % Chg > +1.5% / < -1.5%")
+                with col_sig_pills:
+                    st.segmented_control(
+                        "Quick Signal Filter",
+                        options=["All", SIGNAL_BULLISH, SIGNAL_BEARISH],
+                        default="All",
+                        selection_mode="single",
+                        label_visibility="collapsed",
+                        key="quick_signal_filter",
+                        on_change=_mark_ui_interaction,
+                    )
+            else:
+                col_plain_summary, col_cols_btn, col_csv_btn = st.columns(
+                    [4.5, 1.0, 0.85], vertical_alignment="center"
+                )
+                with col_plain_summary:
+                    st.caption(f"Showing **{len(table_df)}** stocks · NSE OI disabled")
+
+            if not table_df.empty and "Chart" in st.session_state.selected_columns and "Symbol" in table_df.columns:
+                table_df = table_df.assign(
+                    Chart="https://in.tradingview.com/chart/?symbol=NSE%3A" + table_df["Symbol"].astype(str)
+                )
+
+            with col_cols_btn:
+                with st.popover("⚙️ Columns", width="stretch", help="Customize columns and live row sorting behavior."):
+                    st.multiselect(
+                        "Visible columns (add, remove, or reorder)",
+                        options=ALL_COLUMNS,
+                        format_func=lambda col: COLUMN_LABELS.get(col, col),
+                        key="selected_columns",
+                        on_change=_mark_ui_interaction,
+                    )
+                    st.toggle(
+                        "Auto-reshuffle rows (live sort)",
+                        key="auto_reshuffle_rows",
+                        on_change=_mark_ui_interaction,
+                        help=(
+                            "Automatically reorder rows on every live update using 'Sort results by' in the sidebar. "
+                            "Turn off to freeze symbol order while numbers continue updating."
+                        ),
+                    )
+                    st.button("Reset to Default", on_click=_reset_default_columns)
+
+            auto_reshuffle = bool(st.session_state.get("auto_reshuffle_rows", True))
+            lock_scope = (snapshot_key, sort_by, sig_choice)
+            if (
+                auto_reshuffle
+                or not st.session_state._locked_symbol_order
+                or st.session_state._locked_sort_key != lock_scope
+            ):
+                if "Symbol" in table_df.columns:
+                    st.session_state._locked_symbol_order = table_df["Symbol"].tolist()
+                    st.session_state._locked_sort_key = lock_scope
+            else:
+                table_df = apply_locked_symbol_order(table_df, st.session_state._locked_symbol_order)
+
+            visible_cols = [c for c in st.session_state.selected_columns if c in table_df.columns]
+            csv_data = b""
+            csv_cache_key = None
+            if not table_df.empty and visible_cols:
+                display_df = table_df[visible_cols]
+                csv_cache_key = (filter_cache_key, sig_choice, auto_reshuffle, tuple(visible_cols))
+                cached_csv = st.session_state.get("_csv_export_cache")
+                if cached_csv is not None and cached_csv[0] == csv_cache_key:
+                    csv_data = cached_csv[1]
+                else:
+                    csv_data = display_df.to_csv(index=False).encode("utf-8")
+                    st.session_state._csv_export_cache = (csv_cache_key, csv_data)
+            with col_csv_btn:
+                st.download_button(
+                    "⬇️ CSV",
+                    data=csv_data,
+                    file_name=f"relative_volume_{interval}.csv",
+                    mime="text/csv",
+                    key=f"download_csv_{interval}",
+                    width="stretch",
+                    disabled=(table_df.empty or not visible_cols),
+                    on_click="ignore",
+                )
+
+            if table_df.empty:
+                st.info(f"No **{sig_choice}** stocks matched the current scan and filters.")
+            elif not visible_cols:
+                st.warning("Select at least one column in **⚙️ Columns** to display results.")
+            else:
+                active_config = {c: COLUMN_CONFIG[c] for c in visible_cols if c in COLUMN_CONFIG}
+                style_cache_key = (csv_cache_key, has_signals)
+                cached_style = st.session_state.get("_styled_table_cache")
+                if cached_style is not None and cached_style[0] == style_cache_key:
+                    table_data = cached_style[1]
+                else:
+                    table_data = (
+                        _style_scanner_df(display_df, table_df["Signal"])
+                        if has_signals
+                        else display_df
+                    )
+                    st.session_state._styled_table_cache = (style_cache_key, table_data)
+                table_height = min(620, max(240, 40 + 35 * len(display_df)))
+
+                st.dataframe(
+                    table_data,
+                    width="stretch",
+                    height=table_height,
+                    hide_index=True,
+                    column_config=active_config,
+                    placeholder="—",
+                    key="scanner_table",
+                )
 
 
 # Bind fragment dynamically with run_every when auto_refresh is enabled

@@ -199,6 +199,27 @@ def aggregate_fut_oi_by_symbol(
     return out
 
 
+def backfill_stream_fut_oi_seed(
+    stream: Any,
+    fut_key_to_sym: Dict[str, str],
+    today_ist: date,
+    cache_lock: threading.Lock,
+    oi_cache: Dict[str, Any],
+    oi_seed_cache: Dict[str, Tuple[date, List[Dict[str, Any]]]],
+    tok_fp: str,
+) -> None:
+    """Apply deferred REST Futures OI seed entries onto a newly created stream during cache hits."""
+    needs_seed_fn = getattr(stream, "needs_fut_oi_seed", None)
+    if not callable(needs_seed_fn) or not needs_seed_fn(today_ist):
+        return
+    with cache_lock:
+        seed_rec = oi_seed_cache.get(tok_fp) if tok_fp in oi_cache else None
+        seed_entries = list(seed_rec[1]) if (seed_rec is not None and seed_rec[0] == today_ist) else None
+    if seed_entries:
+        stream.ensure_instruments({}, fut_key_to_sym=fut_key_to_sym)
+        stream.seed_fut_oi_snapshots(seed_entries, seed_date=today_ist)
+
+
 class BaseMarketStream:
     """Thread-safe base accumulator shared across real-time WebSocket stream providers."""
 
@@ -213,6 +234,7 @@ class BaseMarketStream:
         self._tick_count: int = 0
         self._fut_tick_count: int = 0
         self._seeded_date: Optional[date] = None
+        self._fut_oi_seeded_date: Optional[date] = None
         self._quotes_by_sym: Dict[str, Dict[str, Any]] = {}
         self._fut_key_to_sym: Dict[str, str] = {}
         self._fut_oi_by_key: Dict[str, Dict[str, Any]] = {}
@@ -468,6 +490,11 @@ class BaseMarketStream:
                 self._fut_key_to_sym[k] = sym.removesuffix(".NS").removesuffix(".BO").strip().upper()
         return new_keys
 
+    def needs_fut_oi_seed(self, seed_date: date) -> bool:
+        """Return True when Futures contract snapshots have not yet been seeded for seed_date."""
+        with self._state_lock:
+            return self._fut_oi_seeded_date != seed_date
+
     def seed_fut_oi_snapshots(self, entries: Iterable[Dict[str, Any]], seed_date: Optional[date] = None) -> int:
         """Seed initial Futures contract OI and previous_oi without overwriting newer WS ticks."""
         applied = 0
@@ -494,6 +521,8 @@ class BaseMarketStream:
                 if seed_date is not None:
                     cur["date"] = seed_date
                 applied += 1
+            if seed_date is not None and applied > 0:
+                self._fut_oi_seeded_date = seed_date
         return applied
 
     def _apply_fut_oi_tick_locked(

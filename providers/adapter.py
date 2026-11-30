@@ -142,11 +142,14 @@ def resolve_holidays(
             try:
                 hols = fetch_fn()
                 if hols:
-                    return set(_holidays_mod.HOLIDAYS) | set(hols)
+                    return _holidays_mod.update_holidays_cache(hols)
             except Exception:
                 pass
 
-    return _holidays_mod.get_holidays(background_refresh=background_refresh)
+    return _holidays_mod.get_holidays(
+        force_refresh=force_refresh,
+        background_refresh=background_refresh,
+    )
 
 
 class BrokerMarketAdapter:
@@ -225,15 +228,21 @@ class BrokerMarketAdapter:
         if not self.allow_open_fallback or self.provider_id == "yahoo" or not tasks:
             return results, failed
 
-        missing_or_failed = [
-            (sym, period)
-            for sym, period in tasks
-            if (sym in failed) or (sym not in results)
-        ]
+        primary_err = self.primary.get_last_error()
+        if primary_err:
+            missing_or_failed = [
+                (sym, period)
+                for sym, period in tasks
+                if (sym in failed) or (sym not in results)
+            ]
+        else:
+            missing_or_failed = [
+                (sym, period)
+                for sym, period in tasks
+                if sym in failed
+            ]
         if not missing_or_failed:
             return results, failed
-
-        primary_err = self.primary.get_last_error()
         fb_ranges = (
             {sym: symbol_ranges[sym] for sym, _ in missing_or_failed if sym in symbol_ranges}
             if symbol_ranges

@@ -349,10 +349,10 @@ def get_fivepaisa_fno_underlyings(force_refresh: bool = False) -> list[str]:
     rev_aliases = {alias: orig for orig, alias in _LEGACY_SYMBOL_ALIASES.items()}
     syms: set[str] = set()
     for root in fo_map.keys():
-        if root in eq_map:
-            syms.add(f"{root}.NS")
-        elif root in rev_aliases and root in eq_map:
-            syms.add(f"{rev_aliases[root]}.NS")
+        canonical = rev_aliases.get(root, root)
+        eq_alias = _LEGACY_SYMBOL_ALIASES.get(canonical, "")
+        if (canonical in eq_map) or (root in eq_map) or (eq_alias and eq_alias in eq_map):
+            syms.add(f"{canonical}.NS")
     return sorted(syms)
 
 
