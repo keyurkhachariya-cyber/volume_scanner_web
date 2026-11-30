@@ -66,6 +66,9 @@ def should_auto_scan(
 
 def style_scanner_df(display_df: pd.DataFrame, signals: pd.Series):
     """Apply translucent green/red row highlights and text accents for Bullish/Bearish rows."""
+    has_styled_rows = bool(signals.isin(_SIGNAL_ROW_CSS).any()) if len(signals) else False
+    if not has_styled_rows:
+        return display_df
     sig_map = dict(zip(display_df.index, signals))
     cols = list(display_df.columns)
 
@@ -76,7 +79,8 @@ def style_scanner_df(display_df: pd.DataFrame, signals: pd.Series):
         bg_css, accent_css = styles
         return [bg_css + (accent_css if col in _SIGNAL_ACCENT_COLS else "") for col in cols]
 
-    return display_df.style.apply(_row_styles, axis=1)
+    # Deterministic UUID prevents per-tick CSS selector churn and dataframe repaint flicker
+    return display_df.style.set_uuid("scanner_tbl").apply(_row_styles, axis=1)
 
 
 def _backfill_derived_columns(raw_df: pd.DataFrame, include_oi: bool) -> pd.DataFrame:

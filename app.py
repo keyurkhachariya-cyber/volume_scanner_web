@@ -72,8 +72,12 @@ st.markdown(
     """
     <style>
         [data-testid="stMainBlockContainer"] { padding-top: 2.2rem; padding-bottom: 1rem; }
+        [data-stale="true"],
         [data-testid="stMainBlockContainer"] [data-stale="true"],
-        [data-testid="stFragment"] [data-stale="true"] {
+        [data-testid="stSidebar"] [data-stale="true"],
+        [data-testid="stExpander"],
+        [data-testid="stExpander"] > summary,
+        [data-testid="stTab"] {
             opacity: 1 !important;
             transition: none !important;
         }
@@ -1279,7 +1283,9 @@ with st.sidebar:
             )
     if auto_refresh:
         st.markdown(
-            "<style>[data-testid='stStatusWidget'] { visibility: hidden !important; }</style>",
+            "<style>"
+            "[data-testid='stStatusWidget'] { display: none !important; opacity: 0 !important; transition: none !important; pointer-events: none !important; }"
+            "</style>",
             unsafe_allow_html=True,
         )
     st.divider()
@@ -1482,15 +1488,6 @@ def render_scanner(
             if prev_ws_ticks is not None and cur_ws_ticks == prev_ws_ticks and same_minute:
                 should_scan = False
 
-    col1, col2, col3, col_btn = st.columns([1.4, 1.05, 0.95, 1.05], vertical_alignment="bottom")
-    col1.metric("Current IST", now.strftime("%Y-%m-%d %H:%M:%S"))
-    prev_day_slot = col2.empty()
-    col3.metric("Market Status", "🟢 OPEN" if market_open else "🔴 CLOSED")
-    with col_btn:
-        scan_clicked = st.button("🔄 Scan Now", type="primary", width="stretch")
-    if scan_clicked:
-        should_scan = True
-
     cached_prev = st.session_state._cached_prev_day
     if (
         should_scan
@@ -1509,8 +1506,10 @@ def render_scanner(
         _, is_replay, target_day, prev_day = cached_prev
         replay_cutoff = time(15, 30) if is_replay else now.time()
 
+    col1, col2, col3, col_btn = st.columns([1.4, 1.05, 0.95, 1.05], vertical_alignment="bottom")
+    col1.metric("Current IST", now.strftime("%Y-%m-%d %H:%M:%S"))
     if is_replay:
-        prev_day_slot.metric(
+        col2.metric(
             "Last Session (vs Baseline)",
             f"{target_day.strftime('%d-%b')} vs {prev_day.strftime('%d-%b')}",
             help=(
@@ -1519,17 +1518,28 @@ def render_scanner(
             ),
         )
     else:
-        prev_day_slot.metric("Previous Trading Day", prev_day.strftime("%Y-%m-%d"))
+        col2.metric("Previous Trading Day", prev_day.strftime("%Y-%m-%d"))
+    col3.metric("Market Status", "🟢 OPEN" if market_open else "🔴 CLOSED")
+    with col_btn:
+        scan_clicked = st.button("🔄 Scan Now", type="primary", width="stretch")
+    if scan_clicked:
+        should_scan = True
+        target_day, prev_day, replay_cutoff, is_replay = resolve_scan_session(
+            now=now,
+            holidays_set=holidays_set,
+            market_open=market_open,
+        )
+        st.session_state._cached_prev_day = (now.date(), is_replay, target_day, prev_day)
 
-    info_slot = st.empty()
-    if auto_refresh and should_scan and not market_open and not scan_clicked:
-        info_slot.caption("⏱️ **Auto-refresh**: running final post-close snapshot before pausing.")
-
-    # Reserve layout slots before slow network calls to minimize stale greying & remounting
+    # Fixed container slots avoid EmptyProto height collapses and Cloud iframe resizes across ticks
+    info_slot = st.container()
     status_slot = st.container()
     results_slot = st.container()
 
     is_warm_wss = warm_wss_ready and (not scan_clicked) and (not is_replay)
+    if auto_refresh and should_scan and not market_open and not scan_clicked:
+        with info_slot:
+            st.caption("⏱️ **Auto-refresh**: running final post-close snapshot before pausing.")
     if should_scan:
         spinner_scope = (
             f"{data_source}, {interval} bars · {target_day.strftime('%d-%b')} vs {prev_day.strftime('%d-%b')}"
@@ -1622,46 +1632,48 @@ def render_scanner(
 
     if auto_refresh:
         now_after = datetime.now(IST)
-        if is_market_open(now_after, background_refresh=True):
-            if live_ws_selected and stream_connected_now and refresh_seconds <= 2:
-                info_slot.caption(
-                    f"⚡ **Live WSS streaming** (every {refresh_seconds}s directly from WebSocket memory feed — zero REST polling)."
-                )
-            elif live_ws_selected and not stream_connected_now:
-                info_slot.caption(
-                    f"⏱️ **Auto-refresh active** via Batch Quote REST (every {effective_refresh_seconds}s — WebSocket not connected)."
-                )
+        with info_slot:
+            if is_market_open(now_after, background_refresh=True):
+                if live_ws_selected and stream_connected_now and refresh_seconds <= 2:
+                    st.caption(
+                        f"⚡ **Live WSS streaming** (every {refresh_seconds}s directly from WebSocket memory feed — zero REST polling)."
+                    )
+                elif live_ws_selected and not stream_connected_now:
+                    st.caption(
+                        f"⏱️ **Auto-refresh active** via Batch Quote REST (every {effective_refresh_seconds}s — WebSocket not connected)."
+                    )
+                else:
+                    st.caption(
+                        f"⏱️ **Auto-refresh active** (every {effective_refresh_seconds}s). "
+                        "Updating in the background without full-page reloads."
+                    )
             else:
-                info_slot.caption(
-                    f"⏱️ **Auto-refresh active** (every {effective_refresh_seconds}s). "
-                    "Updating in the background without full-page reloads."
+                wss_off_hours = not is_wss_active_window(now_after, background_refresh=True)
+                if wss_off_hours:
+                    enforce_market_hours_shutdown()
+                broker_ws_selected = (
+                    (data_source == "Upstox v3" and upstox_live_ws)
+                    or (data_source == "5paisa Xstream" and fivepaisa_live_ws)
                 )
-        else:
-            wss_off_hours = not is_wss_active_window(now_after, background_refresh=True)
-            if wss_off_hours:
-                enforce_market_hours_shutdown()
-            broker_ws_selected = (
-                (data_source == "Upstox v3" and upstox_live_ws)
-                or (data_source == "5paisa Xstream" and fivepaisa_live_ws)
-            )
-            replay_hint = (
-                f" Auto-scanning last session (**{target_day.strftime('%d-%b')}** vs **{prev_day.strftime('%d-%b')}**)."
-                if is_replay
-                else ""
-            )
-            if broker_ws_selected and wss_off_hours:
-                info_slot.caption(
-                    f"⏸️ **Auto-refresh & Live WSS paused** (market closed).{replay_hint} Manual **Scan Now** still works."
+                replay_hint = (
+                    f" Auto-scanning last session (**{target_day.strftime('%d-%b')}** vs **{prev_day.strftime('%d-%b')}**)."
+                    if is_replay
+                    else ""
                 )
-            else:
-                info_slot.caption(
-                    f"⏸️ **Auto-refresh paused** (market closed).{replay_hint} Manual **Scan Now** still works anytime."
-                )
+                if broker_ws_selected and wss_off_hours:
+                    st.caption(
+                        f"⏸️ **Auto-refresh & Live WSS paused** (market closed).{replay_hint} Manual **Scan Now** still works."
+                    )
+                else:
+                    st.caption(
+                        f"⏸️ **Auto-refresh paused** (market closed).{replay_hint} Manual **Scan Now** still works anytime."
+                    )
     elif is_replay:
-        info_slot.caption(
-            f"📅 **Holiday / weekend / pre-open** — **Scan Now** automatically replays last trading session "
-            f"(**{target_day.strftime('%Y-%m-%d')}** vs **{prev_day.strftime('%Y-%m-%d')}**, `09:15–15:30 IST`)."
-        )
+        with info_slot:
+            st.caption(
+                f"📅 **Holiday / weekend / pre-open** — **Scan Now** automatically replays last trading session "
+                f"(**{target_day.strftime('%Y-%m-%d')}** vs **{prev_day.strftime('%Y-%m-%d')}**, `09:15–15:30 IST`)."
+            )
 
     # Client-side filtering & sorting on the cached scan snapshot for the active source & interval
     raw_df = st.session_state.results_by_interval.get(snapshot_key, pd.DataFrame())
@@ -1926,26 +1938,34 @@ def render_scanner(
                 table_df = apply_locked_symbol_order(table_df, st.session_state._locked_symbol_order)
 
             visible_cols = [c for c in st.session_state.selected_columns if c in table_df.columns]
-            csv_data = b""
             csv_cache_key = None
-            if not table_df.empty and visible_cols:
+            has_export = not table_df.empty and bool(visible_cols)
+            if has_export:
                 display_df = table_df[visible_cols]
                 csv_cache_key = (filter_cache_key, sig_choice, auto_reshuffle, tuple(visible_cols))
+                st.session_state._csv_export_payload = (csv_cache_key, display_df)
+
+            def _deferred_csv_bytes() -> bytes:
+                payload = st.session_state.get("_csv_export_payload")
+                if not payload:
+                    return b""
+                target_key, export_df = payload
                 cached_csv = st.session_state.get("_csv_export_cache")
-                if cached_csv is not None and cached_csv[0] == csv_cache_key:
-                    csv_data = cached_csv[1]
-                else:
-                    csv_data = display_df.to_csv(index=False).encode("utf-8")
-                    st.session_state._csv_export_cache = (csv_cache_key, csv_data)
+                if cached_csv is not None and cached_csv[0] == target_key:
+                    return cached_csv[1]
+                out = export_df.to_csv(index=False).encode("utf-8")
+                st.session_state._csv_export_cache = (target_key, out)
+                return out
+
             with col_csv_btn:
                 st.download_button(
                     "⬇️ CSV",
-                    data=csv_data,
+                    data=_deferred_csv_bytes if has_export else b"",
                     file_name=f"relative_volume_{interval}.csv",
                     mime="text/csv",
                     key=f"download_csv_{interval}",
                     width="stretch",
-                    disabled=(table_df.empty or not visible_cols),
+                    disabled=not has_export,
                     on_click="ignore",
                 )
 
@@ -1966,7 +1986,20 @@ def render_scanner(
                         else display_df
                     )
                     st.session_state._styled_table_cache = (style_cache_key, table_data)
-                table_height = min(620, max(240, 40 + 35 * len(display_df)))
+                raw_height = min(620, max(240, 40 + 35 * len(display_df)))
+                height_scope = (
+                    snapshot_key,
+                    float(min_ratio),
+                    int(min_volume),
+                    sig_choice,
+                    momentum_filter_state,
+                )
+                prev_h_rec = st.session_state.get("_live_table_height_state")
+                if auto_refresh and prev_h_rec is not None and prev_h_rec[0] == height_scope:
+                    table_height = max(raw_height, int(prev_h_rec[1]))
+                else:
+                    table_height = raw_height
+                st.session_state._live_table_height_state = (height_scope, table_height)
 
                 st.dataframe(
                     table_data,

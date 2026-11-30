@@ -923,6 +923,74 @@ class AppOiUiTest(unittest.TestCase):
             self.assertEqual(list(at.exception), [])
             self.assertEqual(list(at.dataframe[0].value["Symbol"])[0], "RELIANCE")
 
+    def test_anti_flicker_styler_uuid_deferred_csv_and_no_empty_resets(self):
+        from datetime import datetime, timedelta
+        import pandas as pd
+        from streamlit.elements.arrow import marshall_styler
+        from streamlit.proto.ArrowData_pb2 import ArrowData
+        from core.holidays import IST
+        import providers
+        import ui.screener_filters as sf
+
+        # 1. style_scanner_df skips Styler overhead when no rows have signals,
+        #    and uses a fixed deterministic UUID when signals are present
+        df_plain = pd.DataFrame({"Symbol": ["RELIANCE"], "LTP": [1500.0], "Signal": [""]})
+        out_plain = sf.style_scanner_df(df_plain, df_plain["Signal"])
+        self.assertIsInstance(out_plain, pd.DataFrame)
+
+        df_sig_1 = pd.DataFrame({"Symbol": ["RELIANCE"], "LTP": [1500.0], "Signal": ["🟢 Bullish"]})
+        df_sig_2 = pd.DataFrame({"Symbol": ["RELIANCE"], "LTP": [1505.0], "Signal": ["🟢 Bullish"]})
+        p1, p2 = ArrowData(), ArrowData()
+        marshall_styler(p1, sf.style_scanner_df(df_sig_1, df_sig_1["Signal"]), "fallback")
+        marshall_styler(p2, sf.style_scanner_df(df_sig_2, df_sig_2["Signal"]), "fallback")
+        self.assertEqual(p1.styler.uuid, "scanner_tbl")
+        self.assertEqual(p1.styler.uuid, p2.styler.uuid)
+        self.assertEqual(p1.styler.styles, p2.styler.styles)
+
+        # 2. render_scanner avoids EmptyProto layout wipes (col2.empty / info_slot = st.empty)
+        app_path = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py")
+        with open(app_path, encoding="utf-8") as f:
+            app_src = f.read()
+        self.assertNotIn("prev_day_slot = col2.empty()", app_src)
+        self.assertNotIn("info_slot = st.empty()", app_src)
+        self.assertIn("info_slot = st.container()", app_src)
+
+        # 3. Deferred CSV payload + monotonic table height during live auto-refresh ticks
+        sample_df = _build_sample_df(include_buildup=True)
+        ws_state = {"ws_connected": True, "ws_started": True, "ticks": 10}
+        step = [0]
+
+        def _tick_scan(*args, **kwargs):
+            df = sample_df.copy()
+            if step[0] == 1:
+                df = df.iloc[:1].copy()
+            df.attrs["provider_meta"] = {"provider": "upstox", "mode": "wss", **ws_state}
+            return df
+
+        at = AppTest.from_file(app_path, default_timeout=15)
+        with (
+            patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS", "HDFCBANK.NS"], "Mock")),
+            patch.object(providers, "get_upstox_stream_status", side_effect=lambda tok: dict(ws_state) if tok else None),
+            patch("core.holidays.is_market_open", return_value=True),
+            patch.object(scanner, "run_scan", side_effect=_tick_scan),
+        ):
+            at.run()
+            [c for c in at.segmented_control if c.label == "Data Source"][0].set_value("Upstox v3").run()
+            [t for t in at.text_input if t.label == "Upstox Access Token (Daily)"][0].set_value("TOK_ANTIFLICK").run()
+            self.assertEqual(list(at.exception), [])
+            dl_btns = at.get("download_button")
+            self.assertEqual(len(dl_btns), 1)
+            self.assertFalse(dl_btns[0].disabled)
+            h_before = at.session_state._live_table_height_state[1]
+
+            step[0] = 1
+            ws_state["ticks"] = 20
+            at.session_state._scan_started_by_interval["1m__upstox"] = datetime.now(IST) - timedelta(seconds=2)
+            at.run()
+            self.assertEqual(list(at.exception), [])
+            # Table height does not shrink/jitter during live auto-refresh
+            self.assertGreaterEqual(at.session_state._live_table_height_state[1], h_before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
