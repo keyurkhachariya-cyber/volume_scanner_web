@@ -180,6 +180,9 @@ SORT_OPTIONS = {
     "|OI Chg %| Day (Largest Moves)": ("OI_Chg_Pct", False, True),
     "OI Chg Lots Day (High → Low)": ("OI_Chg", False, False),
     "Price % Chg (High → Low)": ("Pct_Change", False, False),
+    "Price % Chg (Low → High / Top Losers)": ("Pct_Change", True, False),
+    "|Price % Chg| (Biggest Movers)": ("Pct_Change", False, True),
+    "Volume Today (High → Low)": ("Vol_Today", False, False),
     "Turnover ₹ Cr (High → Low)": ("Turnover_Cr", False, False),
 }
 

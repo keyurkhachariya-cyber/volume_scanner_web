@@ -8,6 +8,7 @@ from providers.upstox.provider import (
 from providers.upstox.stream import (
     UpstoxMarketStream,
     get_or_start_upstox_stream,
+    get_upstox_stream_status,
     stop_upstox_stream,
 )
 
@@ -17,5 +18,6 @@ __all__ = [
     "build_upstox_login_url",
     "exchange_upstox_auth_code",
     "get_or_start_upstox_stream",
+    "get_upstox_stream_status",
     "stop_upstox_stream",
 ]

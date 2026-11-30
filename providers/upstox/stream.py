@@ -258,6 +258,17 @@ def get_or_start_upstox_stream(
     return stream
 
 
+def get_upstox_stream_status(access_token: str) -> Optional[Dict[str, Any]]:
+    """Return live WebSocket stream status for access_token without starting or hitting network."""
+    token = (access_token or "").strip()
+    if not token:
+        return None
+    fp = _token_fingerprint(token)
+    with _STREAM_LOCK:
+        stream = _ACTIVE_STREAMS.get(fp)
+    return stream.get_status() if stream is not None else None
+
+
 def stop_upstox_stream(access_token: Optional[str] = None) -> None:
     """Stop the stream matching access_token (or all active Upstox streams)."""
     to_stop: List[UpstoxMarketStream] = []

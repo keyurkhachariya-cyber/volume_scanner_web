@@ -454,6 +454,7 @@ def run_scan(
     provider: Optional[MarketDataProvider] = None,
     target_day: Optional[date] = None,
     cutoff_time: Optional[time] = None,
+    oi_background_refresh: bool = False,
 ) -> pd.DataFrame:
     """
     Run relative volume scan across symbols with bar-aligned baseline comparisons and optional NSE OI.
@@ -475,9 +476,13 @@ def run_scan(
 
     oi_executor: Optional[ThreadPoolExecutor] = None
     oi_future = None
+    prefetched_oi_snapshot: Optional[Dict[str, Any]] = None
     if include_oi:
-        oi_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nse_oi_fetch")
-        oi_future = oi_executor.submit(get_oi_snapshot)
+        if oi_background_refresh:
+            prefetched_oi_snapshot = get_oi_snapshot(background_refresh=True) or {}
+        else:
+            oi_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nse_oi_fetch")
+            oi_future = oi_executor.submit(get_oi_snapshot)
 
     live_summaries: Optional[Dict[str, Any]] = None
     provider_meta: Dict[str, Any] = {
@@ -542,7 +547,7 @@ def run_scan(
     if prov_err and not provider_meta.get("error"):
         provider_meta["error"] = prov_err
 
-    oi_snapshot: Dict[str, Any] = {}
+    oi_snapshot: Dict[str, Any] = prefetched_oi_snapshot if prefetched_oi_snapshot is not None else {}
     if oi_future is not None:
         try:
             oi_snapshot = oi_future.result() or {}

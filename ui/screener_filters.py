@@ -50,7 +50,8 @@ def should_auto_scan(
         if cadence_ref is None or cadence_ref.date() != now.date():
             return True
         elapsed = (now - cadence_ref).total_seconds()
-        return elapsed >= max(refresh_seconds - 1, 1)
+        tolerance = 0.35 if refresh_seconds <= 2 else 1.0
+        return elapsed >= max(float(refresh_seconds) - tolerance, 0.5)
 
     is_trading_day = now.weekday() < 5 and now.date() not in holidays_set
     if is_trading_day and now.time() > MARKET_CLOSE_TIME:
@@ -241,18 +242,56 @@ def _sort_results(
     if sort_col not in df.columns or df.empty:
         return df
     if sort_col == "Signal":
+        tie_cols = ["_sig_rank"]
+        tie_asc = [True]
+        if "Ratio" in df.columns:
+            tie_cols.append("Ratio")
+            tie_asc.append(False)
+        if "Symbol" in df.columns:
+            tie_cols.append("Symbol")
+            tie_asc.append(True)
         return (
             df.assign(_sig_rank=df["Signal"].map(_SIGNAL_RANK).fillna(2))
-            .sort_values(["_sig_rank", "Ratio"], ascending=[True, False], na_position="last")
+            .sort_values(tie_cols, ascending=tie_asc, kind="mergesort", na_position="last")
             .drop(columns=["_sig_rank"])
         )
-    return df.sort_values(
-        sort_col,
-        ascending=sort_asc,
-        key=(lambda s: pd.to_numeric(s, errors="coerce").abs())
-        if sort_abs
-        else (lambda s: pd.to_numeric(s, errors="coerce")),
-        na_position="last",
+
+    key_vals = pd.to_numeric(df[sort_col], errors="coerce")
+    if sort_abs:
+        key_vals = key_vals.abs()
+
+    sort_frame = df.assign(_sort_key=key_vals)
+    tie_cols = ["_sort_key"]
+    tie_asc = [sort_asc]
+    if sort_col != "Ratio" and "Ratio" in df.columns:
+        tie_cols.append("Ratio")
+        tie_asc.append(False)
+    if "Symbol" in df.columns:
+        tie_cols.append("Symbol")
+        tie_asc.append(True)
+
+    return (
+        sort_frame.sort_values(
+            tie_cols,
+            ascending=tie_asc,
+            kind="mergesort",
+            na_position="last",
+        )
+        .drop(columns=["_sort_key"])
+    )
+
+
+def apply_locked_symbol_order(df: pd.DataFrame, locked_symbols: list[str] | tuple[str, ...]) -> pd.DataFrame:
+    """Keep previously displayed symbols in fixed row positions while new symbols append sorted at the end."""
+    if df.empty or "Symbol" not in df.columns or not locked_symbols:
+        return df
+    rank_map = {sym: idx for idx, sym in enumerate(locked_symbols)}
+    fallback_rank = len(rank_map)
+    return (
+        df.assign(_lock_rank=df["Symbol"].map(rank_map).fillna(fallback_rank))
+        .sort_values("_lock_rank", ascending=True, kind="mergesort")
+        .drop(columns=["_lock_rank"])
+        .reset_index(drop=True)
     )
 
 

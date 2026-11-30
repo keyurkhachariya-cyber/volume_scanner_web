@@ -4,6 +4,7 @@ Today's cumulative volume till now vs Previous day's volume till same time.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from datetime import datetime, time
 import html
 import os
@@ -22,6 +23,8 @@ from providers import (
     build_upstox_login_url,
     exchange_fivepaisa_request_token,
     exchange_upstox_auth_code,
+    get_fivepaisa_stream_status,
+    get_upstox_stream_status,
     login_fivepaisa_totp,
     stop_fivepaisa_stream,
     stop_upstox_stream,
@@ -41,6 +44,7 @@ from ui.auth_helpers import (
 )
 from ui.screener_filters import (
     MARKET_CLOSE_TIME,
+    apply_locked_symbol_order,
     filter_and_sort_results,
     should_auto_scan as _should_auto_scan,
     style_scanner_df as _style_scanner_df,
@@ -144,6 +148,35 @@ def _snapshot_key(interval: str, data_source: str) -> str:
     return interval
 
 
+def _get_active_ws_status(
+    data_source: str,
+    upstox_token: str,
+    upstox_live_ws: bool,
+    fivepaisa_token: str,
+    fivepaisa_client_code: str,
+    fivepaisa_live_ws: bool,
+) -> dict[str, Any] | None:
+    """Read live in-memory WebSocket connection status without triggering network I/O."""
+    if data_source == "Upstox v3" and upstox_live_ws and upstox_token:
+        return get_upstox_stream_status(upstox_token)
+    if data_source == "5paisa Xstream" and fivepaisa_live_ws and fivepaisa_token:
+        return get_fivepaisa_stream_status(fivepaisa_token, fivepaisa_client_code)
+    return None
+
+
+def _ws_arm_key(
+    data_source: str,
+    upstox_token: str,
+    fivepaisa_token: str,
+    fivepaisa_client_code: str,
+) -> str:
+    if data_source == "Upstox v3":
+        return f"upstox:{upstox_token[:8]}"
+    if data_source == "5paisa Xstream":
+        return f"fivepaisa:{fivepaisa_client_code}:{fivepaisa_token[:8]}"
+    return ""
+
+
 # Session state initialization (keyed per snapshot_key so switching 1m/5m or Yahoo/Upstox preserves snapshots)
 if "results_by_interval" not in st.session_state:
     st.session_state.results_by_interval = {}
@@ -169,6 +202,18 @@ if "_last_interval" not in st.session_state:
     st.session_state._last_interval = None
 if "_scan_started_by_interval" not in st.session_state:
     st.session_state._scan_started_by_interval = {}
+if "_last_ws_ticks_by_interval" not in st.session_state:
+    st.session_state._last_ws_ticks_by_interval = {}
+if "_ws_auto_armed_key" not in st.session_state:
+    st.session_state._ws_auto_armed_key = None
+st.session_state.setdefault("auto_refresh_enabled", False)
+st.session_state.setdefault("auto_refresh_sec_wss", 1)
+st.session_state.setdefault("auto_refresh_sec_rest", 60)
+st.session_state.setdefault("auto_reshuffle_rows", True)
+if "_locked_symbol_order" not in st.session_state:
+    st.session_state._locked_symbol_order = []
+if "_locked_sort_key" not in st.session_state:
+    st.session_state._locked_sort_key = None
 if "_local_persist_enabled" not in st.session_state:
     st.session_state._local_persist_enabled = _detect_local_browser()
 if "_upstox_cleared_explicitly" not in st.session_state:
@@ -1135,17 +1180,48 @@ with st.sidebar:
     st.divider()
     st.caption("**4. Auto-Refresh & Universe**")
     live_ws_active = (use_upstox and upstox_live_ws) or (use_fivepaisa and fivepaisa_live_ws)
-    auto_refresh = st.checkbox("Auto-refresh", value=False)
-    refresh_seconds = 10 if live_ws_active else 60
+    active_ws_status = _get_active_ws_status(
+        data_source,
+        upstox_token,
+        upstox_live_ws,
+        fivepaisa_token,
+        fivepaisa_client_code,
+        fivepaisa_live_ws,
+    )
+    ws_stream_connected = bool(active_ws_status and active_ws_status.get("ws_connected"))
+    if not live_ws_active:
+        st.session_state._ws_auto_armed_key = None
+    elif ws_stream_connected and is_market_open(datetime.now(IST), background_refresh=True):
+        arm_k = _ws_arm_key(data_source, upstox_token, fivepaisa_token, fivepaisa_client_code)
+        if arm_k and arm_k != st.session_state.get("_ws_auto_armed_key"):
+            st.session_state._ws_auto_armed_key = arm_k
+            st.session_state.auto_refresh_enabled = True
+
+    auto_refresh = bool(st.checkbox("Auto-refresh", key="auto_refresh_enabled"))
+    refresh_seconds = 1 if live_ws_active else 60
     if auto_refresh:
-        refresh_opts = [5, 10, 30, 60, 120, 300] if live_ws_active else [30, 60, 120, 300]
-        refresh_seconds = st.selectbox(
-            "Auto-refresh interval",
-            options=refresh_opts,
-            index=1,
-            format_func=lambda s: f"{s} seconds" if s < 60 else f"{s // 60} minute{'s' if s > 60 else ''}",
-            help="Interval between automated background updates while NSE is open.",
-        )
+        if live_ws_active:
+            refresh_opts = [1, 2, 5, 10, 30, 60]
+            refresh_seconds = st.selectbox(
+                "Auto-refresh interval",
+                options=refresh_opts,
+                format_func=lambda s: (
+                    "1 second (Instant WSS)"
+                    if s == 1
+                    else (f"{s} seconds" if s < 60 else f"{s // 60} minute{'s' if s > 60 else ''}")
+                ),
+                key="auto_refresh_sec_wss",
+                help="Interval between live updates from the in-memory WSS tick feed while NSE is open.",
+            )
+        else:
+            refresh_opts = [30, 60, 120, 300]
+            refresh_seconds = st.selectbox(
+                "Auto-refresh interval",
+                options=refresh_opts,
+                format_func=lambda s: f"{s} seconds" if s < 60 else f"{s // 60} minute{'s' if s > 60 else ''}",
+                key="auto_refresh_sec_rest",
+                help="Interval between automated background updates while NSE is open.",
+            )
     st.divider()
     if st.button("🔄 Sync NSE F&O List", width="stretch"):
         with st.spinner("Fetching latest F&O list and trading calendar from NSE..."):
@@ -1287,6 +1363,27 @@ def render_scanner(
         cadence_last_dt = None
         cadence_started_dt = None
 
+    live_ws_selected = (data_source == "Upstox v3" and upstox_live_ws) or (
+        data_source == "5paisa Xstream" and fivepaisa_live_ws
+    )
+    stream_status = _get_active_ws_status(
+        data_source,
+        upstox_token,
+        upstox_live_ws,
+        fivepaisa_token,
+        fivepaisa_client_code,
+        fivepaisa_live_ws,
+    )
+    stream_connected_now = bool(stream_status and stream_status.get("ws_connected"))
+    cur_ws_ticks = stream_status.get("ticks") if isinstance(stream_status, dict) else None
+    warm_wss_ready = (
+        market_open
+        and (not expected_replay)
+        and live_ws_selected
+        and stream_connected_now
+        and (cached_raw_df is not None and not cached_raw_df.empty)
+    )
+
     should_scan = False
     if auto_refresh:
         # Checked before widgets below; manual button click also forces a scan once rendered.
@@ -1300,6 +1397,15 @@ def render_scanner(
             post_close_attempts=post_close_attempts,
             last_scan_started_dt=cadence_started_dt,
         )
+        # Skip unnecessary dataframe rebuild on idle 1s ticks if no new WSS tick arrived and minute didn't change
+        if should_scan and warm_wss_ready and last_scan_dt is not None and cur_ws_ticks is not None:
+            prev_ws_ticks = st.session_state._last_ws_ticks_by_interval.get(snapshot_key)
+            same_minute = (
+                (now.year, now.month, now.day, now.hour, now.minute)
+                == (last_scan_dt.year, last_scan_dt.month, last_scan_dt.day, last_scan_dt.hour, last_scan_dt.minute)
+            )
+            if prev_ws_ticks is not None and cur_ws_ticks == prev_ws_ticks and same_minute:
+                should_scan = False
 
     col1, col2, col3, col_btn = st.columns([1.4, 1.05, 0.95, 1.05], vertical_alignment="bottom")
     col1.metric("Current IST", now.strftime("%Y-%m-%d %H:%M:%S"))
@@ -1348,14 +1454,25 @@ def render_scanner(
     status_slot = st.container()
     results_slot = st.container()
 
+    is_warm_wss = warm_wss_ready and (not scan_clicked) and (not is_replay)
     if should_scan:
-        with status_slot:
-            spinner_scope = (
-                f"{data_source}, {interval} bars · {target_day.strftime('%d-%b')} vs {prev_day.strftime('%d-%b')}"
-                if is_replay
-                else f"{data_source}, {interval} bars"
+        spinner_scope = (
+            f"{data_source}, {interval} bars · {target_day.strftime('%d-%b')} vs {prev_day.strftime('%d-%b')}"
+            if is_replay
+            else f"{data_source}, {interval} bars"
+        )
+        scan_ctx = (
+            contextlib.nullcontext()
+            if is_warm_wss
+            else status_slot
+        )
+        with scan_ctx:
+            inner_ctx = (
+                contextlib.nullcontext()
+                if is_warm_wss
+                else st.spinner(f"Scanning {len(symbols)} F&O stocks ({spinner_scope})...")
             )
-            with st.spinner(f"Scanning {len(symbols)} F&O stocks ({spinner_scope})..."):
+            with inner_ctx:
                 scan_started_dt = datetime.now(IST)
                 scan_kwargs = {
                     "symbols": symbols,
@@ -1367,6 +1484,7 @@ def render_scanner(
                     "target_day": target_day,
                     "cutoff_time": replay_cutoff if is_replay else None,
                     "include_oi": include_oi,
+                    "oi_background_refresh": bool(is_warm_wss),
                 }
                 if data_source == "Upstox v3":
                     scan_kwargs["provider"] = UpstoxProvider(
@@ -1387,6 +1505,9 @@ def render_scanner(
                     st.session_state.scan_times_by_interval[snapshot_key] = last_scan_dt
                     st.session_state._scan_started_by_interval[snapshot_key] = scan_started_dt
                     st.session_state._last_scan_empty_by_interval.pop(snapshot_key, None)
+                    p_meta = raw_df.attrs.get("provider_meta")
+                    if isinstance(p_meta, dict) and p_meta.get("ticks") is not None:
+                        st.session_state._last_ws_ticks_by_interval[snapshot_key] = p_meta.get("ticks")
                     if not market_open:
                         st.session_state._post_close_attempts_by_interval.pop(snapshot_key, None)
                 else:
@@ -1400,13 +1521,36 @@ def render_scanner(
                             post_close_attempts + 1,
                         )
 
+                # If clicking Scan Now just connected/started Live WSS during open market, auto-arm 1s live updates
+                if scan_clicked and market_open and live_ws_selected and not auto_refresh:
+                    post_ws = _get_active_ws_status(
+                        data_source,
+                        upstox_token,
+                        upstox_live_ws,
+                        fivepaisa_token,
+                        fivepaisa_client_code,
+                        fivepaisa_live_ws,
+                    )
+                    if post_ws and (post_ws.get("ws_connected") or post_ws.get("ws_started")):
+                        arm_k = _ws_arm_key(data_source, upstox_token, fivepaisa_token, fivepaisa_client_code)
+                        if arm_k and arm_k != st.session_state.get("_ws_auto_armed_key"):
+                            st.session_state._ws_auto_armed_key = arm_k
+                            st.session_state.auto_refresh_enabled = True
+                            st.session_state._skip_auto_scan_once = True
+                            st.rerun()
+
     if auto_refresh:
         now_after = datetime.now(IST)
         if is_market_open(now_after, background_refresh=True):
-            info_slot.caption(
-                f"⏱️ **Auto-refresh active** (every {refresh_seconds}s). "
-                "Updating in the background without full-page reloads."
-            )
+            if live_ws_selected and stream_connected_now and refresh_seconds <= 2:
+                info_slot.caption(
+                    f"⚡ **Live WSS streaming** (every {refresh_seconds}s directly from WebSocket memory feed — zero REST polling)."
+                )
+            else:
+                info_slot.caption(
+                    f"⏱️ **Auto-refresh active** (every {refresh_seconds}s). "
+                    "Updating in the background without full-page reloads."
+                )
         else:
             wss_off_hours = not is_wss_active_window(now_after, background_refresh=True)
             if wss_off_hours:
@@ -1539,7 +1683,7 @@ def render_scanner(
                 )
 
             with col_cols_btn:
-                with st.popover("⚙️ Columns", width="stretch", help="Add, remove, or reorder visible columns."):
+                with st.popover("⚙️ Columns", width="stretch", help="Customize columns and live row sorting behavior."):
                     st.multiselect(
                         "Visible columns (add, remove, or reorder)",
                         options=ALL_COLUMNS,
@@ -1547,14 +1691,36 @@ def render_scanner(
                         key="selected_columns",
                         on_change=_mark_ui_interaction,
                     )
+                    st.toggle(
+                        "Auto-reshuffle rows (live sort)",
+                        key="auto_reshuffle_rows",
+                        on_change=_mark_ui_interaction,
+                        help=(
+                            "Automatically reorder rows on every live update using 'Sort results by' in the sidebar. "
+                            "Turn off to freeze symbol order while numbers continue updating."
+                        ),
+                    )
                     st.button("Reset to Default", on_click=_reset_default_columns)
+
+            auto_reshuffle = bool(st.session_state.get("auto_reshuffle_rows", True))
+            lock_scope = (snapshot_key, sort_by, sig_choice)
+            if (
+                auto_reshuffle
+                or not st.session_state._locked_symbol_order
+                or st.session_state._locked_sort_key != lock_scope
+            ):
+                if "Symbol" in table_df.columns:
+                    st.session_state._locked_symbol_order = table_df["Symbol"].tolist()
+                    st.session_state._locked_sort_key = lock_scope
+            else:
+                table_df = apply_locked_symbol_order(table_df, st.session_state._locked_symbol_order)
 
             visible_cols = [c for c in st.session_state.selected_columns if c in table_df.columns]
             csv_data = b""
             csv_ts = (last_scan_dt or now).strftime("%Y%m%d_%H%M")
             if not table_df.empty and visible_cols:
                 display_df = table_df[visible_cols]
-                csv_cache_key = (filter_cache_key, sig_choice, tuple(visible_cols))
+                csv_cache_key = (filter_cache_key, sig_choice, auto_reshuffle, tuple(visible_cols))
                 cached_csv = st.session_state.get("_csv_export_cache")
                 if cached_csv is not None and cached_csv[0] == csv_cache_key:
                     csv_data = cached_csv[1]

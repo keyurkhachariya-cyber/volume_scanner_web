@@ -441,6 +441,23 @@ def get_or_start_fivepaisa_stream(
     return stream
 
 
+def get_fivepaisa_stream_status(
+    access_token: str,
+    client_code: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return live MarketFeedV3 stream status without starting or making network requests."""
+    token = (access_token or "").strip()
+    if not token:
+        return None
+    ccode = (client_code or "").strip() or extract_client_code_from_jwt(token)
+    if not ccode:
+        return None
+    fp = secret_fingerprint(ccode, token)
+    with _STREAM_LOCK:
+        stream = _ACTIVE_STREAMS.get(fp)
+    return stream.get_status() if stream is not None else None
+
+
 def stop_fivepaisa_stream(access_token: Optional[str] = None, client_code: Optional[str] = None) -> None:
     """Stop the active 5paisa stream matching credentials (or all active 5paisa streams)."""
     to_stop: List[FivePaisaMarketStream] = []
