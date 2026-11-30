@@ -3,6 +3,7 @@ F&O Relative Volume Scanner Page — live & last-session intraday relative volum
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from datetime import datetime, time
 import html
 from typing import Any
@@ -15,11 +16,15 @@ import core.scanner as scanner_mod
 import core.universe as universe_mod
 import providers
 from providers import (
+    BrokerMarketAdapter,
     FivePaisaProvider,
     UpstoxProvider,
+    YahooProvider,
     build_fivepaisa_login_url,
     build_upstox_login_url,
     login_fivepaisa_totp,
+    resolve_fno_universe,
+    resolve_holidays,
 )
 from providers.common.stream_base import enforce_market_hours_shutdown
 from ui.auth_helpers import (
@@ -35,6 +40,7 @@ from ui.auth_helpers import (
 )
 from ui.screener_filters import (
     MARKET_CLOSE_TIME,
+    apply_locked_symbol_order,
     filter_and_sort_results,
     should_auto_scan as _should_auto_scan,
     style_scanner_df as _style_scanner_df,
@@ -84,6 +90,66 @@ def _snapshot_key(interval: str, data_source: str) -> str:
     if data_source == "5paisa Xstream":
         return f"{interval}__fivepaisa"
     return interval
+
+
+def _get_active_ws_status(
+    data_source: str,
+    upstox_token: str,
+    upstox_live_ws: bool,
+    fivepaisa_token: str,
+    fivepaisa_client_code: str,
+    fivepaisa_live_ws: bool,
+) -> dict[str, Any] | None:
+    """Read live in-memory WebSocket connection status without triggering network I/O."""
+    if data_source == "Upstox v3" and upstox_live_ws and upstox_token:
+        return providers.get_upstox_stream_status(upstox_token)
+    if data_source == "5paisa Xstream" and fivepaisa_live_ws and fivepaisa_token:
+        return providers.get_fivepaisa_stream_status(fivepaisa_token, fivepaisa_client_code)
+    return None
+
+
+def _ws_arm_key(
+    data_source: str,
+    upstox_token: str,
+    fivepaisa_token: str,
+    fivepaisa_client_code: str,
+) -> str:
+    if data_source == "Upstox v3":
+        return f"upstox:{upstox_token[:8]}"
+    if data_source == "5paisa Xstream":
+        return f"fivepaisa:{fivepaisa_client_code}:{fivepaisa_token[:8]}"
+    return ""
+
+
+def _build_active_provider_adapter(
+    data_source: str,
+    upstox_token: str,
+    upstox_live_ws: bool,
+    fivepaisa_token: str,
+    fivepaisa_client_code: str,
+    fivepaisa_live_ws: bool,
+    fivepaisa_user_key: str,
+) -> BrokerMarketAdapter | None:
+    """Wrap the active broker provider in BrokerMarketAdapter with Open API fallback on failure."""
+    if data_source == "Upstox v3":
+        return BrokerMarketAdapter(
+            primary=UpstoxProvider(
+                access_token=upstox_token,
+                use_live_ws=upstox_live_ws,
+            ),
+            open_fallback=YahooProvider(),
+        )
+    if data_source == "5paisa Xstream":
+        return BrokerMarketAdapter(
+            primary=FivePaisaProvider(
+                access_token=fivepaisa_token,
+                client_code=fivepaisa_client_code,
+                use_live_ws=fivepaisa_live_ws,
+                user_key=fivepaisa_user_key,
+            ),
+            open_fallback=YahooProvider(),
+        )
+    return None
 
 
 def _save_local_if_changed(provider: str, payload: dict[str, str]) -> None:
@@ -736,27 +802,53 @@ def render_scanner(
         cadence_last_dt = None
         cadence_started_dt = None
 
+    live_ws_selected = (data_source == "Upstox v3" and upstox_live_ws) or (
+        data_source == "5paisa Xstream" and fivepaisa_live_ws
+    )
+    stream_status = _get_active_ws_status(
+        data_source,
+        upstox_token,
+        upstox_live_ws,
+        fivepaisa_token,
+        fivepaisa_client_code,
+        fivepaisa_live_ws,
+    )
+    stream_connected_now = bool(stream_status and stream_status.get("ws_connected"))
+    stream_blocked_now = bool(stream_status and stream_status.get("ws_blocked"))
+    effective_refresh_seconds = int(refresh_seconds)
+    if live_ws_selected and market_open and not stream_connected_now:
+        min_fallback_sec = 15 if stream_blocked_now else 10
+        effective_refresh_seconds = max(effective_refresh_seconds, min_fallback_sec)
+    cur_ws_ticks = stream_status.get("ticks") if isinstance(stream_status, dict) else None
+    warm_wss_ready = (
+        market_open
+        and (not expected_replay)
+        and live_ws_selected
+        and stream_connected_now
+        and (cached_raw_df is not None and not cached_raw_df.empty)
+    )
+
     should_scan = False
     if auto_refresh:
         should_scan = _should_auto_scan(
             now=now,
             last_scan_dt=cadence_last_dt,
-            refresh_seconds=refresh_seconds,
+            refresh_seconds=effective_refresh_seconds,
             market_open=market_open,
             holidays_set=holidays_set,
             skip_auto_scan=skip_once,
             post_close_attempts=post_close_attempts,
             last_scan_started_dt=cadence_started_dt,
         )
-
-    col1, col2, col3, col_btn = st.columns([1.4, 1.05, 0.95, 1.05], vertical_alignment="bottom")
-    col1.metric("Current IST", now.strftime("%Y-%m-%d %H:%M:%S"))
-    prev_day_slot = col2.empty()
-    col3.metric("Market Status", "🟢 OPEN" if market_open else "🔴 CLOSED")
-    with col_btn:
-        scan_clicked = st.button("🔄 Scan Now", type="primary", width="stretch")
-    if scan_clicked:
-        should_scan = True
+        # Skip unnecessary dataframe rebuild on idle 1s ticks if no new WSS tick arrived and minute didn't change
+        if should_scan and warm_wss_ready and last_scan_dt is not None and cur_ws_ticks is not None:
+            prev_ws_ticks = st.session_state._last_ws_ticks_by_interval.get(snapshot_key)
+            same_minute = (
+                (now.year, now.month, now.day, now.hour, now.minute)
+                == (last_scan_dt.year, last_scan_dt.month, last_scan_dt.day, last_scan_dt.hour, last_scan_dt.minute)
+            )
+            if prev_ws_ticks is not None and cur_ws_ticks == prev_ws_ticks and same_minute:
+                should_scan = False
 
     cached_prev = st.session_state._cached_prev_day
     if (
@@ -776,8 +868,10 @@ def render_scanner(
         _, is_replay, target_day, prev_day = cached_prev
         replay_cutoff = time(15, 30) if is_replay else now.time()
 
+    col1, col2, col3, col_btn = st.columns([1.4, 1.05, 0.95, 1.05], vertical_alignment="bottom")
+    col1.metric("Current IST", now.strftime("%Y-%m-%d %H:%M:%S"))
     if is_replay:
-        prev_day_slot.metric(
+        col2.metric(
             "Last Session (vs Baseline)",
             f"{target_day.strftime('%d-%b')} vs {prev_day.strftime('%d-%b')}",
             help=(
@@ -786,23 +880,43 @@ def render_scanner(
             ),
         )
     else:
-        prev_day_slot.metric("Previous Trading Day", prev_day.strftime("%Y-%m-%d"))
+        col2.metric("Previous Trading Day", prev_day.strftime("%Y-%m-%d"))
+    col3.metric("Market Status", "🟢 OPEN" if market_open else "🔴 CLOSED")
+    with col_btn:
+        scan_clicked = st.button("🔄 Scan Now", type="primary", width="stretch")
+    if scan_clicked:
+        should_scan = True
+        target_day, prev_day, replay_cutoff, is_replay = scanner_mod.resolve_scan_session(
+            now=now,
+            holidays_set=holidays_set,
+            market_open=market_open,
+        )
+        st.session_state._cached_prev_day = (now.date(), is_replay, target_day, prev_day)
 
-    info_slot = st.empty()
-    if auto_refresh and should_scan and not market_open and not scan_clicked:
-        info_slot.caption("⏱️ **Auto-refresh**: running final post-close snapshot before pausing.")
-
+    # Fixed container slots avoid EmptyProto height collapses and Cloud iframe resizes across ticks
+    info_slot = st.container()
     status_slot = st.container()
     results_slot = st.container()
 
+    is_warm_wss = warm_wss_ready and (not scan_clicked) and (not is_replay)
+    if auto_refresh and should_scan and not market_open and not scan_clicked:
+        with info_slot:
+            st.caption("⏱️ **Auto-refresh**: running final post-close snapshot before pausing.")
+
     if should_scan:
-        with status_slot:
-            spinner_scope = (
-                f"{data_source}, {interval} bars · {target_day.strftime('%d-%b')} vs {prev_day.strftime('%d-%b')}"
-                if is_replay
-                else f"{data_source}, {interval} bars"
+        spinner_scope = (
+            f"{data_source}, {interval} bars · {target_day.strftime('%d-%b')} vs {prev_day.strftime('%d-%b')}"
+            if is_replay
+            else f"{data_source}, {interval} bars"
+        )
+        scan_ctx = contextlib.nullcontext() if is_warm_wss else status_slot
+        with scan_ctx:
+            inner_ctx = (
+                contextlib.nullcontext()
+                if is_warm_wss
+                else st.spinner(f"Scanning {len(symbols)} F&O stocks ({spinner_scope})...")
             )
-            with st.spinner(f"Scanning {len(symbols)} F&O stocks ({spinner_scope})..."):
+            with inner_ctx:
                 scan_started_dt = datetime.now(IST)
                 scan_kwargs = {
                     "symbols": symbols,
@@ -814,19 +928,19 @@ def render_scanner(
                     "target_day": target_day,
                     "cutoff_time": replay_cutoff if is_replay else None,
                     "include_oi": include_oi,
+                    "oi_background_refresh": bool(is_warm_wss),
                 }
-                if data_source == "Upstox v3":
-                    scan_kwargs["provider"] = UpstoxProvider(
-                        access_token=upstox_token,
-                        use_live_ws=upstox_live_ws,
-                    )
-                elif data_source == "5paisa Xstream":
-                    scan_kwargs["provider"] = FivePaisaProvider(
-                        access_token=fivepaisa_token,
-                        client_code=fivepaisa_client_code,
-                        use_live_ws=fivepaisa_live_ws,
-                        user_key=fivepaisa_user_key,
-                    )
+                active_adapter = _build_active_provider_adapter(
+                    data_source=data_source,
+                    upstox_token=upstox_token,
+                    upstox_live_ws=upstox_live_ws,
+                    fivepaisa_token=fivepaisa_token,
+                    fivepaisa_client_code=fivepaisa_client_code,
+                    fivepaisa_live_ws=fivepaisa_live_ws,
+                    fivepaisa_user_key=fivepaisa_user_key,
+                )
+                if active_adapter is not None:
+                    scan_kwargs["provider"] = active_adapter
                 raw_df = scanner_mod.run_scan(**scan_kwargs)
                 if not raw_df.empty:
                     st.session_state.results_by_interval[snapshot_key] = raw_df
@@ -834,6 +948,9 @@ def render_scanner(
                     st.session_state.scan_times_by_interval[snapshot_key] = last_scan_dt
                     st.session_state._scan_started_by_interval[snapshot_key] = scan_started_dt
                     st.session_state._last_scan_empty_by_interval.pop(snapshot_key, None)
+                    p_meta = raw_df.attrs.get("provider_meta")
+                    if isinstance(p_meta, dict) and p_meta.get("ticks") is not None:
+                        st.session_state._last_ws_ticks_by_interval[snapshot_key] = p_meta.get("ticks")
                     if not market_open:
                         st.session_state._post_close_attempts_by_interval.pop(snapshot_key, None)
                 else:
@@ -847,39 +964,75 @@ def render_scanner(
                             post_close_attempts + 1,
                         )
 
+                # If clicking Scan Now just connected/started Live WSS during open market, auto-arm 1s live updates
+                if scan_clicked and market_open and live_ws_selected and not auto_refresh:
+                    post_ws = _get_active_ws_status(
+                        data_source,
+                        upstox_token,
+                        upstox_live_ws,
+                        fivepaisa_token,
+                        fivepaisa_client_code,
+                        fivepaisa_live_ws,
+                    )
+                    if post_ws and (
+                        post_ws.get("ws_connected")
+                        or (
+                            post_ws.get("ws_started")
+                            and not post_ws.get("ws_blocked")
+                            and not post_ws.get("error")
+                        )
+                    ):
+                        arm_k = _ws_arm_key(data_source, upstox_token, fivepaisa_token, fivepaisa_client_code)
+                        if arm_k and arm_k != st.session_state.get("_ws_auto_armed_key"):
+                            st.session_state._ws_auto_armed_key = arm_k
+                            st.session_state.auto_refresh_enabled = True
+                            st.session_state._skip_auto_scan_once = True
+                            st.rerun()
+
     if auto_refresh:
         now_after = datetime.now(IST)
-        if is_market_open(now_after, background_refresh=True):
-            info_slot.caption(
-                f"⏱️ **Auto-refresh active** (every {refresh_seconds}s). "
-                "Updating in the background without full-page reloads."
-            )
-        else:
-            wss_off_hours = not is_wss_active_window(now_after, background_refresh=True)
-            if wss_off_hours:
-                enforce_market_hours_shutdown()
-            broker_ws_selected = (
-                (data_source == "Upstox v3" and upstox_live_ws)
-                or (data_source == "5paisa Xstream" and fivepaisa_live_ws)
-            )
-            replay_hint = (
-                f" Auto-scanning last session (**{target_day.strftime('%d-%b')}** vs **{prev_day.strftime('%d-%b')}**)."
-                if is_replay
-                else ""
-            )
-            if broker_ws_selected and wss_off_hours:
-                info_slot.caption(
-                    f"⏸️ **Auto-refresh & Live WSS paused** (market closed).{replay_hint} Manual **Scan Now** still works."
-                )
+        with info_slot:
+            if is_market_open(now_after, background_refresh=True):
+                if live_ws_selected and stream_connected_now and refresh_seconds <= 2:
+                    st.caption(
+                        f"⚡ **Live WSS streaming** (every {refresh_seconds}s directly from WebSocket memory feed — zero REST polling)."
+                    )
+                elif live_ws_selected and not stream_connected_now:
+                    st.caption(
+                        f"⏱️ **Auto-refresh active** via Batch Quote REST (every {effective_refresh_seconds}s — WebSocket not connected)."
+                    )
+                else:
+                    st.caption(
+                        f"⏱️ **Auto-refresh active** (every {effective_refresh_seconds}s). "
+                        "Updating in the background without full-page reloads."
+                    )
             else:
-                info_slot.caption(
-                    f"⏸️ **Auto-refresh paused** (market closed).{replay_hint} Manual **Scan Now** still works anytime."
+                wss_off_hours = not is_wss_active_window(now_after, background_refresh=True)
+                if wss_off_hours:
+                    enforce_market_hours_shutdown()
+                broker_ws_selected = (
+                    (data_source == "Upstox v3" and upstox_live_ws)
+                    or (data_source == "5paisa Xstream" and fivepaisa_live_ws)
                 )
+                replay_hint = (
+                    f" Auto-scanning last session (**{target_day.strftime('%d-%b')}** vs **{prev_day.strftime('%d-%b')}**)."
+                    if is_replay
+                    else ""
+                )
+                if broker_ws_selected and wss_off_hours:
+                    st.caption(
+                        f"⏸️ **Auto-refresh & Live WSS paused** (market closed).{replay_hint} Manual **Scan Now** still works."
+                    )
+                else:
+                    st.caption(
+                        f"⏸️ **Auto-refresh paused** (market closed).{replay_hint} Manual **Scan Now** still works anytime."
+                    )
     elif is_replay:
-        info_slot.caption(
-            f"📅 **Holiday / weekend / pre-open** — **Scan Now** automatically replays last trading session "
-            f"(**{target_day.strftime('%Y-%m-%d')}** vs **{prev_day.strftime('%Y-%m-%d')}**, `09:15–15:30 IST`)."
-        )
+        with info_slot:
+            st.caption(
+                f"📅 **Holiday / weekend / pre-open** — **Scan Now** automatically replays last trading session "
+                f"(**{target_day.strftime('%Y-%m-%d')}** vs **{prev_day.strftime('%Y-%m-%d')}**, `09:15–15:30 IST`)."
+            )
 
     raw_df = st.session_state.results_by_interval.get(snapshot_key, pd.DataFrame())
     raw_empty_dt = st.session_state._last_scan_empty_by_interval.get(snapshot_key)
@@ -985,7 +1138,7 @@ def render_scanner(
                 )
 
             with col_cols_btn:
-                with st.popover("⚙️ Columns", width="stretch", help="Add, remove, or reorder visible columns."):
+                with st.popover("⚙️ Columns", width="stretch", help="Customize columns and live row sorting behavior."):
                     st.multiselect(
                         "Visible columns (add, remove, or reorder)",
                         options=ALL_COLUMNS,
@@ -993,29 +1146,59 @@ def render_scanner(
                         key="selected_columns",
                         on_change=_mark_ui_interaction,
                     )
+                    st.toggle(
+                        "Auto-reshuffle rows (live sort)",
+                        key="auto_reshuffle_rows",
+                        on_change=_mark_ui_interaction,
+                        help=(
+                            "Automatically reorder rows on every live update using 'Sort results by' in the sidebar. "
+                            "Turn off to freeze symbol order while numbers continue updating."
+                        ),
+                    )
                     st.button("Reset to Default", on_click=_reset_default_columns)
 
+            auto_reshuffle = bool(st.session_state.get("auto_reshuffle_rows", True))
+            lock_scope = (snapshot_key, sort_by, sig_choice)
+            if (
+                auto_reshuffle
+                or not st.session_state._locked_symbol_order
+                or st.session_state._locked_sort_key != lock_scope
+            ):
+                if "Symbol" in table_df.columns:
+                    st.session_state._locked_symbol_order = table_df["Symbol"].tolist()
+                    st.session_state._locked_sort_key = lock_scope
+            else:
+                table_df = apply_locked_symbol_order(table_df, st.session_state._locked_symbol_order)
+
             visible_cols = [c for c in st.session_state.selected_columns if c in table_df.columns]
-            csv_data = b""
-            csv_ts = (last_scan_dt or now).strftime("%Y%m%d_%H%M")
-            if not table_df.empty and visible_cols:
+            csv_cache_key = None
+            has_export = not table_df.empty and bool(visible_cols)
+            if has_export:
                 display_df = table_df[visible_cols]
-                csv_cache_key = (filter_cache_key, sig_choice, tuple(visible_cols))
+                csv_cache_key = (filter_cache_key, sig_choice, auto_reshuffle, tuple(visible_cols))
+                st.session_state._csv_export_payload = (csv_cache_key, display_df)
+
+            def _deferred_csv_bytes() -> bytes:
+                payload = st.session_state.get("_csv_export_payload")
+                if not payload:
+                    return b""
+                target_key, export_df = payload
                 cached_csv = st.session_state.get("_csv_export_cache")
-                if cached_csv is not None and cached_csv[0] == csv_cache_key:
-                    csv_data = cached_csv[1]
-                else:
-                    csv_data = display_df.to_csv(index=False).encode("utf-8")
-                    st.session_state._csv_export_cache = (csv_cache_key, csv_data)
+                if cached_csv is not None and cached_csv[0] == target_key:
+                    return cached_csv[1]
+                out = export_df.to_csv(index=False).encode("utf-8")
+                st.session_state._csv_export_cache = (target_key, out)
+                return out
+
             with col_csv_btn:
                 st.download_button(
                     "⬇️ CSV",
-                    data=csv_data,
-                    file_name=f"relative_volume_{interval}_{csv_ts}.csv",
+                    data=_deferred_csv_bytes if has_export else b"",
+                    file_name=f"relative_volume_{interval}.csv",
                     mime="text/csv",
                     key=f"download_csv_{interval}",
                     width="stretch",
-                    disabled=(table_df.empty or not visible_cols),
+                    disabled=not has_export,
                     on_click="ignore",
                 )
 
@@ -1025,12 +1208,31 @@ def render_scanner(
                 st.warning("Select at least one column in **⚙️ Columns** to display results.")
             else:
                 active_config = {c: COLUMN_CONFIG[c] for c in visible_cols if c in COLUMN_CONFIG}
-                table_data = (
-                    _style_scanner_df(display_df, table_df["Signal"])
-                    if has_signals
-                    else display_df
+                style_cache_key = (csv_cache_key, has_signals)
+                cached_style = st.session_state.get("_styled_table_cache")
+                if cached_style is not None and cached_style[0] == style_cache_key:
+                    table_data = cached_style[1]
+                else:
+                    table_data = (
+                        _style_scanner_df(display_df, table_df["Signal"])
+                        if has_signals
+                        else display_df
+                    )
+                    st.session_state._styled_table_cache = (style_cache_key, table_data)
+                raw_height = min(620, max(240, 40 + 35 * len(display_df)))
+                height_scope = (
+                    snapshot_key,
+                    float(min_ratio),
+                    int(min_volume),
+                    sig_choice,
+                    momentum_filter_state,
                 )
-                table_height = min(620, max(240, 40 + 35 * len(display_df)))
+                prev_h_rec = st.session_state.get("_live_table_height_state")
+                if auto_refresh and prev_h_rec is not None and prev_h_rec[0] == height_scope:
+                    table_height = max(raw_height, int(prev_h_rec[1]))
+                else:
+                    table_height = raw_height
+                st.session_state._live_table_height_state = (height_scope, table_height)
 
                 st.dataframe(
                     table_data,
@@ -1058,13 +1260,18 @@ def render_scanner(
             if isinstance(oi_meta, dict):
                 nse_ts = oi_meta.get("nse_timestamp")
                 if nse_ts:
-                    oi_note = f" | NSE OI @ {nse_ts.split(' ')[-1]}"
+                    oi_src_lbl = oi_meta.get("source_label") or "NSE OI"
+                    oi_note = f" | {oi_src_lbl} @ {nse_ts.split(' ')[-1]}"
             session_meta = raw_df.attrs.get("session_meta")
             replay_done = isinstance(session_meta, dict) and bool(session_meta.get("is_replay"))
             prov_meta = raw_df.attrs.get("provider_meta")
             prov_note = ""
             prov_labels = {"upstox": "Upstox", "fivepaisa": "5paisa"}
             prov_id = prov_meta.get("provider") if isinstance(prov_meta, dict) else None
+            fb_prov = prov_meta.get("fallback_provider") if isinstance(prov_meta, dict) else None
+            fb_syms = int(prov_meta.get("fallback_symbols") or 0) if isinstance(prov_meta, dict) else 0
+            fb_labels = {"yahoo": "Yahoo Open API"}
+            fb_name = fb_labels.get(fb_prov, str(fb_prov)) if fb_prov else ""
             if prov_id in prov_labels:
                 p_name = prov_labels[prov_id]
                 mode = prov_meta.get("mode")
@@ -1077,10 +1284,26 @@ def render_scanner(
                     prov_note = f" | {p_name} Post-Close Cached"
                 elif mode == "rest_seed":
                     prov_note = f" | {p_name} Seeded REST"
+                elif mode == "rest_fallback" and fb_name:
+                    prov_note = (
+                        f" | {p_name} → {fb_name} 📅 Last Session"
+                        if replay_done
+                        else f" | {p_name} → {fb_name}"
+                    )
                 elif mode == "replay":
-                    prov_note = f" | {p_name} 📅 Last Session"
+                    prov_note = (
+                        f" | {p_name} → {fb_name} 📅 Last Session"
+                        if fb_name and fb_syms >= len(raw_df)
+                        else f" | {p_name} 📅 Last Session"
+                    )
                 else:
-                    prov_note = f" | {p_name} REST"
+                    prov_note = (
+                        f" | {p_name} → {fb_name}"
+                        if fb_name and fb_syms >= len(raw_df)
+                        else f" | {p_name} REST"
+                    )
+                if fb_name and 0 < fb_syms < len(raw_df) and fb_name not in prov_note:
+                    prov_note += f" (+{fb_syms} {fb_name})"
             elif replay_done:
                 prov_note = " | Yahoo 📅 Last Session"
 
@@ -1104,11 +1327,17 @@ def render_scanner(
             if isinstance(prov_meta, dict) and prov_meta.get("error"):
                 p_label = prov_labels.get(prov_id, data_source)
                 st.warning(f"{p_label} notice: {prov_meta['error']}")
+            elif isinstance(prov_meta, dict) and prov_meta.get("fallback_reason"):
+                p_label = prov_labels.get(prov_id, data_source)
+                st.warning(f"{p_label} notice: {prov_meta['fallback_reason']}")
             if isinstance(oi_meta, dict) and oi_meta.get("error"):
                 cd = int(round(oi_meta.get("cooldown_seconds") or 0))
                 cd_note = f" (cooling down {cd}s)" if cd > 0 else ""
+                err_src = oi_meta.get("source_label") or "NSE OI"
                 fallback_msg = "using last cached OI snapshot" if oi_meta.get("nse_timestamp") else "OI unavailable"
-                st.warning(f"NSE OI notice: {oi_meta['error']}{cd_note} — {fallback_msg}.")
+                st.warning(f"{err_src} notice: {oi_meta['error']}{cd_note} — {fallback_msg}.")
+            elif isinstance(oi_meta, dict) and oi_meta.get("fallback_reason"):
+                st.caption(f"ℹ️ OI used NSE Open API fallback ({oi_meta['fallback_reason']}).")
             if empty_scan_dt is not None and not raw_df.empty:
                 st.warning(
                     f"Latest scan at {empty_scan_dt.strftime('%H:%M:%S IST')} returned no data — "
@@ -1161,6 +1390,17 @@ with st.sidebar:
     use_upstox = data_source == "Upstox v3"
     use_fivepaisa = data_source == "5paisa Xstream"
     wss_window_open = is_wss_active_window(background_refresh=True)
+
+    # Stop this session's previously connected broker socket immediately when switching data source
+    if not use_upstox:
+        prev_up_tok = str(st.session_state.get("upstox_access_token") or "").strip()
+        if prev_up_tok:
+            providers.stop_upstox_stream(prev_up_tok)
+    if not use_fivepaisa:
+        prev_fp_tok = str(st.session_state.get("fivepaisa_access_token") or "").strip()
+        if prev_fp_tok:
+            prev_fp_cc = str(st.session_state.get("fivepaisa_client_code") or "").strip()
+            providers.stop_fivepaisa_stream(prev_fp_tok, prev_fp_cc)
 
     oauth_error_notice = st.session_state.pop("_oauth_error_notice", None)
     if oauth_error_notice:
@@ -1321,23 +1561,72 @@ with st.sidebar:
     st.divider()
     st.caption("**4. Auto-Refresh & Universe**")
     live_ws_active = (use_upstox and upstox_live_ws) or (use_fivepaisa and fivepaisa_live_ws)
-    auto_refresh = st.checkbox("Auto-refresh", value=False)
-    refresh_seconds = 10 if live_ws_active else 60
+    active_ws_status = _get_active_ws_status(
+        data_source,
+        upstox_token,
+        upstox_live_ws,
+        fivepaisa_token,
+        fivepaisa_client_code,
+        fivepaisa_live_ws,
+    )
+    ws_stream_connected = bool(active_ws_status and active_ws_status.get("ws_connected"))
+    ws_stream_blocked = bool(active_ws_status and active_ws_status.get("ws_blocked"))
+    if not live_ws_active:
+        st.session_state._ws_auto_armed_key = None
+    elif ws_stream_connected and is_market_open(datetime.now(IST), background_refresh=True):
+        arm_k = _ws_arm_key(data_source, upstox_token, fivepaisa_token, fivepaisa_client_code)
+        if arm_k and arm_k != st.session_state.get("_ws_auto_armed_key"):
+            st.session_state._ws_auto_armed_key = arm_k
+            st.session_state.auto_refresh_enabled = True
+
+    auto_refresh = bool(st.checkbox("Auto-refresh", key="auto_refresh_enabled"))
+    refresh_seconds = 1 if live_ws_active else 60
     if auto_refresh:
-        refresh_opts = [5, 10, 30, 60, 120, 300] if live_ws_active else [30, 60, 120, 300]
-        refresh_seconds = st.selectbox(
-            "Auto-refresh interval",
-            options=refresh_opts,
-            index=1,
-            format_func=lambda s: f"{s} seconds" if s < 60 else f"{s // 60} minute{'s' if s > 60 else ''}",
-            help="Interval between automated background updates while NSE is open.",
+        if live_ws_active:
+            refresh_opts = [1, 2, 5, 10, 30, 60]
+            refresh_seconds = st.selectbox(
+                "Auto-refresh interval",
+                options=refresh_opts,
+                format_func=lambda s: (
+                    "1 second (Instant WSS)"
+                    if s == 1
+                    else (f"{s} seconds" if s < 60 else f"{s // 60} minute{'s' if s > 60 else ''}")
+                ),
+                key="auto_refresh_sec_wss",
+                help="Interval between live updates from the in-memory WSS tick feed while NSE is open.",
+            )
+        else:
+            refresh_opts = [30, 60, 120, 300]
+            refresh_seconds = st.selectbox(
+                "Auto-refresh interval",
+                options=refresh_opts,
+                format_func=lambda s: f"{s} seconds" if s < 60 else f"{s // 60} minute{'s' if s > 60 else ''}",
+                key="auto_refresh_sec_rest",
+                help="Interval between automated background updates while NSE is open.",
+            )
+    if auto_refresh:
+        st.markdown(
+            "<style>"
+            "[data-testid='stStatusWidget'] { display: none !important; opacity: 0 !important; transition: none !important; pointer-events: none !important; }"
+            "</style>",
+            unsafe_allow_html=True,
         )
     st.divider()
     if st.button("🔄 Sync NSE F&O List", width="stretch"):
-        with st.spinner("Fetching latest F&O list and trading calendar from NSE..."):
+        sync_adapter = _build_active_provider_adapter(
+            data_source=data_source,
+            upstox_token=upstox_token,
+            upstox_live_ws=upstox_live_ws,
+            fivepaisa_token=fivepaisa_token,
+            fivepaisa_client_code=fivepaisa_client_code,
+            fivepaisa_live_ws=fivepaisa_live_ws,
+            fivepaisa_user_key=fivepaisa_user_key,
+        )
+        sync_src_lbl = data_source if data_source != "Yahoo Finance" else "NSE Open API"
+        with st.spinner(f"Fetching latest F&O list and trading calendar ({sync_src_lbl})..."):
             with ThreadPoolExecutor(max_workers=2) as pool:
-                fut_universe = pool.submit(universe_mod.get_fno_universe, True)
-                fut_holidays = pool.submit(get_holidays, True)
+                fut_universe = pool.submit(resolve_fno_universe, sync_adapter, True)
+                fut_holidays = pool.submit(resolve_holidays, sync_adapter, True, False)
                 syms, src = fut_universe.result()
                 fut_holidays.result()
             st.session_state.universe_symbols = syms
@@ -1382,9 +1671,14 @@ elif (
 st.session_state._last_filter_state = current_filter_state
 st.session_state._last_interval = snapshot_key
 
+fragment_run_every = (
+    (max(refresh_seconds, 15) if (live_ws_active and ws_stream_blocked and not ws_stream_connected) else refresh_seconds)
+    if auto_refresh
+    else None
+)
 scanner_fragment = st.fragment(
     render_scanner,
-    run_every=refresh_seconds if auto_refresh else None,
+    run_every=fragment_run_every,
 )
 
 scanner_fragment(

@@ -948,12 +948,15 @@ class AppOiUiTest(unittest.TestCase):
         self.assertEqual(p1.styler.styles, p2.styler.styles)
 
         # 2. render_scanner avoids EmptyProto layout wipes (col2.empty / info_slot = st.empty)
-        app_path = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py")
-        with open(app_path, encoding="utf-8") as f:
-            app_src = f.read()
-        self.assertNotIn("prev_day_slot = col2.empty()", app_src)
-        self.assertNotIn("info_slot = st.empty()", app_src)
-        self.assertIn("info_slot = st.container()", app_src)
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        app_path = os.path.join(root_dir, "app.py")
+        scanner_page_path = os.path.join(root_dir, "app_pages", "scanner.py")
+        target_src_path = scanner_page_path if os.path.exists(scanner_page_path) else app_path
+        with open(target_src_path, encoding="utf-8") as f:
+            scanner_src = f.read()
+        self.assertNotIn("prev_day_slot = col2.empty()", scanner_src)
+        self.assertNotIn("info_slot = st.empty()", scanner_src)
+        self.assertIn("info_slot = st.container()", scanner_src)
 
         # 3. Deferred CSV payload + monotonic table height during live auto-refresh ticks
         sample_df = _build_sample_df(include_buildup=True)
