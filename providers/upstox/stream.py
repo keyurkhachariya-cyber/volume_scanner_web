@@ -29,6 +29,10 @@ _ACTIVE_STREAMS: Dict[str, "UpstoxMarketStream"] = {}
 _UPSTOX_WS_AUTHORIZE_URL = "https://api.upstox.com/v3/feed/market-data-feed/authorize"
 _UPSTOX_WS_FEED_URL = "wss://api.upstox.com/v3/feed/market-data-feed"
 _WS_BLOCKED_COOLDOWN_SEC = 120.0
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 def _format_ws_error(raw_error: Any, status_code: Optional[int] = None) -> Tuple[str, bool]:
@@ -69,13 +73,18 @@ def _safe_decode_json(resp: Any) -> Any:
 
 
 def _authorize_ws_feed_url(access_token: str) -> Tuple[str, Dict[str, str], Optional[str], bool]:
-    """Fetch a single-use authorized WSS URL from Upstox v3 authorize API, or fall back cleanly."""
+    """Fetch a fresh single-use authorized WSS URL from Upstox v3 authorize API, or fall back cleanly."""
     token = (access_token or "").strip()
-    fallback_headers = {"Authorization": f"Bearer {token}"}
+    ws_browser_headers = {"User-Agent": _BROWSER_USER_AGENT}
+    fallback_headers = {"Authorization": f"Bearer {token}", "User-Agent": _BROWSER_USER_AGENT}
     try:
         resp = requests.get(
             _UPSTOX_WS_AUTHORIZE_URL,
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "User-Agent": _BROWSER_USER_AGENT,
+            },
             timeout=(3.0, 4.0),
         )
     except Exception:
@@ -90,7 +99,7 @@ def _authorize_ws_feed_url(access_token: str) -> Tuple[str, Dict[str, str], Opti
                     data.get("authorizedRedirectUri") or data.get("authorized_redirect_uri") or ""
                 ).strip()
                 if uri.startswith(("ws://", "wss://")):
-                    return uri, {}, None, False
+                    return uri, ws_browser_headers, None, False
         return _UPSTOX_WS_FEED_URL, fallback_headers, None, False
 
     if resp.status_code in (401, 403):

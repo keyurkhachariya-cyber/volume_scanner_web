@@ -541,14 +541,22 @@ class UpstoxProviderTest(unittest.TestCase):
                         pass
 
     def test_upstox_ws_authorize_redirect_and_403_stops_reconnect_and_refreshes_batch_quote(self):
-        # 1. /authorize 200 returns authorizedRedirectUri and connects WebSocketApp without Authorization header
-        auth_ok_payload = {
+        # 1. /authorize 200 returns single-use authorizedRedirectUri, sends browser User-Agent, omits Authorization,
+        #    re-authorizes fresh on reconnect, and reuses the singleton stream across repeated get_or_start calls
+        auth_ok_1 = {
             "status": "success",
             "data": {"authorizedRedirectUri": "wss://ws.upstox.example/feed?requestId=1&code=xyz"},
         }
-        auth_ok_resp = MagicMock(status_code=200)
-        auth_ok_resp.content = json.dumps(auth_ok_payload).encode("utf-8")
-        auth_ok_resp.json.return_value = auth_ok_payload
+        auth_ok_2 = {
+            "status": "success",
+            "data": {"authorizedRedirectUri": "wss://ws.upstox.example/feed?requestId=2&code=fresh2"},
+        }
+        resp1 = MagicMock(status_code=200)
+        resp1.content = json.dumps(auth_ok_1).encode("utf-8")
+        resp1.json.return_value = auth_ok_1
+        resp2 = MagicMock(status_code=200)
+        resp2.content = json.dumps(auth_ok_2).encode("utf-8")
+        resp2.json.return_value = auth_ok_2
         created_ws = []
 
         class _FakeWsApp:
@@ -564,18 +572,28 @@ class UpstoxProviderTest(unittest.TestCase):
             def close(self, **kwargs):
                 return None
 
-        stream_ok = us_mod.UpstoxMarketStream("tok_auth_ok", {"NSE_EQ|1": "RELIANCE.NS"})
         with (
-            patch.object(us_mod.requests, "get", return_value=auth_ok_resp) as mock_auth_get,
+            patch.object(us_mod.requests, "get", side_effect=[resp1, resp2]) as mock_auth_get,
             patch("websocket.WebSocketApp", side_effect=_FakeWsApp),
         ):
-            stream_ok.start()
-            if stream_ok._streamer and getattr(stream_ok._streamer, "feeder", None):
-                pass
-        self.assertEqual(mock_auth_get.call_count, 1)
-        self.assertEqual(len(created_ws), 1)
-        self.assertEqual(created_ws[0].url, "wss://ws.upstox.example/feed?requestId=1&code=xyz")
-        self.assertNotIn("header", created_ws[0].kwargs)
+            stream_ok = us_mod.get_or_start_upstox_stream(
+                "tok_auth_ok", {"NSE_EQ|1": "RELIANCE.NS"}, auto_start=True
+            )
+            stream_rerun = us_mod.get_or_start_upstox_stream(
+                "tok_auth_ok", {"NSE_EQ|1": "RELIANCE.NS"}, auto_start=True
+            )
+            self.assertIs(stream_ok, stream_rerun)
+            self.assertEqual(mock_auth_get.call_count, 1)
+            self.assertEqual(mock_auth_get.call_args.kwargs["headers"]["User-Agent"], us_mod._BROWSER_USER_AGENT)
+            self.assertEqual(len(created_ws), 1)
+            self.assertEqual(created_ws[0].url, "wss://ws.upstox.example/feed?requestId=1&code=xyz")
+            self.assertEqual(created_ws[0].kwargs.get("header"), {"User-Agent": us_mod._BROWSER_USER_AGENT})
+            self.assertNotIn("Authorization", created_ws[0].kwargs.get("header", {}))
+
+            # Simulating a reconnect must fetch a fresh single-use authorizedRedirectUri rather than reusing #1
+            stream_ok._streamer.connect()
+            self.assertEqual(mock_auth_get.call_count, 2)
+            self.assertEqual(created_ws[1].url, "wss://ws.upstox.example/feed?requestId=2&code=fresh2")
 
         # 2. Direct 403 handshake error on Streamer halts auto-reconnect (handle_close must NOT reconnect)
         with patch.object(stream_ok._streamer, "connect") as mock_reconnect:
