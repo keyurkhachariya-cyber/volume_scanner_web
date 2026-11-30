@@ -145,6 +145,7 @@ def new_symbol_quote_state(feed_date: Optional[date] = None) -> Dict[str, Any]:
         "last_vtt": None,
         "last_ts_sec": None,
         "minute_vols": {},
+        "minute_ohlc": {},
         "pv_sum": 0.0,
         "pv_vol": 0.0,
     }
@@ -234,6 +235,8 @@ class BaseMarketStream:
         self._tick_count: int = 0
         self._fut_tick_count: int = 0
         self._seeded_date: Optional[date] = None
+        self._connect_seq: int = 0
+        self._ohlc_seeded_state_by_sym: Dict[str, Tuple[date, int]] = {}
         self._fut_oi_seeded_date: Optional[date] = None
         self._quotes_by_sym: Dict[str, Dict[str, Any]] = {}
         self._fut_key_to_sym: Dict[str, str] = {}
@@ -261,8 +264,9 @@ class BaseMarketStream:
         atp: Optional[float],
         vtt: Optional[float],
         explicit_minute_bars: Optional[List[Tuple[int, float]]] = None,
+        explicit_minute_ohlc: Optional[List[Tuple[int, float, float, float, float, Optional[float]]]] = None,
     ) -> None:
-        """Merge one live tick or snapshot into symbol state, tracking 1m volume buckets and running VWAP."""
+        """Merge one live tick or snapshot into symbol state, tracking 1m volume, 1m OHLC bars, and VWAP."""
         state = self._get_or_reset_state_locked(sym, feed_date)
         if ltp is not None and ltp > 0:
             state["ltp"] = ltp
@@ -283,6 +287,38 @@ class BaseMarketStream:
             for b_sec, b_vol in explicit_minute_bars:
                 minute_vols[b_sec] = max(float(minute_vols.get(b_sec, 0.0)), float(b_vol))
 
+        minute_ohlc = state["minute_ohlc"]
+        explicit_ohlc_secs: set[int] = set()
+        if explicit_minute_ohlc:
+            for raw_sec, b_o, b_h, b_l, b_c, b_v in explicit_minute_ohlc:
+                b_sec = (int(raw_sec) // 60) * 60
+                explicit_ohlc_secs.add(b_sec)
+                vol_val = float(b_v) if b_v is not None and not math.isnan(float(b_v)) else 0.0
+                prev_bar = minute_ohlc.get(b_sec)
+                prev_v = prev_bar[4] if prev_bar is not None else 0.0
+                minute_ohlc[b_sec] = [
+                    float(b_o),
+                    float(b_h),
+                    float(b_l),
+                    float(b_c),
+                    max(prev_v, vol_val),
+                ]
+
+        if ltp is not None and ltp > 0 and tick_sec is not None:
+            m_sec = (int(tick_sec) // 60) * 60
+            if m_sec not in explicit_ohlc_secs:
+                px_val = float(ltp)
+                cur_bar = minute_ohlc.get(m_sec)
+                if cur_bar is None:
+                    minute_ohlc[m_sec] = [px_val, px_val, px_val, px_val, float(minute_vols.get(m_sec, 0.0))]
+                else:
+                    if px_val > cur_bar[1]:
+                        cur_bar[1] = px_val
+                    if px_val < cur_bar[2]:
+                        cur_bar[2] = px_val
+                    cur_bar[3] = px_val
+                    cur_bar[4] = max(cur_bar[4], float(minute_vols.get(m_sec, 0.0)))
+
         if vtt is not None and vtt >= 0:
             prev_vtt = state["last_vtt"]
             if prev_vtt is not None and vtt > prev_vtt:
@@ -290,6 +326,8 @@ class BaseMarketStream:
                 if not explicit_minute_bars and tick_sec is not None:
                     m_sec = (tick_sec // 60) * 60
                     minute_vols[m_sec] = minute_vols.get(m_sec, 0.0) + delta_v
+                    if m_sec in minute_ohlc:
+                        minute_ohlc[m_sec][4] = max(minute_ohlc[m_sec][4], float(minute_vols[m_sec]))
                 px = ltp if (ltp is not None and ltp > 0) else state.get("ltp")
                 if px is not None and px > 0:
                     state["pv_sum"] += float(px) * delta_v
@@ -328,83 +366,121 @@ class BaseMarketStream:
                 applied += 1
         return applied
 
+    def _seed_symbol_bundle_locked(
+        self,
+        today: date,
+        sym: str,
+        bundle: ArrayBundle,
+        open_sec: int,
+        day_end_sec: int,
+    ) -> None:
+        if bundle is None:
+            return
+        ts_sec = bundle.get("ts_sec")
+        vol_col = bundle.get("volume")
+        open_col = bundle.get("open")
+        high_col = bundle.get("high")
+        low_col = bundle.get("low")
+        close_col = bundle.get("close")
+        if ts_sec is None or len(ts_sec) == 0:
+            return
+
+        mask = (ts_sec >= open_sec) & (ts_sec < day_end_sec)
+        if not mask.any():
+            return
+
+        t_sub = ts_sec[mask]
+        v_sub = np.nan_to_num(vol_col[mask], nan=0.0) if vol_col is not None else None
+        state = self._get_or_reset_state_locked(sym, today)
+
+        if v_sub is not None:
+            mvols = state["minute_vols"]
+            for ts_val, vol_val in zip(t_sub, v_sub):
+                m_sec = int(ts_val)
+                mvols[m_sec] = max(float(mvols.get(m_sec, 0.0)), float(vol_val))
+            seeded_sum = float(np.sum(v_sub, dtype=np.float64))
+            if state["vtt"] is None:
+                state["vtt"] = seeded_sum
+                state["last_vtt"] = seeded_sum
+
+            # Seed running price*volume numerator/denominator so VWAP works even if feed omits ATP
+            c_sub = close_col[mask] if close_col is not None else None
+            if c_sub is not None and state["pv_vol"] == 0.0:
+                if high_col is not None and low_col is not None:
+                    tp = (high_col[mask] + low_col[mask] + c_sub) / 3.0
+                    nan_tp = np.isnan(tp)
+                    if nan_tp.any():
+                        tp = np.where(nan_tp, c_sub, tp)
+                else:
+                    tp = c_sub
+                valid_pv = (~np.isnan(tp)) & (v_sub > 0.0)
+                if valid_pv.any():
+                    pv_v = float(np.sum(v_sub[valid_pv], dtype=np.float64))
+                    if pv_v > 0.0:
+                        state["pv_sum"] = float(np.sum(tp[valid_pv] * v_sub[valid_pv], dtype=np.float64))
+                        state["pv_vol"] = pv_v
+
+        if open_col is not None and high_col is not None and low_col is not None and close_col is not None:
+            o_sub = open_col[mask]
+            h_sub = high_col[mask]
+            l_sub = low_col[mask]
+            c_sub = close_col[mask]
+            m_ohlc = state["minute_ohlc"]
+            for idx in range(len(t_sub)):
+                o_v, h_v, l_v, c_v = float(o_sub[idx]), float(h_sub[idx]), float(l_sub[idx]), float(c_sub[idx])
+                if math.isnan(o_v) or math.isnan(h_v) or math.isnan(l_v) or math.isnan(c_v):
+                    continue
+                b_sec = (int(t_sub[idx]) // 60) * 60
+                vol_v = float(v_sub[idx]) if v_sub is not None else 0.0
+                if b_sec not in m_ohlc:
+                    m_ohlc[b_sec] = [o_v, h_v, l_v, c_v, vol_v]
+
+        if open_col is not None and state["day_open"] is None:
+            o_sub = open_col[mask]
+            valid_o = o_sub[~np.isnan(o_sub)]
+            if len(valid_o):
+                state["day_open"] = float(valid_o[0])
+        if high_col is not None:
+            h_sub = high_col[mask]
+            if not np.isnan(h_sub).all():
+                h_val = float(np.nanmax(h_sub))
+                state["day_high"] = h_val if state["day_high"] is None else max(state["day_high"], h_val)
+        if low_col is not None:
+            l_sub = low_col[mask]
+            if not np.isnan(l_sub).all():
+                l_val = float(np.nanmin(l_sub))
+                state["day_low"] = l_val if state["day_low"] is None else min(state["day_low"], l_val)
+        if close_col is not None and state["ltp"] is None:
+            c_sub = close_col[mask]
+            valid_c = c_sub[~np.isnan(c_sub)]
+            if len(valid_c):
+                state["ltp"] = float(valid_c[-1])
+        if len(t_sub) and state["last_ts_sec"] is None:
+            state["last_ts_sec"] = int(t_sub.max())
+        self._ohlc_seeded_state_by_sym[sym] = (today, self._connect_seq)
+
+    def needs_symbol_ohlc_seed(self, today: date, sym: str) -> bool:
+        """Return True when single-symbol intraday 1m OHLC seed is needed (init or post-reconnect)."""
+        with self._state_lock:
+            return self._ohlc_seeded_state_by_sym.get(sym) != (today, self._connect_seq)
+
+    def seed_symbol_intraday_ohlc(self, today: date, sym: str, bundle: ArrayBundle) -> None:
+        """Seed one symbol's intraday 1m OHLC bars without marking scanner's global bulk seed done."""
+        day_start_sec = ist_epoch_sec(today, time(0, 0))
+        open_sec = day_start_sec + MARKET_OPEN_SEC
+        day_end_sec = day_start_sec + 86400
+        with self._state_lock:
+            self._seed_symbol_bundle_locked(today, sym, bundle, open_sec, day_end_sec)
+
     def seed_from_intraday_bundles(self, today: date, bundles: Dict[str, ArrayBundle]) -> None:
-        """Seed today's 1-minute volume buckets, open/high/low, and running VWAP from REST intraday bars."""
+        """Seed today's 1-minute volume buckets, 1m OHLC bars, open/high/low, and running VWAP."""
         day_start_sec = ist_epoch_sec(today, time(0, 0))
         open_sec = day_start_sec + MARKET_OPEN_SEC
         day_end_sec = day_start_sec + 86400
 
         with self._state_lock:
             for sym, bundle in bundles.items():
-                if bundle is None:
-                    continue
-                ts_sec = bundle.get("ts_sec")
-                vol_col = bundle.get("volume")
-                open_col = bundle.get("open")
-                high_col = bundle.get("high")
-                low_col = bundle.get("low")
-                close_col = bundle.get("close")
-                if ts_sec is None or len(ts_sec) == 0:
-                    continue
-
-                mask = (ts_sec >= open_sec) & (ts_sec < day_end_sec)
-                if not mask.any():
-                    continue
-
-                t_sub = ts_sec[mask]
-                v_sub = np.nan_to_num(vol_col[mask], nan=0.0) if vol_col is not None else None
-                state = self._get_or_reset_state_locked(sym, today)
-
-                if v_sub is not None:
-                    mvols = state["minute_vols"]
-                    for ts_val, vol_val in zip(t_sub, v_sub):
-                        m_sec = int(ts_val)
-                        mvols[m_sec] = max(float(mvols.get(m_sec, 0.0)), float(vol_val))
-                    seeded_sum = float(np.sum(v_sub, dtype=np.float64))
-                    if state["vtt"] is None:
-                        state["vtt"] = seeded_sum
-                        state["last_vtt"] = seeded_sum
-
-                    # Seed running price*volume numerator/denominator so VWAP works even if feed omits ATP
-                    c_sub = close_col[mask] if close_col is not None else None
-                    if c_sub is not None and state["pv_vol"] == 0.0:
-                        if high_col is not None and low_col is not None:
-                            tp = (high_col[mask] + low_col[mask] + c_sub) / 3.0
-                            nan_tp = np.isnan(tp)
-                            if nan_tp.any():
-                                tp = np.where(nan_tp, c_sub, tp)
-                        else:
-                            tp = c_sub
-                        valid_pv = (~np.isnan(tp)) & (v_sub > 0.0)
-                        if valid_pv.any():
-                            pv_v = float(np.sum(v_sub[valid_pv], dtype=np.float64))
-                            if pv_v > 0.0:
-                                state["pv_sum"] = float(np.sum(tp[valid_pv] * v_sub[valid_pv], dtype=np.float64))
-                                state["pv_vol"] = pv_v
-
-                if open_col is not None and state["day_open"] is None:
-                    o_sub = open_col[mask]
-                    valid_o = o_sub[~np.isnan(o_sub)]
-                    if len(valid_o):
-                        state["day_open"] = float(valid_o[0])
-                if high_col is not None:
-                    h_sub = high_col[mask]
-                    if not np.isnan(h_sub).all():
-                        h_val = float(np.nanmax(h_sub))
-                        state["day_high"] = h_val if state["day_high"] is None else max(state["day_high"], h_val)
-                if low_col is not None:
-                    l_sub = low_col[mask]
-                    if not np.isnan(l_sub).all():
-                        l_val = float(np.nanmin(l_sub))
-                        state["day_low"] = l_val if state["day_low"] is None else min(state["day_low"], l_val)
-                if close_col is not None and state["ltp"] is None:
-                    c_sub = close_col[mask]
-                    valid_c = c_sub[~np.isnan(c_sub)]
-                    if len(valid_c):
-                        state["ltp"] = float(valid_c[-1])
-                if len(t_sub) and state["last_ts_sec"] is None:
-                    state["last_ts_sec"] = int(t_sub.max())
-
+                self._seed_symbol_bundle_locked(today, sym, bundle, open_sec, day_end_sec)
             self._seeded_date = today
 
     def get_status(self) -> Dict[str, Any]:
@@ -435,6 +511,30 @@ class BaseMarketStream:
                 "day_low": state.get("day_low"),
                 "feed_date": state.get("feed_date"),
                 "tick_sec": state.get("last_ts_sec"),
+            }
+
+    def get_minute_ohlc_bundle(self, symbol: str, today: date) -> Optional[ArrayBundle]:
+        """Return ascending 1m OHLCV ArrayBundle accumulated for `symbol` on `today` from live WS + seed."""
+        day_start_sec = ist_epoch_sec(today, time(0, 0))
+        open_sec = day_start_sec + MARKET_OPEN_SEC
+        day_end_sec = day_start_sec + 86400
+        with self._state_lock:
+            state = self._quotes_by_sym.get(symbol)
+            if not state or state.get("feed_date") != today:
+                return None
+            m_ohlc = state.get("minute_ohlc")
+            if not m_ohlc:
+                return None
+            keys = sorted(k for k in m_ohlc if open_sec <= k < day_end_sec)
+            if not keys:
+                return None
+            return {
+                "ts_sec": np.asarray(keys, dtype=np.int64),
+                "open": np.asarray([m_ohlc[k][0] for k in keys], dtype=np.float64),
+                "high": np.asarray([m_ohlc[k][1] for k in keys], dtype=np.float64),
+                "low": np.asarray([m_ohlc[k][2] for k in keys], dtype=np.float64),
+                "close": np.asarray([m_ohlc[k][3] for k in keys], dtype=np.float64),
+                "volume": np.asarray([m_ohlc[k][4] for k in keys], dtype=np.float64),
             }
 
     def get_today_summaries(

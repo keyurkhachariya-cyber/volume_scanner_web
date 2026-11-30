@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
@@ -17,6 +18,7 @@ import core.orb_forward as ofwd
 import core.universe as universe
 from core.utils import IST, localize_ist
 from providers.common.stream_base import BaseMarketStream
+import providers.upstox.stream as us_mod
 
 
 def _build_session_bars(
@@ -416,6 +418,146 @@ class OrbForwardTest(unittest.TestCase):
                 self.assertEqual(tdf2.iloc[0]["Status"], "CLOSED")
                 self.assertEqual(tdf2.iloc[0]["Exit_Reason"], "EOD Close")
                 self.assertEqual(list(edf2["Event_Type"]), ["ENTRY", "EXIT"])
+
+    def test_live_wss_1m_ohlc_stream_seed_indexff_ltpc_and_reconnect_gap(self):
+        with ofwd._SEED_COOLDOWN_LOCK:
+            ofwd._SEED_COOLDOWN_UNTIL.clear()
+
+        d_mon = date(2026, 11, 30)  # weekday
+        open_sec = int(localize_ist(datetime.combine(d_mon, time(9, 15))).timestamp())
+        stream = us_mod.UpstoxMarketStream("tok_ws", {od.NIFTY_INSTRUMENT_KEY: od.NIFTY_SYMBOL})
+        stream._connected = True
+        stream._connect_seq = 1
+
+        # 1. Seed 09:15 bar via REST, verifying Scanner's needs_intraday_seed() stays True!
+        payload_init = {
+            "status": "success",
+            "data": {
+                "candles": [
+                    [datetime.fromtimestamp(open_sec, IST).isoformat(), 25000.0, 25140.0, 24990.0, 25050.0, 0, 0]
+                ]
+            },
+        }
+        # Ingest live IndexFullFeed I1 09:16 bar (volume=None) + LTPC tick at 09:17
+        t_916 = open_sec + 60
+        t_917 = open_sec + 120
+        stream._on_message(
+            {
+                "currentTs": str(t_916 * 1000),
+                "feeds": {
+                    od.NIFTY_INSTRUMENT_KEY: {
+                        "fullFeed": {
+                            "indexFF": {
+                                "ltpc": {"ltp": 25085.0, "ltt": str(t_916 * 1000)},
+                                "marketOHLC": {
+                                    "ohlc": [
+                                        {"interval": "1d", "open": 25000.0, "high": 25140.0, "low": 24990.0, "ts": str(open_sec * 1000)},
+                                        {"interval": "I1", "open": 25050.0, "high": 25095.0, "low": 25040.0, "close": 25085.0, "ts": str(t_916 * 1000)},
+                                    ]
+                                },
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        stream._on_message(
+            {
+                "currentTs": str((t_917 + 15) * 1000),
+                "feeds": {
+                    od.NIFTY_INSTRUMENT_KEY: {
+                        "ltpc": {"ltp": 25120.0, "ltt": str((t_917 + 15) * 1000)}
+                    }
+                },
+            }
+        )
+        stream._on_message(
+            {
+                "currentTs": str((t_917 + 30) * 1000),
+                "feeds": {
+                    od.NIFTY_INSTRUMENT_KEY: {
+                        "ltpc": {"ltp": 25110.0, "ltt": str((t_917 + 30) * 1000)}
+                    }
+                },
+            }
+        )
+
+        with (
+            patch("core.orb_forward.is_wss_active_window", return_value=True),
+            patch("core.orb_forward.get_or_start_upstox_stream", return_value=stream),
+            patch("core.orb_forward.requests.get", return_value=_DummyResp(200, payload_init)) as mock_rest,
+        ):
+            df1, meta1 = ofwd.fetch_intraday_1m_bars(
+                od.NIFTY_SYMBOL,
+                target_date=d_mon,
+                access_token="tok_ws",
+                use_live_ws=True,
+                now_ist=localize_ist(datetime(2026, 11, 30, 9, 17, 35)),
+            )
+            self.assertEqual(mock_rest.call_count, 1)
+            self.assertTrue(stream.needs_intraday_seed(d_mon))  # Scanner's bulk seed NOT shadowed!
+            self.assertFalse(stream.needs_symbol_ohlc_seed(d_mon, od.NIFTY_SYMBOL))
+            self.assertEqual(meta1["data_source"], "Upstox v3 WSS")
+            self.assertTrue(meta1["ws_connected"])
+            self.assertAlmostEqual(float(meta1["live_ltp"]), 25110.0)
+            self.assertEqual(list(df1["minute_of_day"]), [9 * 60 + 15, 9 * 60 + 16, 9 * 60 + 17])
+            self.assertAlmostEqual(float(df1.iloc[1]["high"]), 25095.0)
+            self.assertAlmostEqual(float(df1.iloc[2]["high"]), 25120.0)
+            self.assertAlmostEqual(float(df1.iloc[2]["close"]), 25110.0)
+
+            # Second poll on same WS connection uses pure RAM -> ZERO additional REST calls!
+            df2, meta2 = ofwd.fetch_intraday_1m_bars(
+                od.NIFTY_SYMBOL,
+                target_date=d_mon,
+                access_token="tok_ws",
+                use_live_ws=True,
+                now_ist=localize_ist(datetime(2026, 11, 30, 9, 17, 45)),
+            )
+            self.assertEqual(mock_rest.call_count, 1)
+            self.assertEqual(len(df2), 3)
+            self.assertEqual(meta2["data_source"], "Upstox v3 WSS")
+
+            # Simulated reconnect (_on_open increments _connect_seq) triggers 1 backfill REST call for missed 09:18 bar
+            stream._on_open()
+            t_918 = open_sec + 180
+            payload_reconn = {
+                "status": "success",
+                "data": {
+                    "candles": [
+                        [datetime.fromtimestamp(open_sec, IST).isoformat(), 25000.0, 25140.0, 24990.0, 25050.0, 0, 0],
+                        [datetime.fromtimestamp(t_918, IST).isoformat(), 25110.0, 25165.0, 25105.0, 25160.0, 0, 0],
+                    ]
+                },
+            }
+            mock_rest.return_value = _DummyResp(200, payload_reconn)
+            df3, _ = ofwd.fetch_intraday_1m_bars(
+                od.NIFTY_SYMBOL,
+                target_date=d_mon,
+                access_token="tok_ws",
+                use_live_ws=True,
+                now_ist=localize_ist(datetime(2026, 11, 30, 9, 19, 5)),
+            )
+            self.assertEqual(mock_rest.call_count, 2)
+            self.assertEqual(len(df3), 4)
+            self.assertAlmostEqual(float(df3.iloc[3]["close"]), 25160.0)
+
+        # Blocked WS (e.g. 403) falls back cleanly to Intraday REST
+        stream._blocked_until = float("inf")
+        with (
+            patch("core.orb_forward.is_wss_active_window", return_value=True),
+            patch("core.orb_forward.get_or_start_upstox_stream", return_value=stream),
+            patch("core.orb_forward.requests.get", return_value=_DummyResp(200, payload_init)),
+        ):
+            df_fb, meta_fb = ofwd.fetch_intraday_1m_bars(
+                od.NIFTY_SYMBOL,
+                target_date=d_mon,
+                access_token="tok_ws",
+                use_live_ws=True,
+                now_ist=localize_ist(datetime(2026, 11, 30, 9, 20, 0)),
+            )
+        self.assertTrue(meta_fb["ws_blocked"])
+        self.assertEqual(meta_fb["data_source"], "Upstox v3 Intraday")
+        self.assertEqual(len(df_fb), 1)
 
 
 if __name__ == "__main__":

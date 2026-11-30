@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from core.holidays import get_holidays, is_market_open
+from core.holidays import get_holidays, is_market_open, is_wss_active_window
 from core.orb_backtest import (
     FIRST_HOUR_OPEN_MAX_MIN,
     MARKET_OPEN_MIN,
@@ -59,7 +59,7 @@ from core.orb_data import (
 )
 from core.utils import IST, PROJECT_ROOT, decode_json_response, localize_ist
 from providers.upstox.provider import _UPSTOX_API_BASE, _parse_upstox_candles
-from providers.upstox.stream import get_active_upstox_stream
+from providers.upstox.stream import get_active_upstox_stream, get_or_start_upstox_stream
 from providers.yahoo.provider import YahooProvider
 
 DEFAULT_FORWARD_DIR = PROJECT_ROOT / "forward_test_logs"
@@ -149,6 +149,9 @@ _EVENT_FLOAT_COLS = (
 )
 
 _FILE_LOCK = threading.Lock()
+_SEED_COOLDOWN_LOCK = threading.Lock()
+_SEED_COOLDOWN_UNTIL: Dict[Tuple[str, date], Tuple[float, Optional[str]]] = {}
+_SEED_RETRY_COOLDOWN_SEC = 15.0
 
 
 def default_nifty_forward_recipes() -> List[Dict[str, Any]]:
@@ -453,15 +456,21 @@ def _yahoo_ticker(symbol: str) -> str:
     return cleaned if cleaned.endswith((".NS", ".BO")) else f"{cleaned}.NS"
 
 
-def _fetch_upstox_intraday_1m(
+def _canonical_stream_symbol(symbol: str) -> str:
+    if _is_nifty_symbol(symbol):
+        return NIFTY_SYMBOL
+    return _yahoo_ticker(symbol)
+
+
+def _fetch_upstox_intraday_bundle(
     instrument_key: str,
     access_token: str,
     timeout: int = 8,
-) -> Tuple[pd.DataFrame, Optional[str]]:
-    """Fetch today's 1-minute intraday candles from Upstox v3."""
+) -> Tuple[Optional[Dict[str, np.ndarray]], Optional[str]]:
+    """Fetch today's 1-minute intraday candle bundle from Upstox v3."""
     clean_tok = (access_token or "").strip()
     if not clean_tok or not instrument_key:
-        return empty_ohlcv_df(), "Missing Upstox token or instrument key."
+        return None, "Missing Upstox token or instrument key."
     enc_key = _url_quote(instrument_key, safe="")
     url = f"{_UPSTOX_API_BASE}/v3/historical-candle/intraday/{enc_key}/minutes/1"
     try:
@@ -474,25 +483,35 @@ def _fetch_upstox_intraday_1m(
             timeout=timeout,
         )
     except Exception as exc:
-        return empty_ohlcv_df(), f"Upstox intraday request error: {exc}"
+        return None, f"Upstox intraday request error: {exc}"
 
     if resp.status_code in (401, 403):
-        return empty_ohlcv_df(), f"Upstox rejected token (HTTP {resp.status_code})."
+        return None, f"Upstox rejected token (HTTP {resp.status_code})."
     if resp.status_code == 429:
-        return empty_ohlcv_df(), "Upstox intraday rate limit hit (HTTP 429)."
+        return None, "Upstox intraday rate limit hit (HTTP 429)."
     if resp.status_code != 200:
-        return empty_ohlcv_df(), f"Upstox intraday HTTP {resp.status_code}."
+        return None, f"Upstox intraday HTTP {resp.status_code}."
 
     try:
         payload = decode_json_response(resp)
     except Exception as exc:
-        return empty_ohlcv_df(), f"Upstox intraday decode error: {exc}"
+        return None, f"Upstox intraday decode error: {exc}"
 
     bundle, ok = _parse_upstox_candles(payload)
     if not ok:
-        return empty_ohlcv_df(), "Upstox intraday returned error status."
+        return None, "Upstox intraday returned error status."
+    return bundle, None
+
+
+def _fetch_upstox_intraday_1m(
+    instrument_key: str,
+    access_token: str,
+    timeout: int = 8,
+) -> Tuple[pd.DataFrame, Optional[str]]:
+    """Fetch today's 1-minute intraday candles from Upstox v3."""
+    bundle, err = _fetch_upstox_intraday_bundle(instrument_key, access_token, timeout=timeout)
     if bundle is None:
-        return empty_ohlcv_df(), None
+        return empty_ohlcv_df(), err
     return _bundles_to_df([bundle]), None
 
 
@@ -501,13 +520,22 @@ def fetch_intraday_1m_bars(
     target_date: Optional[date] = None,
     access_token: str = "",
     timeout: int = 8,
+    use_live_ws: bool = False,
+    now_ist: Optional[datetime] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Fetch `target_date` 1-minute OHLCV bars using broker-first adapter semantics:
-    1. Upstox v3 Intraday/Historical 1m (+ active WS LTP if connected) when token is present.
-    2. Yahoo Finance Open API (^NSEI / <SYM>.NS, 1m) when unauthenticated or when broker fails.
+    1. Live Upstox v3 WebSocket (`UpstoxMarketStream`) 1m OHLC + morning REST backfill when `use_live_ws=True` during WSS window.
+    2. Upstox v3 Intraday/Historical 1m REST when token is present.
+    3. Yahoo Finance Open API (^NSEI / <SYM>.NS, 1m) when unauthenticated or when broker fails.
     """
-    today_ist = datetime.now(IST).date()
+    cur_ist = now_ist if now_ist is not None else datetime.now(IST)
+    if cur_ist.tzinfo is None:
+        cur_ist = localize_ist(cur_ist)
+    else:
+        cur_ist = cur_ist.astimezone(IST)
+
+    today_ist = cur_ist.date()
     eff_date = target_date or today_ist
     clean_tok = (access_token or "").strip()
 
@@ -518,23 +546,88 @@ def fetch_intraday_1m_bars(
         "fallback_reason": None,
         "live_ltp": None,
         "live_ts_sec": None,
+        "ws_connected": False,
+        "ws_blocked": False,
+        "ws_ticks": 0,
         "error": None,
     }
 
     df_out = empty_ohlcv_df()
     upstox_err: Optional[str] = None
+    wss_window_now = is_wss_active_window(cur_ist, background_refresh=True)
 
     if clean_tok:
         ikey = NIFTY_INSTRUMENT_KEY if _is_nifty_symbol(symbol) else resolve_orb_instrument_key(symbol)
+        q_sym = _canonical_stream_symbol(symbol)
         if not ikey:
             upstox_err = f"Could not resolve Upstox key for {symbol}."
         else:
-            if eff_date >= today_ist:
-                up_df, upstox_err = _fetch_upstox_intraday_1m(ikey, clean_tok, timeout=timeout)
-                stream = get_active_upstox_stream(clean_tok)
-                if stream is not None and eff_date == today_ist:
-                    q_sym = symbol if _is_nifty_symbol(symbol) else _yahoo_ticker(symbol)
+            stream = None
+            rest_bundle: Optional[Dict[str, Any]] = None
+
+            if eff_date == today_ist and use_live_ws:
+                stream = get_or_start_upstox_stream(clean_tok, {ikey: q_sym}, auto_start=wss_window_now)
+                if stream is not None:
+                    st_info = stream.get_status()
+                    meta["ws_connected"] = bool(st_info.get("ws_connected"))
+                    meta["ws_blocked"] = bool(st_info.get("ws_blocked"))
+                    meta["ws_ticks"] = int(st_info.get("ticks") or 0)
+                    meta["last_tick_age_s"] = st_info.get("last_tick_age_s")
+
+                    # Seed morning 1m bars once per WS connection (and backfill gaps on reconnect)
+                    seed_cd_err: Optional[str] = None
+                    if stream.needs_symbol_ohlc_seed(today_ist, q_sym):
+                        cd_key = (q_sym, today_ist)
+                        in_cd = False
+                        with _SEED_COOLDOWN_LOCK:
+                            cd_rec = _SEED_COOLDOWN_UNTIL.get(cd_key)
+                            if cd_rec is not None and pytime.monotonic() < cd_rec[0]:
+                                in_cd = True
+                                seed_cd_err = cd_rec[1]
+                        if not in_cd:
+                            rest_bundle, upstox_err = _fetch_upstox_intraday_bundle(ikey, clean_tok, timeout=timeout)
+                            if rest_bundle is not None:
+                                stream.seed_symbol_intraday_ohlc(today_ist, q_sym, rest_bundle)
+                                with _SEED_COOLDOWN_LOCK:
+                                    _SEED_COOLDOWN_UNTIL.pop(cd_key, None)
+                            else:
+                                with _SEED_COOLDOWN_LOCK:
+                                    _SEED_COOLDOWN_UNTIL[cd_key] = (
+                                        pytime.monotonic() + _SEED_RETRY_COOLDOWN_SEC,
+                                        upstox_err,
+                                    )
+                        elif seed_cd_err:
+                            upstox_err = seed_cd_err
+
                     q = stream.get_live_quote(q_sym)
+                    if q and q.get("feed_date") == today_ist and q.get("ltp") is not None:
+                        meta["live_ltp"] = float(q["ltp"])
+                        meta["live_ts_sec"] = q.get("tick_sec")
+
+                    if meta["ws_connected"] and not meta["ws_blocked"]:
+                        ws_bundle = stream.get_minute_ohlc_bundle(q_sym, today_ist)
+                        if ws_bundle is not None:
+                            ws_df = _bundles_to_df([ws_bundle])
+                            day_df = ws_df[ws_df["date"] == today_ist].reset_index(drop=True)
+                            if not day_df.empty:
+                                meta["data_source"] = "Upstox v3 WSS"
+                                if meta["live_ltp"] is None:
+                                    meta["live_ltp"] = float(day_df["close"].iloc[-1])
+                                    meta["live_ts_sec"] = int(day_df["ts_sec"].iloc[-1])
+                                return day_df, meta
+
+            # Fallback to Upstox REST intraday/historical when WS is off, warming up, or blocked
+            if eff_date >= today_ist:
+                if rest_bundle is not None:
+                    up_df = _bundles_to_df([rest_bundle])
+                elif not (use_live_ws and stream is not None and upstox_err):
+                    up_df, upstox_err = _fetch_upstox_intraday_1m(ikey, clean_tok, timeout=timeout)
+                else:
+                    up_df = empty_ohlcv_df()
+
+                active_stream = stream if stream is not None else get_active_upstox_stream(clean_tok)
+                if active_stream is not None and eff_date == today_ist and meta["live_ltp"] is None:
+                    q = active_stream.get_live_quote(q_sym)
                     if q and q.get("feed_date") == today_ist and q.get("ltp") is not None:
                         meta["live_ltp"] = float(q["ltp"])
                         meta["live_ts_sec"] = q.get("tick_sec")
@@ -548,6 +641,10 @@ def fetch_intraday_1m_bars(
                 if not day_df.empty:
                     df_out = day_df
                     meta["data_source"] = "Upstox v3 Intraday" if eff_date == today_ist else "Upstox v3"
+                    if stream is not None and use_live_ws and wss_window_now:
+                        st_err = stream.get_status().get("error")
+                        if st_err:
+                            meta["fallback_reason"] = f"WSS -> Intraday REST ({st_err})"
                     if meta["live_ltp"] is None:
                         meta["live_ltp"] = float(day_df["close"].iloc[-1])
                         meta["live_ts_sec"] = int(day_df["ts_sec"].iloc[-1])
@@ -1240,6 +1337,7 @@ def evaluate_and_record_forward_session(
     log_dir: Path = DEFAULT_FORWARD_DIR,
     holidays_set: Optional[Set[date]] = None,
     bars_by_symbol: Optional[Dict[str, Tuple[pd.DataFrame, Dict[str, Any]]]] = None,
+    use_live_ws: bool = False,
 ) -> Dict[str, Any]:
     """
     Evaluate all active forward-test recipes for `target_date` and atomically persist any
@@ -1267,7 +1365,13 @@ def evaluate_and_record_forward_session(
             b_df, b_meta = bars_by_symbol[sym]
             fetched[sym] = (b_df, dict(b_meta or {}))
         else:
-            fetched[sym] = fetch_intraday_1m_bars(sym, target_date=eff_date, access_token=access_token)
+            fetched[sym] = fetch_intraday_1m_bars(
+                sym,
+                target_date=eff_date,
+                access_token=access_token,
+                use_live_ws=use_live_ws,
+                now_ist=now_ist,
+            )
 
     newly_logged_entries: List[Dict[str, Any]] = []
     newly_logged_exits: List[Dict[str, Any]] = []
@@ -1374,12 +1478,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--date", type=str, default="", help="Optional YYYY-MM-DD session date (defaults to today IST).")
     parser.add_argument("--log-dir", type=str, default=str(DEFAULT_FORWARD_DIR), help="Directory for CSV trade/event logs.")
     parser.add_argument("--upstox-token", type=str, default=os.environ.get("UPSTOX_ACCESS_TOKEN", ""), help="Optional Upstox Bearer token.")
+    parser.add_argument("--no-ws", action="store_true", help="Disable Upstox WebSocket streaming and poll REST only.")
     args = parser.parse_args(argv)
 
     log_dir = Path(args.log_dir)
     recipes = load_forward_config(log_dir) or default_nifty_forward_recipes()
     tgt_date = date.fromisoformat(args.date) if args.date.strip() else None
-    interval_sec = max(5, int(args.interval))
+    use_ws = bool(args.watch and args.upstox_token.strip() and not args.no_ws)
+    interval_sec = max(1 if use_ws else 5, int(args.interval))
 
     while True:
         res = evaluate_and_record_forward_session(
@@ -1387,6 +1493,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             target_date=tgt_date,
             access_token=args.upstox_token,
             log_dir=log_dir,
+            use_live_ws=use_ws,
         )
         as_of_txt = res["as_of_ist"].strftime("%Y-%m-%d %H:%M:%S IST")
         print(f"[{as_of_txt}] Checked {len(res['statuses'])} strategy(ies) | Entries logged: {len(res['newly_logged_entries'])} | Exits logged: {len(res['newly_logged_exits'])}")

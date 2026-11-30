@@ -336,6 +336,7 @@ class UpstoxMarketStream(BaseMarketStream):
             self._started = True
             self._stop_requested = False
             self._connected = True
+            self._connect_seq += 1
             self._blocked_until = 0.0
             self._last_error = None
             streamer = self._streamer
@@ -439,6 +440,7 @@ class UpstoxMarketStream(BaseMarketStream):
         day_open = day_high = day_low = day_vol_fallback = None
         day_ts_sec: Optional[int] = None
         i1_bars: List[Tuple[int, float]] = []
+        i1_ohlc: List[Tuple[int, float, float, float, float, Optional[float]]] = []
 
         ohlc_wrap = market_ff.get("marketOHLC")
         if isinstance(ohlc_wrap, dict):
@@ -454,10 +456,17 @@ class UpstoxMarketStream(BaseMarketStream):
                     day_vol_fallback = _to_float(candle.get("vol"))
                     if c_ts_ms is not None and c_ts_ms > 0:
                         day_ts_sec = int(c_ts_ms // 1000)
-                elif iv == "I1":
+                elif iv == "I1" and c_ts_ms is not None and c_ts_ms > 0:
+                    c_sec = int(c_ts_ms // 1000)
                     c_vol = _to_float(candle.get("vol"))
-                    if c_ts_ms is not None and c_ts_ms > 0 and c_vol is not None:
-                        i1_bars.append((int(c_ts_ms // 1000), c_vol))
+                    if c_vol is not None:
+                        i1_bars.append((c_sec, c_vol))
+                    c_o = _to_float(candle.get("open"))
+                    c_h = _to_float(candle.get("high"))
+                    c_l = _to_float(candle.get("low"))
+                    c_c = _to_float(candle.get("close"))
+                    if c_o is not None and c_h is not None and c_l is not None and c_c is not None:
+                        i1_ohlc.append((c_sec, c_o, c_h, c_l, c_c, c_vol))
 
         if vtt is None:
             vtt = day_vol_fallback
@@ -481,6 +490,7 @@ class UpstoxMarketStream(BaseMarketStream):
             atp=atp,
             vtt=vtt,
             explicit_minute_bars=i1_bars or None,
+            explicit_minute_ohlc=i1_ohlc or None,
         )
 
 

@@ -14,7 +14,7 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from core.holidays import IST, get_holidays, is_market_open
+from core.holidays import IST, get_holidays, is_market_open, is_wss_active_window
 from core.orb_backtest import (
     ALLOC_ADDITIVE,
     ALLOC_NORMALIZED,
@@ -53,6 +53,7 @@ from core.orb_forward import (
     load_forward_trades,
     save_forward_config,
 )
+from providers.upstox.stream import get_upstox_stream_status
 
 _CUTOFF_OPTIONS: dict[str, int | None] = {
     "10:30 AM": 10 * 60 + 30,
@@ -345,7 +346,9 @@ def _init_all_defaults(today_ist: date, default_stock_start: date, stock_options
         "orb_port_alloc": "Additive (each strategy 1x)",
         "orb_fwd_scope": "Active Portfolio Strategies",
         "orb_fwd_auto": False,
-        "orb_fwd_interval_sec": 30,
+        "orb_fwd_use_ws": True,
+        "orb_fwd_ws_sec": 1,
+        "orb_fwd_interval_sec": 15,
         "orb_fwd_target_date": today_ist,
     }
     for k, v in defaults.items():
@@ -1752,7 +1755,7 @@ else:
     )
 
     with st.container(border=True):
-        fc1, fc2, fc3 = st.columns([1.8, 1.3, 1.4], vertical_alignment="bottom")
+        fc1, fc2, fc3 = st.columns([1.7, 1.4, 1.5], vertical_alignment="bottom")
         with fc1:
             fwd_scope = (
                 st.segmented_control(
@@ -1764,22 +1767,46 @@ else:
                 or "Active Portfolio Strategies"
             )
         with fc2:
+            fwd_use_ws = st.toggle(
+                "Stream Live WSS (Upstox)",
+                disabled=(not bool(up_tok)),
+                key="orb_fwd_use_ws",
+                help="Uses your shared Upstox WebSocket (1m I1 candles + live LTP) when logged into Upstox; automatically falls back to REST / Yahoo Open API if off or unavailable.",
+            )
             fwd_auto = st.toggle(
-                "Auto-monitor live (09:15–15:30 IST)",
+                "Auto-monitor live (09:05–15:35 IST)",
                 key="orb_fwd_auto",
-                help="Polls completed 1m bars during NSE hours without flickering the page.",
+                help="Evaluates live WebSocket bars (1s) or REST/Yahoo bars during NSE trading hours without flickering the page.",
             )
         with fc3:
+            ws_status_pre = get_upstox_stream_status(up_tok) if (up_tok and fwd_use_ws) else None
+            ws_blocked_pre = bool(ws_status_pre and ws_status_pre.get("ws_blocked"))
+            ws_live_pre = bool(
+                ws_status_pre and ws_status_pre.get("ws_connected") and not ws_blocked_pre
+            )
             with st.container(horizontal=True, vertical_alignment="bottom"):
-                fwd_interval_sec = int(
-                    st.selectbox(
-                        "Poll cadence",
-                        options=[15, 30, 60],
-                        format_func=lambda s: f"{s}s",
-                        disabled=(not fwd_auto),
-                        key="orb_fwd_interval_sec",
+                if up_tok and fwd_use_ws and not ws_blocked_pre:
+                    fwd_ws_sec = int(
+                        st.selectbox(
+                            "WSS refresh",
+                            options=[1, 2, 5, 10],
+                            format_func=lambda s: f"{s}s",
+                            disabled=(not fwd_auto),
+                            key="orb_fwd_ws_sec",
+                        )
                     )
-                )
+                    fwd_rest_sec = int(st.session_state.get("orb_fwd_interval_sec", 15))
+                else:
+                    fwd_ws_sec = int(st.session_state.get("orb_fwd_ws_sec", 1))
+                    fwd_rest_sec = int(
+                        st.selectbox(
+                            "Poll cadence",
+                            options=[15, 30, 60],
+                            format_func=lambda s: f"{s}s",
+                            disabled=(not fwd_auto),
+                            key="orb_fwd_interval_sec",
+                        )
+                    )
                 check_now_clicked = st.button(
                     "Check & Log Now",
                     type="primary",
@@ -1870,11 +1897,21 @@ else:
         st.stop()
 
     fwd_target_date = st.session_state.get("orb_fwd_target_date") or today_ist
-    market_open_now = is_market_open(datetime.now(IST), background_refresh=True)
-    fwd_run_every = fwd_interval_sec if (fwd_auto and fwd_target_date == today_ist and market_open_now) else None
+    wss_window_now = is_wss_active_window(datetime.now(IST), background_refresh=True)
+    if fwd_auto and fwd_target_date == today_ist and wss_window_now:
+        if ws_live_pre:
+            fwd_run_every: int | None = fwd_ws_sec
+        elif up_tok and fwd_use_ws and not ws_blocked_pre:
+            fwd_run_every = 3
+        else:
+            fwd_run_every = fwd_rest_sec
+    else:
+        fwd_run_every = None
 
-    if fwd_auto and fwd_target_date == today_ist and not market_open_now:
-        st.caption(":material/schedule: NSE market is currently closed — live auto-polling will resume automatically during `09:15–15:30 IST` on trading days.")
+    if fwd_auto and fwd_target_date == today_ist and not wss_window_now:
+        st.caption(":material/schedule: NSE market is currently closed — live monitoring will resume automatically during `09:05–15:35 IST` on trading days.")
+    elif not up_tok:
+        st.caption(":material/info: Upstox token not connected — using **Yahoo Finance Open API** (`^NSEI` 1m REST). Log into Upstox in the **F&O Volume Scanner** sidebar to stream live WebSocket 1m candles.")
 
     try:
         save_forward_config(monitored_recipes, log_dir=fwd_log_dir)
@@ -1894,6 +1931,7 @@ else:
             log_dir=fwd_log_dir,
             holidays_set=holidays_set,
             bars_by_symbol=bars_override,
+            use_live_ws=bool(fwd_use_ws and up_tok),
         )
 
         for ev in res["newly_logged_entries"]:
@@ -1909,6 +1947,10 @@ else:
 
         as_of_str = res["as_of_ist"].strftime("%d-%b %H:%M:%S IST")
         sym_meta = res.get("symbol_meta") or {}
+        ws_now_live = any(bool(m.get("ws_connected")) and not bool(m.get("ws_blocked")) for m in sym_meta.values())
+        ws_ticks_max = max((int(m.get("ws_ticks") or 0) for m in sym_meta.values()), default=0)
+        ws_any_blocked = any(bool(m.get("ws_blocked")) for m in sym_meta.values())
+
         with st.container(horizontal=True, vertical_alignment="center"):
             st.badge(
                 f"Session: {fwd_target_date.isoformat()}",
@@ -1920,12 +1962,28 @@ else:
                 color="green" if res["market_open"] else "gray",
                 icon=":material/sensors:" if res["market_open"] else ":material/bedtime:",
             )
+            if up_tok and fwd_use_ws:
+                if ws_now_live:
+                    st.badge(f"WSS LIVE ({ws_ticks_max} ticks)", color="green", icon=":material/bolt:")
+                elif ws_any_blocked:
+                    st.badge("WSS Blocked (REST fallback)", color="orange", icon=":material/warning:")
+                elif wss_window_now and fwd_target_date == today_ist:
+                    st.badge("WSS Connecting...", color="blue", icon=":material/sync:")
             for sym_name, meta in sym_meta.items():
                 ltp_val = meta.get("live_ltp")
                 src_lbl = meta.get("data_source") or "Open API"
                 ltp_txt = f"{sym_name}: {ltp_val:,.2f} ({src_lbl})" if ltp_val is not None else f"{sym_name} ({src_lbl})"
                 st.badge(ltp_txt, color="violet", icon=":material/show_chart:")
             st.badge(f"Checked {as_of_str}", color="gray", icon=":material/update:")
+
+        if (
+            bars_override is None
+            and fwd_auto
+            and fwd_target_date == today_ist
+            and wss_window_now
+            and ((ws_now_live != ws_live_pre) or (ws_any_blocked != ws_blocked_pre))
+        ):
+            st.rerun()
 
         for sym_name, meta in sym_meta.items():
             if meta.get("fallback_reason"):
