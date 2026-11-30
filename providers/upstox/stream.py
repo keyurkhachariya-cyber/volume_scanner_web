@@ -268,37 +268,47 @@ class UpstoxMarketStream(BaseMarketStream):
         with self._state_lock:
             self._streamer = streamer
             self._started = True
+            self._subscribed_keys.clear()
         streamer.connect()
+
+    def _subscribe_chunks(self, streamer: Any, keys: List[str], batch_size: int = 250) -> None:
+        if not keys or streamer is None:
+            return
+        for idx in range(0, len(keys), batch_size):
+            chunk = keys[idx : idx + batch_size]
+            try:
+                streamer.subscribe(chunk, "full")
+                with self._state_lock:
+                    self._subscribed_keys.update(chunk)
+            except Exception as exc:
+                with self._state_lock:
+                    self._last_error = f"Subscribe error: {exc}"
+                break
 
     def ensure_instruments(
         self,
         key_to_sym: Dict[str, str],
         fut_key_to_sym: Optional[Dict[str, str]] = None,
     ) -> None:
-        """Register additional equity or futures symbol mappings and subscribe new keys if live."""
-        new_keys: List[str] = []
+        """Register additional equity or futures symbol mappings and subscribe any unsubscribed keys if live."""
+        pending: List[str] = []
         with self._state_lock:
             for ikey, sym in key_to_sym.items():
-                if ikey not in self.key_to_sym and ikey not in self._fut_key_to_sym:
-                    new_keys.append(ikey)
                 self.key_to_sym[ikey] = sym
             if fut_key_to_sym:
                 for fkey, fsym in fut_key_to_sym.items():
                     k = str(fkey).strip()
                     if not k:
                         continue
-                    if k not in self._fut_key_to_sym and k not in self.key_to_sym:
-                        new_keys.append(k)
                     self._fut_key_to_sym[k] = fsym.removesuffix(".NS").removesuffix(".BO").strip().upper()
             streamer = self._streamer
             connected = self._connected
+            if connected and streamer is not None:
+                all_keys = set(self.key_to_sym.keys()) | set(self._fut_key_to_sym.keys())
+                pending = sorted(all_keys - self._subscribed_keys)
 
-        if new_keys and streamer is not None and connected:
-            try:
-                streamer.subscribe(new_keys, "full")
-            except Exception as exc:
-                with self._state_lock:
-                    self._last_error = f"Subscribe error: {exc}"
+        if pending:
+            self._subscribe_chunks(streamer, pending)
 
     def stop(self) -> None:
         """Cleanly disconnect underlying WebSocket and disable reconnect."""
@@ -306,6 +316,7 @@ class UpstoxMarketStream(BaseMarketStream):
             self._stop_requested = True
             self._connected = False
             self._started = False
+            self._subscribed_keys.clear()
             streamer = self._streamer
             self._streamer = None
 
@@ -320,16 +331,26 @@ class UpstoxMarketStream(BaseMarketStream):
                 pass
 
     def _on_open(self, *args: Any) -> None:
+        pending: List[str] = []
         with self._state_lock:
             self._started = True
             self._stop_requested = False
             self._connected = True
             self._blocked_until = 0.0
             self._last_error = None
+            streamer = self._streamer
+            if streamer is not None:
+                init_keys = getattr(streamer, "instrumentKeys", None) or []
+                self._subscribed_keys = {str(k).strip() for k in init_keys if str(k).strip()}
+                all_keys = set(self.key_to_sym.keys()) | set(self._fut_key_to_sym.keys())
+                pending = sorted(all_keys - self._subscribed_keys)
+        if pending and streamer is not None:
+            self._subscribe_chunks(streamer, pending)
 
     def _on_close(self, *args: Any) -> None:
         with self._state_lock:
             self._connected = False
+            self._subscribed_keys.clear()
 
     def _on_error(self, error: Any) -> None:
         clean_msg, is_fatal = _format_ws_error(error)

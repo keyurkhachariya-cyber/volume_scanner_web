@@ -417,6 +417,71 @@ class BrokerAdaptersTest(unittest.TestCase):
         self.assertEqual(list(at.session_state.universe_symbols), ["RELIANCE.NS", "TCS.NS"])
         self.assertIn("Upstox API v3 Live", at.session_state.universe_source)
 
+    def test_wss_preopen_fut_subscription_race_and_fut_ticks_gate(self):
+        # 1. Pre-open race: ensure_instruments registers FUT keys BEFORE _on_open() fires ->
+        #    _on_open() MUST subscribe pending FUT keys rather than losing them
+        today_dt = h.IST.localize(datetime(2026, 11, 30, 11, 50))
+        dec_ms = int(h.IST.localize(datetime(2026, 12, 29, 23, 59)).timestamp() * 1000)
+        fut_map = {"RELIANCE": [{"key": "NSE_FO|REL_DEC", "expiry": dec_ms, "lot_size": 500}]}
+
+        fake_streamer = MagicMock()
+        fake_streamer.instrumentKeys = ["NSE_EQ|INE002"]
+        stream = us_mod.UpstoxMarketStream("tok_race", {"NSE_EQ|INE002": "RELIANCE.NS"})
+        stream._started = True
+        stream._connected = False
+        stream._streamer = fake_streamer
+        with us_mod._STREAM_LOCK:
+            us_mod._ACTIVE_STREAMS[us_mod._token_fingerprint("tok_race")] = stream
+
+        # Concurrent OI call seeds FUT keys BEFORE WS opens
+        stream.ensure_instruments({}, fut_key_to_sym={"NSE_FO|REL_DEC": "RELIANCE"})
+        self.assertEqual(fake_streamer.subscribe.call_count, 0)
+
+        # Now WebSocket opens -> _on_open() detects pending FUT key & subscribes it immediately!
+        stream._on_open()
+        fake_streamer.subscribe.assert_called_once_with(["NSE_FO|REL_DEC"], "full")
+        self.assertIn("NSE_FO|REL_DEC", stream._subscribed_keys)
+
+        # Seed REST previous_oi -> with fut_ticks == 0, fetch_oi_snapshot does NOT falsely claim WSS;
+        # it stays on REST until an actual live FUT WS tick increments fut_ticks!
+        stream.seed_fut_oi_snapshots([{"key": "NSE_FO|REL_DEC", "oi": 1000000.0, "oi_prev": 900000.0, "ts_sec": int(today_dt.timestamp())}], seed_date=today_dt.date())
+        up_prov = up_mod.UpstoxProvider("tok_race", use_live_ws=True, eq_map={"RELIANCE": "NSE_EQ|INE002"}, fut_map=fut_map)
+        v3_rest_snaps = [{"key": "NSE_FO|REL_DEC", "oi": 1050000.0, "oi_prev": 900000.0, "ts_sec": int(today_dt.timestamp()) + 10}]
+
+        class _FakeDt(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return today_dt
+
+        with (
+            patch.object(up_mod, "datetime", _FakeDt),
+            patch.object(up_mod, "is_market_open", return_value=True),
+            patch.object(up_prov, "_fetch_fut_oi_v3_sync", return_value=(v3_rest_snaps, True)) as mock_v3,
+        ):
+            r_no_fut_ticks = up_prov.fetch_oi_snapshot(["RELIANCE.NS"])
+            self.assertEqual(mock_v3.call_count, 1)
+            self.assertEqual(r_no_fut_ticks["source_label"], "Upstox FUT OI")
+            self.assertEqual(r_no_fut_ticks["by_symbol"]["RELIANCE"]["oi"], 1050000.0)
+
+            # Live FUT tick arrives -> fut_ticks becomes 1 -> switches immediately to 0-REST WSS OI!
+            ts_live_ms = str(int((today_dt.timestamp() + 20) * 1000))
+            stream._on_message(
+                {
+                    "currentTs": ts_live_ms,
+                    "feeds": {
+                        "NSE_FO|REL_DEC": {
+                            "fullFeed": {"marketFF": {"ltpc": {"ltp": 1560.0, "ltt": ts_live_ms}, "oi": "1200000"}}
+                        }
+                    },
+                }
+            )
+            self.assertEqual(stream.get_status()["fut_ticks"], 1)
+            r_ws_live = up_prov.fetch_oi_snapshot(["RELIANCE.NS"])
+            self.assertEqual(mock_v3.call_count, 1)  # zero extra REST call
+            self.assertEqual(r_ws_live["source_label"], "Upstox FUT OI (WSS)")
+            self.assertEqual(r_ws_live["by_symbol"]["RELIANCE"]["oi"], 1200000.0)
+            self.assertEqual(r_ws_live["by_symbol"]["RELIANCE"]["oi_chg"], 300000.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

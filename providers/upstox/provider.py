@@ -702,23 +702,25 @@ class UpstoxProvider:
         today_ist = now_ist.date()
         tok_fp = secret_fingerprint(self.access_token)
 
-        # Fast zero-REST path when live Upstox WSS is connected and has seeded previous_oi + FUT ticks
-        if self.use_live_ws:
-            stream = get_active_upstox_stream(self.access_token)
-            if stream is not None and stream.get_status().get("ws_connected"):
-                stream.ensure_instruments({}, fut_key_to_sym=fut_key_to_base)
-                ws_rows, latest_ts = stream.get_fut_oi_by_symbol(sym_to_fut_keys)
-                if ws_rows and any(r.get("oi_prev") is not None for r in ws_rows.values()):
-                    ts_dt = datetime.fromtimestamp(latest_ts, IST) if latest_ts else now_ist
-                    return {
-                        "by_symbol": ws_rows,
-                        "source": self.provider_id,
-                        "source_label": "Upstox FUT OI (WSS)",
-                        "nse_timestamp": ts_dt.strftime("%d-%b-%Y %H:%M:%S"),
-                        "from_cache": False,
-                        "cooldown_seconds": 0.0,
-                        "error": None,
-                    }
+        # Fast zero-REST path ONLY once connected WSS has BOTH seeded previous_oi AND received live FUT ticks
+        active_stream = get_active_upstox_stream(self.access_token) if self.use_live_ws else None
+        if active_stream is not None:
+            active_status = active_stream.get_status()
+            if active_status.get("ws_connected"):
+                active_stream.ensure_instruments({}, fut_key_to_sym=fut_key_to_base)
+                if active_status.get("fut_ticks", 0) > 0:
+                    ws_rows, latest_ts = active_stream.get_fut_oi_by_symbol(sym_to_fut_keys)
+                    if ws_rows and any(r.get("oi_prev") is not None for r in ws_rows.values()):
+                        ts_dt = datetime.fromtimestamp(latest_ts, IST) if latest_ts else now_ist
+                        return {
+                            "by_symbol": ws_rows,
+                            "source": self.provider_id,
+                            "source_label": "Upstox FUT OI (WSS)",
+                            "nse_timestamp": ts_dt.strftime("%d-%b-%Y %H:%M:%S"),
+                            "from_cache": False,
+                            "cooldown_seconds": 0.0,
+                            "error": None,
+                        }
 
         ttl = _OI_LIVE_TTL_SEC if is_market_open(now_ist, background_refresh=True) else _OI_CLOSED_TTL_SEC
         with _OI_CACHE_LOCK:

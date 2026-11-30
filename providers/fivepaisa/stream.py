@@ -226,14 +226,12 @@ class FivePaisaMarketStream(BaseMarketStream):
         key_to_sym: Dict[str, str],
         fut_key_to_sym: Optional[Dict[str, str]] = None,
     ) -> None:
-        """Register additional cash equity or futures mappings and subscribe new codes if live."""
-        new_eq_codes: List[str] = []
-        new_fut_codes: List[str] = []
+        """Register additional cash equity or futures mappings and subscribe any unsubscribed codes if live."""
+        pending_eq: List[str] = []
+        pending_fut: List[str] = []
         with self._state_lock:
             for code, sym in key_to_sym.items():
                 code_str = str(code).strip()
-                if code_str not in self.key_to_sym:
-                    new_eq_codes.append(code_str)
                 self.key_to_sym[code_str] = sym
                 self._sym_base_to_sym[sym.removesuffix(".NS").removesuffix(".BO").strip().upper()] = sym
             if fut_key_to_sym:
@@ -241,18 +239,19 @@ class FivePaisaMarketStream(BaseMarketStream):
                     code_str = str(fcode).strip()
                     if not code_str:
                         continue
-                    if code_str not in self._fut_key_to_sym:
-                        new_fut_codes.append(code_str)
                     self._fut_key_to_sym[code_str] = fsym.removesuffix(".NS").removesuffix(".BO").strip().upper()
             ws_app = self._ws_app
             connected = self._connected
             client_code = self.client_code
+            if connected and ws_app is not None:
+                pending_eq = sorted(c for c in self.key_to_sym if f"C:{c}" not in self._subscribed_keys)
+                pending_fut = sorted(c for c in self._fut_key_to_sym if f"D:{c}" not in self._subscribed_keys)
 
         if ws_app is not None and connected:
-            if new_eq_codes:
-                self._send_subscribe_batches(ws_app, client_code, sorted(new_eq_codes), exch_type="C")
-            if new_fut_codes:
-                self._send_subscribe_batches(ws_app, client_code, sorted(new_fut_codes), exch_type="D")
+            if pending_eq:
+                self._send_subscribe_batches(ws_app, client_code, pending_eq, exch_type="C")
+            if pending_fut:
+                self._send_subscribe_batches(ws_app, client_code, pending_fut, exch_type="D")
 
     def _send_subscribe_batches(
         self,
@@ -261,10 +260,16 @@ class FivePaisaMarketStream(BaseMarketStream):
         codes: Sequence[str],
         exch_type: str = "C",
     ) -> None:
-        payloads = build_market_feed_subscribe_payloads(client_code, codes, exch_type=exch_type)
+        etype = str(exch_type or "C").strip().upper() or "C"
+        payloads = build_market_feed_subscribe_payloads(client_code, codes, exch_type=etype)
         for idx, payload in enumerate(payloads):
             try:
                 ws_app.send(json.dumps(payload))
+                with self._state_lock:
+                    for item in payload.get("MarketFeedData") or []:
+                        sc = str(item.get("ScripCode") or "").strip()
+                        if sc:
+                            self._subscribed_keys.add(f"{etype}:{sc}")
                 if idx + 1 < len(payloads):
                     pytime.sleep(0.05)
             except Exception as exc:
@@ -351,6 +356,7 @@ class FivePaisaMarketStream(BaseMarketStream):
         with self._state_lock:
             self._connected = True
             self._last_error = None
+            self._subscribed_keys.clear()
             codes = sorted(self.key_to_sym.keys())
             fut_codes = sorted(self._fut_key_to_sym.keys())
             client_code = self.client_code
@@ -362,6 +368,7 @@ class FivePaisaMarketStream(BaseMarketStream):
     def _on_close(self, *args: Any) -> None:
         with self._state_lock:
             self._connected = False
+            self._subscribed_keys.clear()
 
     def _on_error(self, *args: Any) -> None:
         error = args[-1] if args else "Unknown WebSocket error"

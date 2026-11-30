@@ -211,10 +211,12 @@ class BaseMarketStream:
         self._last_error: Optional[str] = None
         self._last_msg_mono: float = 0.0
         self._tick_count: int = 0
+        self._fut_tick_count: int = 0
         self._seeded_date: Optional[date] = None
         self._quotes_by_sym: Dict[str, Dict[str, Any]] = {}
         self._fut_key_to_sym: Dict[str, str] = {}
         self._fut_oi_by_key: Dict[str, Dict[str, Any]] = {}
+        self._subscribed_keys: set[str] = set()
 
     def _get_or_reset_state_locked(self, sym: str, feed_date: Optional[date]) -> Dict[str, Any]:
         state = self._quotes_by_sym.get(sym)
@@ -390,7 +392,9 @@ class BaseMarketStream:
                 "ws_connected": self._connected,
                 "ws_started": self._started,
                 "subscribed": len(self.key_to_sym),
+                "subscribed_fut": len(self._fut_key_to_sym),
                 "ticks": self._tick_count,
+                "fut_ticks": self._fut_tick_count,
                 "symbols_with_ticks": len(self._quotes_by_sym),
                 "last_tick_age_s": round(last_age, 1) if last_age is not None else None,
                 "error": self._last_error,
@@ -483,7 +487,7 @@ class BaseMarketStream:
                     cur["oi_prev"] = prev_val
                 if oi_val is not None and oi_val >= 0.0:
                     cur_ts = cur.get("ts_sec") or 0
-                    if cur["oi"] is None or ts_sec is None or int(ts_sec) >= int(cur_ts):
+                    if cur["oi"] is None or (ts_sec is not None and int(ts_sec) >= int(cur_ts)):
                         cur["oi"] = oi_val
                         if ts_sec is not None:
                             cur["ts_sec"] = int(ts_sec)
@@ -502,6 +506,7 @@ class BaseMarketStream:
         oi_val = to_float(oi)
         if oi_val is None or oi_val < 0.0:
             return
+        self._fut_tick_count += 1
         cur = self._fut_oi_by_key.get(fut_key)
         if cur is None:
             cur = {"oi": oi_val, "oi_prev": None, "ts_sec": tick_sec, "date": feed_date}

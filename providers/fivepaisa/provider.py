@@ -1035,33 +1035,35 @@ class FivePaisaProvider:
         prev_oi_by_sym = _load_fut_oi_baseline(prev_day)
         tok_fp = secret_fingerprint(self.client_code, self.access_token)
 
-        # Live WSS path when connected and receiving FUT OI ticks
-        if self.use_live_ws and self.client_code:
-            stream = get_active_fivepaisa_stream(self.access_token, self.client_code)
-            if stream is not None and stream.get_status().get("ws_connected"):
-                stream.ensure_instruments({}, fut_key_to_sym=code_to_base)
-                ws_rows, latest_ts = stream.get_fut_oi_by_symbol(
-                    sym_to_codes, prev_oi_by_sym=prev_oi_by_sym or None
-                )
-                if ws_rows:
-                    if not is_market_open(now_ist, background_refresh=True) and now_ist.time() >= _MARKET_CLOSE_WALL:
-                        _save_fut_oi_baseline(today_ist, ws_rows)
-                    ts_dt = datetime.fromtimestamp(latest_ts, IST) if latest_ts else now_ist
-                    has_prev = any(r.get("oi_prev") is not None for r in ws_rows.values())
-                    return {
-                        "by_symbol": ws_rows,
-                        "source": self.provider_id,
-                        "source_label": "5paisa FUT OI (WSS)",
-                        "nse_timestamp": ts_dt.strftime("%d-%b-%Y %H:%M:%S"),
-                        "from_cache": False,
-                        "cooldown_seconds": 0.0,
-                        "needs_fallback": not has_prev,
-                        "error": (
-                            f"5paisa prev_oi baseline unavailable for {prev_day.isoformat()}"
-                            if not has_prev
-                            else None
-                        ),
-                    }
+        # Live WSS path ONLY once connected AND live FUT ticks have actually arrived
+        active_stream = get_active_fivepaisa_stream(self.access_token, self.client_code) if (self.use_live_ws and self.client_code) else None
+        if active_stream is not None:
+            active_status = active_stream.get_status()
+            if active_status.get("ws_connected"):
+                active_stream.ensure_instruments({}, fut_key_to_sym=code_to_base)
+                if active_status.get("fut_ticks", 0) > 0:
+                    ws_rows, latest_ts = active_stream.get_fut_oi_by_symbol(
+                        sym_to_codes, prev_oi_by_sym=prev_oi_by_sym or None
+                    )
+                    if ws_rows:
+                        if not is_market_open(now_ist, background_refresh=True) and now_ist.time() >= _MARKET_CLOSE_WALL:
+                            _save_fut_oi_baseline(today_ist, ws_rows)
+                        ts_dt = datetime.fromtimestamp(latest_ts, IST) if latest_ts else now_ist
+                        has_prev = any(r.get("oi_prev") is not None for r in ws_rows.values())
+                        return {
+                            "by_symbol": ws_rows,
+                            "source": self.provider_id,
+                            "source_label": "5paisa FUT OI (WSS)",
+                            "nse_timestamp": ts_dt.strftime("%d-%b-%Y %H:%M:%S"),
+                            "from_cache": False,
+                            "cooldown_seconds": 0.0,
+                            "needs_fallback": not has_prev,
+                            "error": (
+                                f"5paisa prev_oi baseline unavailable for {prev_day.isoformat()}"
+                                if not has_prev
+                                else None
+                            ),
+                        }
 
         if not (self.user_key and self.client_code):
             return {
