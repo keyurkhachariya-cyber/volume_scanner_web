@@ -16,7 +16,7 @@ import core.baseline_cache as baseline_cache
 from core.baseline_cache import BASELINE_FORMAT_VERSION, get_previous_day_data, prune_cache
 from core.holidays import get_holidays, get_previous_trading_day, is_market_open
 from core.oi import classify_oi_buildup, classify_trade_signal, get_oi_snapshot
-from providers import MarketDataProvider, YahooProvider
+from providers import MarketDataProvider, YahooProvider, resolve_oi_snapshot
 from core.utils import IST, ist_epoch_sec as _ist_epoch_sec, time_to_sec as _time_to_sec
 import providers.yahoo.client as yahoo_client
 
@@ -479,10 +479,24 @@ def run_scan(
     prefetched_oi_snapshot: Optional[Dict[str, Any]] = None
     if include_oi:
         if oi_background_refresh:
-            prefetched_oi_snapshot = get_oi_snapshot(background_refresh=True) or {}
+            prefetched_oi_snapshot = (
+                resolve_oi_snapshot(
+                    active_provider,
+                    symbols=symbols,
+                    background_refresh=True,
+                    open_oi_fn=get_oi_snapshot,
+                )
+                or {}
+            )
         else:
-            oi_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nse_oi_fetch")
-            oi_future = oi_executor.submit(get_oi_snapshot)
+            oi_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="oi_adapter_fetch")
+            oi_future = oi_executor.submit(
+                resolve_oi_snapshot,
+                active_provider,
+                symbols,
+                False,
+                get_oi_snapshot,
+            )
 
     live_summaries: Optional[Dict[str, Any]] = None
     provider_meta: Dict[str, Any] = {
@@ -546,6 +560,11 @@ def run_scan(
     prov_err = active_provider.get_last_error()
     if prov_err and not provider_meta.get("error"):
         provider_meta["error"] = prov_err
+    get_adapter_meta = getattr(active_provider, "get_adapter_meta", None)
+    if callable(get_adapter_meta):
+        adapter_meta = get_adapter_meta()
+        if isinstance(adapter_meta, dict) and adapter_meta:
+            provider_meta.update(adapter_meta)
 
     oi_snapshot: Dict[str, Any] = prefetched_oi_snapshot if prefetched_oi_snapshot is not None else {}
     if oi_future is not None:

@@ -150,6 +150,55 @@ def new_symbol_quote_state(feed_date: Optional[date] = None) -> Dict[str, Any]:
     }
 
 
+def aggregate_fut_oi_by_symbol(
+    sym_to_fut_keys: Dict[str, List[str]],
+    oi_by_key: Dict[str, float],
+    prev_oi_by_key: Optional[Dict[str, Optional[float]]] = None,
+    prev_oi_by_sym: Optional[Dict[str, Optional[float]]] = None,
+) -> Dict[str, Dict[str, Optional[float]]]:
+    """
+    Aggregate contract-level Futures OI (e.g. Near+Next+Far expiries) into per-underlying records:
+    {SYM: {"oi": float, "oi_prev": Optional[float], "oi_chg": Optional[float], "oi_chg_pct": Optional[float]}}.
+    """
+    out: Dict[str, Dict[str, Optional[float]]] = {}
+    for sym, keys in sym_to_fut_keys.items():
+        base_sym = sym.removesuffix(".NS").removesuffix(".BO").strip().upper()
+        if not base_sym or not keys:
+            continue
+        oi_sum = 0.0
+        has_oi = False
+        prev_sum = 0.0
+        has_key_prev = False
+        for key in keys:
+            cur_val = to_float(oi_by_key.get(key))
+            if cur_val is not None and cur_val >= 0.0:
+                oi_sum += cur_val
+                has_oi = True
+            if prev_oi_by_key is not None:
+                prev_val = to_float(prev_oi_by_key.get(key))
+                if prev_val is not None and prev_val >= 0.0:
+                    prev_sum += prev_val
+                    has_key_prev = True
+        if not has_oi:
+            continue
+
+        oi_prev: Optional[float] = prev_sum if has_key_prev else None
+        if oi_prev is None and prev_oi_by_sym is not None:
+            sym_prev = to_float(prev_oi_by_sym.get(base_sym))
+            if sym_prev is not None and sym_prev >= 0.0:
+                oi_prev = sym_prev
+
+        oi_chg = (oi_sum - oi_prev) if oi_prev is not None else None
+        oi_chg_pct = ((oi_chg / oi_prev) * 100.0) if (oi_chg is not None and oi_prev is not None and oi_prev > 0.0) else None
+        out[base_sym] = {
+            "oi": oi_sum,
+            "oi_prev": oi_prev,
+            "oi_chg": oi_chg,
+            "oi_chg_pct": oi_chg_pct,
+        }
+    return out
+
+
 class BaseMarketStream:
     """Thread-safe base accumulator shared across real-time WebSocket stream providers."""
 
@@ -164,6 +213,8 @@ class BaseMarketStream:
         self._tick_count: int = 0
         self._seeded_date: Optional[date] = None
         self._quotes_by_sym: Dict[str, Dict[str, Any]] = {}
+        self._fut_key_to_sym: Dict[str, str] = {}
+        self._fut_oi_by_key: Dict[str, Dict[str, Any]] = {}
 
     def _get_or_reset_state_locked(self, sym: str, feed_date: Optional[date]) -> Dict[str, Any]:
         state = self._quotes_by_sym.get(sym)
@@ -399,6 +450,102 @@ class BaseMarketStream:
                     vol_burst_15m,
                 )
         return out
+
+    def set_fut_instruments(self, fut_key_to_sym: Dict[str, str]) -> List[str]:
+        """Register Futures keys separately from equity keys; return newly added Futures keys."""
+        new_keys: List[str] = []
+        with self._state_lock:
+            for fkey, sym in fut_key_to_sym.items():
+                k = str(fkey).strip()
+                if not k:
+                    continue
+                if k not in self._fut_key_to_sym and k not in self.key_to_sym:
+                    new_keys.append(k)
+                self._fut_key_to_sym[k] = sym.removesuffix(".NS").removesuffix(".BO").strip().upper()
+        return new_keys
+
+    def seed_fut_oi_snapshots(self, entries: Iterable[Dict[str, Any]], seed_date: Optional[date] = None) -> int:
+        """Seed initial Futures contract OI and previous_oi without overwriting newer WS ticks."""
+        applied = 0
+        with self._state_lock:
+            for item in entries:
+                fkey = str(item.get("key") or "").strip()
+                if not fkey:
+                    continue
+                cur = self._fut_oi_by_key.get(fkey)
+                if cur is None or (seed_date is not None and cur.get("date") != seed_date):
+                    cur = {"oi": None, "oi_prev": None, "ts_sec": None, "date": seed_date}
+                    self._fut_oi_by_key[fkey] = cur
+                oi_val = to_float(item.get("oi"))
+                prev_val = to_float(item.get("oi_prev"))
+                ts_sec = item.get("ts_sec")
+                if prev_val is not None and prev_val >= 0.0:
+                    cur["oi_prev"] = prev_val
+                if oi_val is not None and oi_val >= 0.0:
+                    cur_ts = cur.get("ts_sec") or 0
+                    if cur["oi"] is None or ts_sec is None or int(ts_sec) >= int(cur_ts):
+                        cur["oi"] = oi_val
+                        if ts_sec is not None:
+                            cur["ts_sec"] = int(ts_sec)
+                if seed_date is not None:
+                    cur["date"] = seed_date
+                applied += 1
+        return applied
+
+    def _apply_fut_oi_tick_locked(
+        self,
+        fut_key: str,
+        oi: Optional[float],
+        tick_sec: Optional[int] = None,
+        feed_date: Optional[date] = None,
+    ) -> None:
+        oi_val = to_float(oi)
+        if oi_val is None or oi_val < 0.0:
+            return
+        cur = self._fut_oi_by_key.get(fut_key)
+        if cur is None:
+            cur = {"oi": oi_val, "oi_prev": None, "ts_sec": tick_sec, "date": feed_date}
+            self._fut_oi_by_key[fut_key] = cur
+            return
+        if feed_date is not None and cur.get("date") not in (None, feed_date):
+            cur["oi_prev"] = None
+            cur["date"] = feed_date
+        elif feed_date is not None:
+            cur["date"] = feed_date
+        cur["oi"] = oi_val
+        if tick_sec is not None:
+            prev_ts = cur.get("ts_sec")
+            cur["ts_sec"] = tick_sec if prev_ts is None else max(int(prev_ts), int(tick_sec))
+
+    def get_fut_oi_by_symbol(
+        self,
+        sym_to_fut_keys: Dict[str, List[str]],
+        prev_oi_by_sym: Optional[Dict[str, Optional[float]]] = None,
+    ) -> Tuple[Dict[str, Dict[str, Optional[float]]], Optional[int]]:
+        """Aggregate in-memory Futures OI snapshots per underlying symbol safely under lock."""
+        with self._state_lock:
+            oi_by_key: Dict[str, float] = {}
+            prev_oi_by_key: Dict[str, Optional[float]] = {}
+            latest_ts: Optional[int] = None
+            for keys in sym_to_fut_keys.values():
+                for key in keys:
+                    rec = self._fut_oi_by_key.get(key)
+                    if not rec:
+                        continue
+                    if rec.get("oi") is not None:
+                        oi_by_key[key] = float(rec["oi"])
+                    if rec.get("oi_prev") is not None:
+                        prev_oi_by_key[key] = float(rec["oi_prev"])
+                    ts_val = rec.get("ts_sec")
+                    if ts_val is not None:
+                        latest_ts = int(ts_val) if latest_ts is None else max(latest_ts, int(ts_val))
+        rows = aggregate_fut_oi_by_symbol(
+            sym_to_fut_keys=sym_to_fut_keys,
+            oi_by_key=oi_by_key,
+            prev_oi_by_key=prev_oi_by_key if prev_oi_by_key else None,
+            prev_oi_by_sym=prev_oi_by_sym,
+        )
+        return rows, latest_ts
 
 
 def enforce_market_hours_shutdown() -> bool:

@@ -17,8 +17,10 @@ from core.oi import OI_BUILDUP_OPTIONS, SIGNAL_BEARISH, SIGNAL_BULLISH
 from core.scanner import prune_cache, resolve_scan_session, run_scan
 from core.universe import get_fno_universe
 from providers import (
+    BrokerMarketAdapter,
     FivePaisaProvider,
     UpstoxProvider,
+    YahooProvider,
     build_fivepaisa_login_url,
     build_upstox_login_url,
     exchange_fivepaisa_request_token,
@@ -26,6 +28,8 @@ from providers import (
     get_fivepaisa_stream_status,
     get_upstox_stream_status,
     login_fivepaisa_totp,
+    resolve_fno_universe,
+    resolve_holidays,
     stop_fivepaisa_stream,
     stop_upstox_stream,
 )
@@ -560,6 +564,37 @@ def _render_local_persist_toggle() -> bool:
     )
     st.session_state._local_persist_enabled = checked
     return checked
+
+
+def _build_active_provider_adapter(
+    data_source: str,
+    upstox_token: str,
+    upstox_live_ws: bool,
+    fivepaisa_token: str,
+    fivepaisa_client_code: str,
+    fivepaisa_live_ws: bool,
+    fivepaisa_user_key: str,
+) -> BrokerMarketAdapter | None:
+    """Wrap the active broker provider in BrokerMarketAdapter with Open API fallback on failure."""
+    if data_source == "Upstox v3":
+        return BrokerMarketAdapter(
+            primary=UpstoxProvider(
+                access_token=upstox_token,
+                use_live_ws=upstox_live_ws,
+            ),
+            open_fallback=YahooProvider(),
+        )
+    if data_source == "5paisa Xstream":
+        return BrokerMarketAdapter(
+            primary=FivePaisaProvider(
+                access_token=fivepaisa_token,
+                client_code=fivepaisa_client_code,
+                use_live_ws=fivepaisa_live_ws,
+                user_key=fivepaisa_user_key,
+            ),
+            open_fallback=YahooProvider(),
+        )
+    return None
 
 
 def _render_token_input_with_clear(
@@ -1104,7 +1139,10 @@ with st.sidebar:
     include_oi = st.checkbox(
         "Include NSE OI",
         value=True,
-        help="Fetch aggregate F&O Open Interest & Day OI Change from NSE (1 rate-limited request every >=45s with backoff).",
+        help=(
+            "Fetch F&O Open Interest & Day OI Change from the active broker API (Upstox / 5paisa) first, "
+            "with automatic NSE Open API fallback only on issues (or in Yahoo mode)."
+        ),
     )
     min_oi_chg_pct = None
     oi_buildup_filter: list[str] = []
@@ -1225,10 +1263,20 @@ with st.sidebar:
             )
     st.divider()
     if st.button("🔄 Sync NSE F&O List", width="stretch"):
-        with st.spinner("Fetching latest F&O list and trading calendar from NSE..."):
+        sync_adapter = _build_active_provider_adapter(
+            data_source=data_source,
+            upstox_token=upstox_token,
+            upstox_live_ws=upstox_live_ws,
+            fivepaisa_token=fivepaisa_token,
+            fivepaisa_client_code=fivepaisa_client_code,
+            fivepaisa_live_ws=fivepaisa_live_ws,
+            fivepaisa_user_key=fivepaisa_user_key,
+        )
+        sync_src_lbl = data_source if data_source != "Yahoo Finance" else "NSE Open API"
+        with st.spinner(f"Fetching latest F&O list and trading calendar ({sync_src_lbl})..."):
             with ThreadPoolExecutor(max_workers=2) as pool:
-                fut_universe = pool.submit(get_fno_universe, True)
-                fut_holidays = pool.submit(get_holidays, True)
+                fut_universe = pool.submit(resolve_fno_universe, sync_adapter, True)
+                fut_holidays = pool.submit(resolve_holidays, sync_adapter, True, False)
                 syms, src = fut_universe.result()
                 fut_holidays.result()
             st.session_state.universe_symbols = syms
@@ -1492,18 +1540,17 @@ def render_scanner(
                     "include_oi": include_oi,
                     "oi_background_refresh": bool(is_warm_wss),
                 }
-                if data_source == "Upstox v3":
-                    scan_kwargs["provider"] = UpstoxProvider(
-                        access_token=upstox_token,
-                        use_live_ws=upstox_live_ws,
-                    )
-                elif data_source == "5paisa Xstream":
-                    scan_kwargs["provider"] = FivePaisaProvider(
-                        access_token=fivepaisa_token,
-                        client_code=fivepaisa_client_code,
-                        use_live_ws=fivepaisa_live_ws,
-                        user_key=fivepaisa_user_key,
-                    )
+                active_adapter = _build_active_provider_adapter(
+                    data_source=data_source,
+                    upstox_token=upstox_token,
+                    upstox_live_ws=upstox_live_ws,
+                    fivepaisa_token=fivepaisa_token,
+                    fivepaisa_client_code=fivepaisa_client_code,
+                    fivepaisa_live_ws=fivepaisa_live_ws,
+                    fivepaisa_user_key=fivepaisa_user_key,
+                )
+                if active_adapter is not None:
+                    scan_kwargs["provider"] = active_adapter
                 raw_df = run_scan(**scan_kwargs)
                 if not raw_df.empty:
                     st.session_state.results_by_interval[snapshot_key] = raw_df
@@ -1795,7 +1842,8 @@ def render_scanner(
             if isinstance(oi_meta, dict):
                 nse_ts = oi_meta.get("nse_timestamp")
                 if nse_ts:
-                    oi_note = f" | NSE OI @ {nse_ts.split(' ')[-1]}"
+                    oi_src_lbl = oi_meta.get("source_label") or "NSE OI"
+                    oi_note = f" | {oi_src_lbl} @ {nse_ts.split(' ')[-1]}"
             session_meta = raw_df.attrs.get("session_meta")
             replay_done = isinstance(session_meta, dict) and bool(session_meta.get("is_replay"))
             prov_meta = raw_df.attrs.get("provider_meta")
@@ -1841,11 +1889,17 @@ def render_scanner(
             if isinstance(prov_meta, dict) and prov_meta.get("error"):
                 p_label = prov_labels.get(prov_id, data_source)
                 st.warning(f"{p_label} notice: {prov_meta['error']}")
+            elif isinstance(prov_meta, dict) and prov_meta.get("fallback_reason"):
+                p_label = prov_labels.get(prov_id, data_source)
+                st.warning(f"{p_label} notice: {prov_meta['fallback_reason']}")
             if isinstance(oi_meta, dict) and oi_meta.get("error"):
                 cd = int(round(oi_meta.get("cooldown_seconds") or 0))
                 cd_note = f" (cooling down {cd}s)" if cd > 0 else ""
+                err_src = oi_meta.get("source_label") or "NSE OI"
                 fallback_msg = "using last cached OI snapshot" if oi_meta.get("nse_timestamp") else "OI unavailable"
-                st.warning(f"NSE OI notice: {oi_meta['error']}{cd_note} — {fallback_msg}.")
+                st.warning(f"{err_src} notice: {oi_meta['error']}{cd_note} — {fallback_msg}.")
+            elif isinstance(oi_meta, dict) and oi_meta.get("fallback_reason"):
+                st.caption(f"ℹ️ OI used NSE Open API fallback ({oi_meta['fallback_reason']}).")
             if empty_scan_dt is not None and not raw_df.empty:
                 st.warning(
                     f"Latest scan at {empty_scan_dt.strftime('%H:%M:%S IST')} returned no data — "

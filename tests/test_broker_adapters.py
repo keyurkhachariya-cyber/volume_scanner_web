@@ -1,0 +1,422 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, time
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+import core.baseline_cache as bc
+import core.holidays as h
+import core.scanner as scanner
+import core.universe as universe
+import providers
+from providers.adapter import BrokerMarketAdapter, resolve_fno_universe, resolve_holidays, resolve_oi_snapshot
+import providers.fivepaisa.instruments as fi_mod
+import providers.fivepaisa.provider as fp_mod
+import providers.fivepaisa.stream as fs_mod
+import providers.upstox.instruments as ui_mod
+import providers.upstox.provider as up_mod
+import providers.upstox.stream as us_mod
+
+
+class BrokerAdaptersTest(unittest.TestCase):
+    def setUp(self):
+        with ui_mod._LOCK:
+            ui_mod._MEM_CACHE = None
+            ui_mod._MEM_FUT_CACHE = None
+            ui_mod._MEM_CACHE_DATE = None
+        with fi_mod._LOCK:
+            fi_mod._MEM_CACHE = None
+            fi_mod._MEM_CACHE_DATE = None
+            fi_mod._FO_MEM_CACHE = None
+            fi_mod._FO_MEM_CACHE_DATE = None
+        with up_mod._OI_CACHE_LOCK:
+            up_mod._OI_CACHE.clear()
+            up_mod._OI_BG_INFLIGHT.clear()
+        with fp_mod._OI_CACHE_LOCK:
+            fp_mod._OI_CACHE.clear()
+            fp_mod._OI_BG_INFLIGHT.clear()
+        us_mod.stop_upstox_stream()
+        fs_mod.stop_fivepaisa_stream()
+
+    def tearDown(self):
+        with up_mod._OI_CACHE_LOCK:
+            up_mod._OI_CACHE.clear()
+            up_mod._OI_BG_INFLIGHT.clear()
+        with fp_mod._OI_CACHE_LOCK:
+            fp_mod._OI_CACHE.clear()
+            fp_mod._OI_BG_INFLIGHT.clear()
+        us_mod.stop_upstox_stream()
+        fs_mod.stop_fivepaisa_stream()
+
+    def test_upstox_fut_master_v3_oi_wss_live_updates_universe_and_holidays(self):
+        today_dt = h.IST.localize(datetime(2026, 11, 30, 11, 0))
+        today = today_dt.date()
+        prev_day = date(2026, 11, 27)
+        past_ms = int(h.IST.localize(datetime(2026, 11, 26, 23, 59)).timestamp() * 1000)
+        dec_ms = int(h.IST.localize(datetime(2026, 12, 29, 23, 59)).timestamp() * 1000)
+        jan_ms = int(h.IST.localize(datetime(2027, 1, 25, 23, 59)).timestamp() * 1000)
+
+        raw_items = [
+            {"segment": "NSE_EQ", "trading_symbol": "RELIANCE", "instrument_type": "EQ", "instrument_key": "NSE_EQ|INE002"},
+            {"segment": "NSE_EQ", "trading_symbol": "M&M", "instrument_type": "EQ", "instrument_key": "NSE_EQ|INE101"},
+            {"segment": "NSE_EQ", "trading_symbol": "CASHONLY", "instrument_type": "EQ", "instrument_key": "NSE_EQ|INE999"},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "underlying_type": "EQUITY", "underlying_symbol": "RELIANCE", "instrument_key": "NSE_FO|EXP", "expiry": past_ms, "lot_size": 500},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "underlying_type": "EQUITY", "underlying_symbol": "RELIANCE", "instrument_key": "NSE_FO|REL_JAN", "expiry": jan_ms, "lot_size": 500},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "underlying_type": "EQUITY", "underlying_symbol": "RELIANCE", "instrument_key": "NSE_FO|REL_DEC", "expiry": dec_ms, "lot_size": 500},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "underlying_type": "EQUITY", "underlying_symbol": "M&M", "instrument_key": "NSE_FO|MM_DEC", "expiry": dec_ms, "lot_size": 200},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "underlying_type": "INDEX", "underlying_symbol": "NIFTY", "instrument_key": "NSE_FO|NIF_DEC", "expiry": dec_ms, "lot_size": 25},
+        ]
+        fut_map = ui_mod._parse_fut_instruments_payload(raw_items, min_expiry_ms=past_ms + 86400 * 1000)
+        self.assertEqual([c["key"] for c in fut_map["RELIANCE"]], ["NSE_FO|REL_DEC", "NSE_FO|REL_JAN"])
+        self.assertNotIn("NIFTY", fut_map)
+
+        # Upstox F&O universe intersection excludes CASHONLY & NIFTY
+        with (
+            patch.object(ui_mod, "get_upstox_nse_eq_map", return_value={"RELIANCE": "NSE_EQ|INE002", "M&M": "NSE_EQ|INE101", "CASHONLY": "NSE_EQ|INE999"}),
+            patch.object(ui_mod, "get_upstox_nse_fut_map", return_value=fut_map),
+        ):
+            self.assertEqual(ui_mod.get_upstox_fno_underlyings(), ["M&M.NS", "RELIANCE.NS"])
+
+        # Pre-seed active Upstox stream so we also test WSS live FUT OI routing
+        stream = us_mod.UpstoxMarketStream("tok_u_oi", {"NSE_EQ|INE002": "RELIANCE.NS"})
+        stream._started = True
+        stream._connected = True
+        with us_mod._STREAM_LOCK:
+            us_mod._ACTIVE_STREAMS[us_mod._token_fingerprint("tok_u_oi")] = stream
+
+        v3_payload = {
+            "status": "success",
+            "data": {
+                "NSE_FO:RELIANCE26DECFUT": {
+                    "instrument_token": "NSE_FO|REL_DEC",
+                    "oi": 1000000,
+                    "previous_oi": 800000,
+                    "last_trade_time": str(int(today_dt.timestamp() * 1000)),
+                },
+                "NSE_FO:RELIANCE27JANFUT": {
+                    "instrument_token": "NSE_FO|REL_JAN",
+                    "oi": 500000,
+                    "previous_oi": 400000,
+                    "last_trade_time": str(int(today_dt.timestamp() * 1000)),
+                },
+            },
+        }
+        up_prov = up_mod.UpstoxProvider("tok_u_oi", use_live_ws=True, eq_map={"RELIANCE": "NSE_EQ|INE002"}, fut_map=fut_map)
+        adapter = BrokerMarketAdapter(primary=up_prov)
+
+        fake_store = {
+            "version": bc.BASELINE_FORMAT_VERSION,
+            "prev_day": prev_day,
+            "interval": "1m",
+            "times_sec": np.array([10 * 3600 + 59 * 60], dtype=np.int64),
+            "symbols": ["RELIANCE.NS"],
+            "symbol_to_idx": {"RELIANCE.NS": 0},
+            "cumvol": np.array([[20000.0]], dtype=float),
+            "prev_close": np.array([1500.0], dtype=float),
+            "prev_full_vol": np.array([90000.0], dtype=float),
+            "missing_symbols": set(),
+        }
+        fake_summary = (50000.0, 1545.0, 1510.0, 1550.0, 1508.0, time(10, 59), 1532.0, 1.8)
+        cache_key = bc.make_cache_key(prev_day, "1m", "upstox")
+
+        class _FakeDt(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return today_dt
+
+        with bc._CACHE_LOCK:
+            orig_mem = dict(bc._PREV_DAY_MEMORY_CACHE)
+            bc._PREV_DAY_MEMORY_CACHE[cache_key] = fake_store
+        try:
+            with (
+                patch.object(scanner, "datetime", _FakeDt),
+                patch.object(up_prov, "fetch_today_summaries", return_value=({"RELIANCE.NS": fake_summary}, {"provider": "upstox", "mode": "wss", "ws_connected": True, "ticks": 12})),
+                patch.object(up_prov, "_fetch_fut_oi_v3_sync", return_value=(up_mod._parse_upstox_v3_fut_quotes(v3_payload, {"NSE_FO|REL_DEC": "RELIANCE", "NSE_FO|REL_JAN": "RELIANCE"}), True)) as mock_v3,
+                patch.object(scanner, "get_oi_snapshot", side_effect=AssertionError("Must NOT call NSE OI when Upstox OI succeeds")),
+                patch.object(stream, "ensure_instruments", wraps=stream.ensure_instruments) as mock_sub,
+            ):
+                df = scanner.run_scan(
+                    ["RELIANCE.NS"],
+                    min_ratio=0.0,
+                    min_volume=0,
+                    interval="1m",
+                    prev_day=prev_day,
+                    include_oi=True,
+                    provider=adapter,
+                )
+        finally:
+            with bc._CACHE_LOCK:
+                bc._PREV_DAY_MEMORY_CACHE.clear()
+                bc._PREV_DAY_MEMORY_CACHE.update(orig_mem)
+
+        self.assertEqual(mock_v3.call_count, 1)
+        self.assertGreaterEqual(mock_sub.call_count, 1)
+        self.assertEqual(df.iloc[0]["OI"], 1500000)
+        self.assertEqual(df.iloc[0]["OI_Prev"], 1200000)
+        self.assertEqual(df.iloc[0]["OI_Chg"], 300000)
+        self.assertAlmostEqual(df.iloc[0]["OI_Chg_Pct"], 25.0)
+        self.assertEqual(df.iloc[0]["OI_Buildup"], "Long Buildup")
+        self.assertEqual(df.attrs["oi_meta"]["source"], "upstox")
+        self.assertEqual(df.attrs["oi_meta"]["source_label"], "Upstox FUT OI")
+
+        # Now live WebSocket tick arrives on near-month FUT contract -> updates OI to 1,650,000 with 0 REST calls
+        live_ts_ms = str(int((today_dt.timestamp() + 30) * 1000))
+        stream._on_message(
+            {
+                "currentTs": live_ts_ms,
+                "feeds": {
+                    "NSE_FO|REL_DEC": {
+                        "fullFeed": {
+                            "marketFF": {
+                                "ltpc": {"ltp": 1552.0, "ltt": live_ts_ms},
+                                "oi": "1150000",
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        # Equity quotes must stay untouched by FUT ticks
+        self.assertNotIn("NSE_FO|REL_DEC", stream._quotes_by_sym)
+        with (
+            patch.object(up_prov, "_fetch_fut_oi_v3_sync", side_effect=AssertionError("Connected WSS must serve FUT OI in-memory")),
+            patch.object(up_mod, "datetime", _FakeDt),
+        ):
+            ws_oi = up_prov.fetch_oi_snapshot(["RELIANCE.NS"])
+        self.assertEqual(ws_oi["source_label"], "Upstox FUT OI (WSS)")
+        self.assertEqual(ws_oi["by_symbol"]["RELIANCE"]["oi"], 1650000.0)
+        self.assertEqual(ws_oi["by_symbol"]["RELIANCE"]["oi_prev"], 1200000.0)
+        self.assertEqual(ws_oi["by_symbol"]["RELIANCE"]["oi_chg"], 450000.0)
+
+        # Upstox Holidays API adapter test
+        hol_resp = MagicMock(status_code=200)
+        hol_payload = {
+            "status": "success",
+            "data": [
+                {"date": "2026-10-02", "holiday_type": "TRADING_HOLIDAY", "closed_exchanges": ["NSE", "NFO"]},
+                {"date": "2026-11-28", "holiday_type": "SETTLEMENT_HOLIDAY", "closed_exchanges": []},
+            ],
+        }
+        hol_resp.content = json.dumps(hol_payload).encode("utf-8")
+        with patch("requests.get", return_value=hol_resp):
+            hols = up_prov.fetch_holidays()
+        self.assertEqual(hols, {date(2026, 10, 2)})
+
+    def test_fivepaisa_fut_scrip_master_oi_baseline_and_day1_open_api_fallback(self):
+        csv_fo = "\n".join(
+            [
+                "Exch,ExchType,ScripCode,Name,Expiry,ScripType,StrikeRate,Series,SymbolRoot,LotSize",
+                "N,D,37278,RELIANCE 29 DEC 2026 CE 1500,2026-12-29,CE,1500,XX,RELIANCE,500",
+                "N,D,40001,RELIANCE 26 NOV 2026,2026-11-26,XX,0,XX,RELIANCE,500",
+                "N,D,59097,RELIANCE 29 DEC 2026,2026-12-29,XX,0,XX,RELIANCE,500",
+                "N,D,55121,RELIANCE 25 JAN 2027,2027-01-25,XX,0,XX,RELIANCE,500",
+            ]
+        )
+        fo_map = fi_mod._parse_fo_scripmaster_csv(csv_fo, min_expiry_date="2026-11-30")
+        self.assertEqual([c["code"] for c in fo_map["RELIANCE"]], ["59097", "55121"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            baseline_file = Path(tmpdir) / "fivepaisa_fut_oi_baselines.json"
+            prev_day = date(2026, 11, 27)
+            today_dt = h.IST.localize(datetime(2026, 11, 30, 11, 15))
+            fp_prov = fp_mod.FivePaisaProvider(
+                "tok_fp_oi", client_code="50011110", use_live_ws=False, eq_map={"RELIANCE": "2885"}, user_key="UKEY", fo_map=fo_map
+            )
+            mf_payload = {
+                "head": {"status": 0},
+                "body": {
+                    "Status": 0,
+                    "Data": [
+                        {"ExchType": "D", "ScripCode": 59097, "OpenInterest": 900000, "LastTradedTime": f"/Date({int(today_dt.timestamp()*1000)})/"},
+                        {"ExchType": "D", "ScripCode": 55121, "OpenInterest": 300000, "LastTradedTime": f"/Date({int(today_dt.timestamp()*1000)})/"},
+                    ],
+                },
+            }
+
+            class _FakeDt(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return today_dt
+
+            with (
+                patch.object(fp_mod, "FIVEPAISA_FUT_OI_BASELINE_FILE", baseline_file),
+                patch.object(fp_mod, "datetime", _FakeDt),
+                patch.object(fp_mod, "get_previous_trading_day", return_value=prev_day),
+                patch.object(fp_mod, "is_market_open", return_value=True),
+                patch.object(fp_prov, "_fetch_fut_oi_feed_sync", return_value=fp_mod._parse_fivepaisa_fut_oi_feed(mf_payload, {"59097": "RELIANCE", "55121": "RELIANCE"})),
+            ):
+                # 1. Cold Day 1 (no prev_day baseline on disk) -> signals NSE Open API fallback cleanly
+                day1_res = resolve_oi_snapshot(
+                    BrokerMarketAdapter(fp_prov),
+                    symbols=["RELIANCE.NS"],
+                    open_oi_fn=lambda background_refresh=False: {
+                        "by_symbol": {"RELIANCE": {"oi": 5000000.0, "oi_prev": 4500000.0, "oi_chg": 500000.0, "oi_chg_pct": 11.11}},
+                        "nse_timestamp": "30-Nov-2026 11:15:00",
+                    },
+                )
+                self.assertEqual(day1_res["source_label"], "NSE OI (fallback)")
+                self.assertIn("prev_oi baseline unavailable", day1_res["fallback_reason"])
+
+                # 2. Save prev_day 5paisa closing baseline -> clears OI cache -> 100% 5paisa FUT OI (0 NSE calls!)
+                fp_mod._save_fut_oi_baseline(prev_day, {"RELIANCE": {"oi": 1000000.0}})
+                with fp_mod._OI_CACHE_LOCK:
+                    fp_mod._OI_CACHE.clear()
+                day2_res = resolve_oi_snapshot(
+                    BrokerMarketAdapter(fp_prov),
+                    symbols=["RELIANCE.NS"],
+                    open_oi_fn=lambda background_refresh=False: (_ for _ in ()).throw(AssertionError("Must NOT call NSE OI once 5paisa baseline exists")),
+                )
+                self.assertEqual(day2_res["source"], "fivepaisa")
+                self.assertEqual(day2_res["source_label"], "5paisa FUT OI")
+                self.assertEqual(day2_res["by_symbol"]["RELIANCE"]["oi"], 1200000.0)
+                self.assertEqual(day2_res["by_symbol"]["RELIANCE"]["oi_prev"], 1000000.0)
+                self.assertAlmostEqual(day2_res["by_symbol"]["RELIANCE"]["oi_chg_pct"], 20.0)
+
+    def test_broker_market_adapter_falls_back_to_open_api_only_on_error(self):
+        # 1. Healthy primary bars -> 0 fallback calls
+        primary_ok = MagicMock(provider_id="upstox", display_name="Upstox API v3", cache_namespace="upstox", supports_coalesced_range=False)
+        primary_ok.fetch_bars.return_value = ({"RELIANCE.NS": {"ts_sec": np.array([1]), "close": np.array([10.0]), "volume": np.array([100.0])}}, set())
+        primary_ok.get_last_error.return_value = None
+        open_fb = MagicMock(provider_id="yahoo", display_name="Yahoo Finance")
+        adapter_ok = BrokerMarketAdapter(primary=primary_ok, open_fallback=open_fb)
+        res_ok, fail_ok = adapter_ok.fetch_bars([("RELIANCE.NS", "1d")], interval="1m")
+        self.assertIn("RELIANCE.NS", res_ok)
+        self.assertEqual(fail_ok, set())
+        self.assertEqual(open_fb.fetch_bars.call_count, 0)
+        self.assertEqual(adapter_ok.get_adapter_meta(), {})
+
+        # 2. Partial primary failure -> Open API called ONLY for missing/failed symbol
+        primary_partial = MagicMock(provider_id="upstox", display_name="Upstox API v3", cache_namespace="upstox", supports_coalesced_range=False)
+        primary_partial.fetch_bars.return_value = (
+            {"RELIANCE.NS": {"ts_sec": np.array([1]), "close": np.array([10.0]), "volume": np.array([100.0])}},
+            {"MISSING.NS"},
+        )
+        primary_partial.get_last_error.return_value = "HTTP 500 on MISSING.NS"
+        open_fb.fetch_bars.return_value = (
+            {"MISSING.NS": {"ts_sec": np.array([1]), "close": np.array([20.0]), "volume": np.array([200.0])}},
+            set(),
+        )
+        adapter_fb = BrokerMarketAdapter(primary=primary_partial, open_fallback=open_fb)
+        res_fb, fail_fb = adapter_fb.fetch_bars([("RELIANCE.NS", "1d"), ("MISSING.NS", "1d")], interval="1m")
+        self.assertEqual(set(res_fb.keys()), {"RELIANCE.NS", "MISSING.NS"})
+        self.assertEqual(fail_fb, set())
+        self.assertEqual(open_fb.fetch_bars.call_count, 1)
+        self.assertEqual(open_fb.fetch_bars.call_args.args[0], [("MISSING.NS", "1d")])
+        meta = adapter_fb.get_adapter_meta()
+        self.assertEqual(meta["fallback_provider"], "yahoo")
+        self.assertEqual(meta["fallback_symbols"], 1)
+
+        # 3. F&O Universe & Holidays adapter delegates to broker first, falling back to Open API only on failure
+        primary_ok.fetch_fno_universe.return_value = ["TCS.NS", "RELIANCE.NS"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            u_cache = Path(tmpdir) / "fno_universe.json"
+            with (
+                patch.object(universe, "CACHE_FILE", u_cache),
+                patch.object(universe, "get_fno_universe", side_effect=AssertionError("Must use Upstox universe first")),
+            ):
+                syms, src = resolve_fno_universe(adapter_ok, force_refresh=True)
+            self.assertEqual(syms, ["RELIANCE.NS", "TCS.NS"])
+            self.assertIn("Upstox API v3 Live", src)
+
+            primary_ok.fetch_fno_universe.side_effect = RuntimeError("Broker master unreachable")
+            with patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "NSE Live (synced 2026-11-30)")):
+                syms_fb, src_fb = resolve_fno_universe(adapter_ok, force_refresh=True)
+            self.assertEqual(syms_fb, ["RELIANCE.NS"])
+            self.assertIn("Open API fallback", src_fb)
+
+        primary_ok.fetch_holidays.return_value = {date(2026, 12, 25)}
+        with patch.object(h, "get_holidays", side_effect=AssertionError("Must use Upstox holidays first")):
+            hols_broker = resolve_holidays(adapter_ok, force_refresh=True)
+        self.assertIn(date(2026, 12, 25), hols_broker)
+
+    def test_app_wires_broker_adapter_and_displays_broker_oi_source(self):
+        import pandas as pd
+        from streamlit.testing.v1 import AppTest
+
+        sample_df = pd.DataFrame(
+            [
+                {
+                    "Symbol": "RELIANCE",
+                    "LTP": 1545.0,
+                    "Vol_Today": 50000,
+                    "Vol_Prev_Same_Time": 20000,
+                    "Ratio": 2.5,
+                    "Vol_Burst_15m": 1.8,
+                    "Pct_Change": 2.1,
+                    "From_Open_Pct": 1.4,
+                    "VWAP_Dist_Pct": 0.8,
+                    "Range_Pos_Pct": 88.0,
+                    "Last_Bar_Time": "11:15",
+                    "Gap_Pct": 0.4,
+                    "VWAP": 1532.0,
+                    "Prev_Close": 1513.0,
+                    "Day_Open": 1520.0,
+                    "Day_High": 1550.0,
+                    "Day_Low": 1515.0,
+                    "Range_Pct": 2.3,
+                    "Vol_Diff": 30000,
+                    "Prev_Full_Vol": 90000,
+                    "Turnover_Cr": 7.72,
+                    "OI": 1500000,
+                    "OI_Prev": 1200000,
+                    "OI_Chg": 300000,
+                    "OI_Chg_Pct": 25.0,
+                    "OI_Buildup": "Long Buildup",
+                    "Signal": "🟢 Bullish",
+                }
+            ]
+        )
+        sample_df.attrs["provider_meta"] = {"provider": "upstox", "mode": "batch_quote", "fallback_reason": "Yahoo fallback for 1 unmapped symbol"}
+        sample_df.attrs["oi_meta"] = {"source": "upstox", "source_label": "Upstox FUT OI", "nse_timestamp": "30-Nov-2026 11:15:00"}
+
+        captured = {}
+
+        def _fake_run_scan(*args, **kwargs):
+            captured["provider"] = kwargs.get("provider")
+            return sample_df
+
+        sync_calls = []
+
+        def _fake_resolve_fno(prov=None, force_refresh=False):
+            sync_calls.append((prov, force_refresh))
+            return ["RELIANCE.NS"], "Upstox API v3 Live (synced 2026-11-30)"
+
+        app_path = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), "app.py")
+        at = AppTest.from_file(app_path, default_timeout=15)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            u_cache = Path(tmpdir) / "fno_universe.json"
+            with (
+                patch.object(universe, "CACHE_FILE", u_cache),
+                patch.object(universe, "get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+                patch.object(scanner, "run_scan", side_effect=_fake_run_scan),
+                patch.object(up_mod.UpstoxProvider, "fetch_fno_universe", return_value=["RELIANCE.NS", "TCS.NS"]) as mock_up_univ,
+                patch.object(up_mod.UpstoxProvider, "fetch_holidays", return_value={date(2026, 12, 25)}) as mock_up_hol,
+            ):
+                at.run()
+                [c for c in at.segmented_control if c.label == "Data Source"][0].set_value("Upstox v3").run()
+                [t for t in at.text_input if t.label == "Upstox Access Token (Daily)"][0].set_value("TOK_UPSTOX").run()
+                [b for b in at.button if "Scan Now" in b.label][0].click().run()
+                [b for b in at.button if "Sync NSE" in b.label][0].click().run()
+
+        self.assertEqual(list(at.exception), [])
+        prov = captured.get("provider")
+        self.assertIsInstance(prov, BrokerMarketAdapter)
+        self.assertIsInstance(prov.primary, up_mod.UpstoxProvider)
+        self.assertEqual(prov.open_fallback.provider_id, "yahoo")
+        self.assertTrue(any("Upstox FUT OI @ 11:15:00" in s.value for s in at.success))
+        self.assertTrue(any("Yahoo fallback for 1 unmapped symbol" in w.value for w in at.warning))
+        self.assertEqual(mock_up_univ.call_count, 1)
+        self.assertEqual(mock_up_hol.call_count, 1)
+        self.assertEqual(list(at.session_state.universe_symbols), ["RELIANCE.NS", "TCS.NS"])
+        self.assertIn("Upstox API v3 Live", at.session_state.universe_source)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

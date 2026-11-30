@@ -242,7 +242,7 @@ class UpstoxMarketStream(BaseMarketStream):
                 return
             self._stop_requested = False
             self._last_error = None
-            keys = sorted(self.key_to_sym.keys())
+            keys = sorted(set(self.key_to_sym.keys()) | set(self._fut_key_to_sym.keys()))
             if not keys:
                 self._last_error = "No mapped NSE_EQ instruments to subscribe."
                 return
@@ -270,14 +270,26 @@ class UpstoxMarketStream(BaseMarketStream):
             self._started = True
         streamer.connect()
 
-    def ensure_instruments(self, key_to_sym: Dict[str, str]) -> None:
-        """Register additional symbol mappings and subscribe new keys if live."""
+    def ensure_instruments(
+        self,
+        key_to_sym: Dict[str, str],
+        fut_key_to_sym: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Register additional equity or futures symbol mappings and subscribe new keys if live."""
         new_keys: List[str] = []
         with self._state_lock:
             for ikey, sym in key_to_sym.items():
-                if ikey not in self.key_to_sym:
+                if ikey not in self.key_to_sym and ikey not in self._fut_key_to_sym:
                     new_keys.append(ikey)
                 self.key_to_sym[ikey] = sym
+            if fut_key_to_sym:
+                for fkey, fsym in fut_key_to_sym.items():
+                    k = str(fkey).strip()
+                    if not k:
+                        continue
+                    if k not in self._fut_key_to_sym and k not in self.key_to_sym:
+                        new_keys.append(k)
+                    self._fut_key_to_sym[k] = fsym.removesuffix(".NS").removesuffix(".BO").strip().upper()
             streamer = self._streamer
             connected = self._connected
 
@@ -360,11 +372,32 @@ class UpstoxMarketStream(BaseMarketStream):
         with self._state_lock:
             self._last_msg_mono = pytime.monotonic()
             for ikey, feed_entry in feeds.items():
-                sym = self.key_to_sym.get(ikey)
-                if sym is None or not isinstance(feed_entry, dict):
+                if not isinstance(feed_entry, dict):
                     continue
-                self._ingest_feed_locked(sym, feed_entry, msg_ts_ms)
-                self._tick_count += 1
+                sym = self.key_to_sym.get(ikey)
+                if sym is not None:
+                    self._ingest_feed_locked(sym, feed_entry, msg_ts_ms)
+                    self._tick_count += 1
+                    continue
+                if ikey in self._fut_key_to_sym:
+                    self._ingest_fut_feed_locked(ikey, feed_entry, msg_ts_ms)
+                    self._tick_count += 1
+
+    def _ingest_fut_feed_locked(
+        self, fut_key: str, feed_entry: Dict[str, Any], msg_ts_ms: Optional[float]
+    ) -> None:
+        market_ff, ltpc = _extract_market_ff(feed_entry)
+        efd = market_ff.get("eFeedDetails") if isinstance(market_ff.get("eFeedDetails"), dict) else {}
+        oi_val = _to_float(market_ff.get("oi"))
+        if oi_val is None:
+            oi_val = _to_float(efd.get("oi"))
+        if oi_val is None:
+            return
+        ltt_ms = _to_float(ltpc.get("ltt"))
+        raw_ts_ms = ltt_ms if (ltt_ms is not None and ltt_ms > 0) else msg_ts_ms
+        tick_sec = int(raw_ts_ms // 1000) if (raw_ts_ms is not None and raw_ts_ms > 0) else None
+        feed_date = datetime.fromtimestamp(tick_sec, IST).date() if tick_sec is not None else None
+        self._apply_fut_oi_tick_locked(fut_key, oi_val, tick_sec=tick_sec, feed_date=feed_date)
 
     def _ingest_feed_locked(
         self, sym: str, feed_entry: Dict[str, Any], msg_ts_ms: Optional[float]
@@ -434,6 +467,7 @@ def get_or_start_upstox_stream(
     access_token: str,
     key_to_sym: Dict[str, str],
     auto_start: bool = True,
+    fut_key_to_sym: Optional[Dict[str, str]] = None,
 ) -> Optional[UpstoxMarketStream]:
     """Return a singleton UpstoxMarketStream for this token, cleanly stopping stale token streams."""
     token = (access_token or "").strip()
@@ -455,7 +489,7 @@ def get_or_start_upstox_stream(
     for stale in stale_streams:
         stale.stop()
 
-    stream.ensure_instruments(key_to_sym)
+    stream.ensure_instruments(key_to_sym, fut_key_to_sym=fut_key_to_sym)
     if auto_start:
         stream.start()
         register_stream_stopper("upstox", stop_upstox_stream)
@@ -466,6 +500,16 @@ def get_or_start_upstox_stream(
         if not has_started:
             unregister_stream_stopper("upstox")
     return stream
+
+
+def get_active_upstox_stream(access_token: str) -> Optional[UpstoxMarketStream]:
+    """Return active UpstoxMarketStream instance for access_token if registered, else None."""
+    token = (access_token or "").strip()
+    if not token:
+        return None
+    fp = _token_fingerprint(token)
+    with _STREAM_LOCK:
+        return _ACTIVE_STREAMS.get(fp)
 
 
 def get_upstox_stream_status(access_token: str) -> Optional[Dict[str, Any]]:

@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Protocol, Set, Tuple
 import numpy as np
 
 ArrayBundle = Dict[str, Optional[np.ndarray]]
+OISnapshot = Dict[str, Any]
 TodaySummary = Tuple[
     float,
     Optional[float],
@@ -21,7 +22,7 @@ TodaySummary = Tuple[
 
 
 class MarketDataProvider(Protocol):
-    """Protocol implemented by market data backends (Yahoo Finance, Upstox, etc.)."""
+    """Protocol implemented by market data adapters (Yahoo Finance, Upstox, 5paisa)."""
 
     provider_id: str
     display_name: str
@@ -54,6 +55,22 @@ class MarketDataProvider(Protocol):
         instead of re-fetching full intraday bars, plus diagnostic metadata.
         Returning None falls back to bar-based fetching via fetch_bars().
         """
+        ...
+
+    def fetch_oi_snapshot(
+        self,
+        symbols: List[str],
+        background_refresh: bool = False,
+    ) -> Optional[OISnapshot]:
+        """Return broker-native F&O OI snapshot for symbols, or None to use Open API fallback."""
+        ...
+
+    def fetch_fno_universe(self, timeout: int = 20) -> Optional[List[str]]:
+        """Optionally return .NS equity F&O underlyings derived from the broker's master."""
+        ...
+
+    def fetch_holidays(self, timeout: int = 6) -> Optional[Set[date]]:
+        """Optionally return NSE trading holidays from the broker API."""
         ...
 
     def get_last_error(self) -> Optional[str]:
