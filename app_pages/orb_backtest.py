@@ -8,6 +8,7 @@ and combine them in Portfolio Builder with additive or normalized capital alloca
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+import json
 from pathlib import Path
 import re
 import altair as alt
@@ -18,6 +19,7 @@ from core.holidays import IST, get_holidays, is_market_open, is_wss_active_windo
 from core.orb_backtest import (
     ALLOC_ADDITIVE,
     ALLOC_NORMALIZED,
+    DEFAULT_EXIT_MINUTE,
     MECH_BREAKOUT,
     MECH_RETEST,
     MECH_REVERSAL,
@@ -44,12 +46,14 @@ from core.orb_data import (
 from core.orb_forward import (
     DEFAULT_FORWARD_DIR,
     EVENTS_FILENAME,
+    SIGNALS_FILENAME,
     TRADES_FILENAME,
     clear_forward_logs,
     default_nifty_forward_recipes,
     evaluate_and_record_forward_session,
     import_forward_logs,
     load_forward_events,
+    load_forward_signals,
     load_forward_trades,
     save_forward_config,
 )
@@ -81,10 +85,11 @@ _MECH_LABELS: dict[str, str] = {
 _MECH_TO_LABEL = {v: k for k, v in _MECH_LABELS.items()}
 
 _EXIT_OPTIONS: dict[str, int] = {
+    "03:14 PM (Default)": 15 * 60 + 14,
     "03:15 PM": 15 * 60 + 15,
     "03:20 PM": 15 * 60 + 20,
     "03:25 PM": 15 * 60 + 25,
-    "03:29 PM (Default)": 15 * 60 + 29,
+    "03:29 PM": 15 * 60 + 29,
 }
 
 _SL_MODE_LABELS: dict[str, str] = {
@@ -288,7 +293,7 @@ def _default_video_portfolio(end_date: date) -> list[dict]:
         "is_nifty": True,
         "start_iso": start_iso,
         "end_iso": end_iso,
-        "exit_minute": 15 * 60 + 29,
+        "exit_minute": DEFAULT_EXIT_MINUTE,
         "sl_mode": SL_OPPOSITE_BOUNDARY,
         "fixed_sl_pct": 0.5,
         "cost_bps": 0.0,
@@ -329,7 +334,7 @@ def _init_all_defaults(today_ist: date, default_stock_start: date, stock_options
         "orb_dirs": ["Long", "Short"],
         "orb_sl_mode": "Opposite ORB Boundary (1m Close)",
         "orb_fixed_sl_pct": 0.5,
-        "orb_exit_time": "03:29 PM (Default)",
+        "orb_exit_time": "03:14 PM (Default)",
         "orb_cost_bps_idx": 0.0,
         "orb_cost_bps_stk": 4.0,
         "orb_exclude_dtes": [],
@@ -440,7 +445,7 @@ def _load_recipe_into_lab(recipe: dict, today_ist: date) -> None:
         st.session_state["orb_fixed_sl_pct"] = float(recipe.get("fixed_sl_pct", 0.5))
 
     ex_rev = {v: k for k, v in _EXIT_OPTIONS.items()}
-    st.session_state["orb_exit_time"] = ex_rev.get(int(recipe.get("exit_minute", 15 * 60 + 29)), "03:29 PM (Default)")
+    st.session_state["orb_exit_time"] = ex_rev.get(int(recipe.get("exit_minute", DEFAULT_EXIT_MINUTE)), "03:14 PM (Default)")
     st.session_state[f"orb_cost_bps_{sfx}"] = float(recipe.get("cost_bps", 0.0))
 
     mech_lbl = _MECH_TO_LABEL.get(spec.mechanism, "Breakout")
@@ -1456,7 +1461,7 @@ elif workspace_mode == "Portfolio Builder":
             r_spec: SetupSpec = recipe["spec"]
             r_cfg = OrbConfig(
                 setups=(r_spec.name,),
-                exit_minute=int(recipe.get("exit_minute", 15 * 60 + 29)),
+                exit_minute=int(recipe.get("exit_minute", DEFAULT_EXIT_MINUTE)),
                 sl_mode=recipe.get("sl_mode", SL_OPPOSITE_BOUNDARY),
                 fixed_sl_pct=float(recipe.get("fixed_sl_pct", 0.5)),
                 cost_bps_roundtrip=float(recipe.get("cost_bps", 0.0)),
@@ -1817,7 +1822,7 @@ else:
         tool_l, tool_r = st.columns([2.4, 1.0], vertical_alignment="center")
         with tool_l:
             st.caption(
-                f"Journal files: `{fwd_log_dir / TRADES_FILENAME}` (trades) & `{fwd_log_dir / EVENTS_FILENAME}` (entry/exit events)"
+                f"Journal files: `{fwd_log_dir / TRADES_FILENAME}` (trades), `{fwd_log_dir / EVENTS_FILENAME}` (events), & `{fwd_log_dir / SIGNALS_FILENAME}` (JSON signals)"
             )
         with tool_r:
             with st.container(horizontal=True, horizontal_alignment="right"):
@@ -1864,7 +1869,7 @@ else:
                     with cl_2:
                         if st.button("Clear all", icon=":material/delete_sweep:", key="orb_fwd_clear_all"):
                             clear_forward_logs(log_dir=fwd_log_dir, date_filter=None)
-                            st.session_state["_orb_toast_msg"] = "Cleared all forward-test trade & event CSV logs."
+                            st.session_state["_orb_toast_msg"] = "Cleared all forward-test CSV & JSONL signal logs."
                             st.rerun()
                     st.divider()
                     st.caption("Headless background monitor (keeps logging even if browser closes):")
@@ -1935,9 +1940,10 @@ else:
         )
 
         for ev in res["newly_logged_entries"]:
+            warn_txt = f" [{ev['Warning']}]" if ev.get("Warning") else ""
             st.toast(
-                f"PAPER ENTRY logged: {ev['Strategy']} {ev['Direction']} @ {ev['Price']:.2f} ({ev['Bar_Time']})",
-                icon=":material/login:",
+                f"PAPER ENTRY logged: {ev['Strategy']} {ev['Direction']} @ {ev['Price']:.2f} ({ev['Bar_Time']}){warn_txt}",
+                icon=":material/warning:" if ev.get("Warning") else ":material/login:",
             )
         for ev in res["newly_logged_exits"]:
             st.toast(
@@ -2012,6 +2018,7 @@ else:
                         "Exit_Time",
                         "Exit_Price",
                         "Points",
+                        "Warning",
                         "Detail",
                     ]
                 ]
@@ -2025,6 +2032,7 @@ else:
                     "SL_Level": st.column_config.NumberColumn("SL", format="%.2f"),
                     "Exit_Price": st.column_config.NumberColumn("Exit", format="%.2f"),
                     "Points": st.column_config.NumberColumn("Pts (MTM/Net)", format="%+.2f"),
+                    "Warning": st.column_config.TextColumn("Warning"),
                 },
                 hide_index=True,
                 key="orb_fwd_status_tbl",
@@ -2032,20 +2040,26 @@ else:
 
         trades_df = res["trades_df"]
         events_df = res["events_df"]
+        signals_list = load_forward_signals(fwd_log_dir)
         open_count = int((trades_df["Status"] == "OPEN").sum()) if not trades_df.empty else 0
         closed_df = trades_df[trades_df["Status"] == "CLOSED"].copy() if not trades_df.empty else pd.DataFrame()
 
         with st.container(border=True):
-            dl_l, dl_r = st.columns([2.0, 1.4], vertical_alignment="center")
+            dl_l, dl_r = st.columns([1.8, 1.6], vertical_alignment="center")
             with dl_l:
                 st.subheader("Documented files & analysis")
                 st.caption(
-                    f"**{len(events_df)}** logged events (`ENTRY` / `EXIT`) · **{len(trades_df)}** trades (**{open_count}** open, **{len(closed_df)}** closed)"
+                    f"**{len(events_df)}** logged events (`ENTRY` / `EXIT`) · **{len(signals_list)}** JSON signals · **{len(trades_df)}** trades (**{open_count}** open, **{len(closed_df)}** closed)"
                 )
             with dl_r:
                 with st.container(horizontal=True, horizontal_alignment="right"):
                     t_csv_bytes = trades_df.to_csv(index=False).encode("utf-8") if not trades_df.empty else b""
                     e_csv_bytes = events_df.to_csv(index=False).encode("utf-8") if not events_df.empty else b""
+                    sig_jsonl_bytes = (
+                        ("\n".join(json.dumps(s, ensure_ascii=False) for s in signals_list) + "\n").encode("utf-8")
+                        if signals_list
+                        else b""
+                    )
                     st.download_button(
                         "Trades CSV",
                         icon=":material/download:",
@@ -2065,6 +2079,16 @@ else:
                         disabled=events_df.empty,
                         on_click="ignore",
                         key="orb_fwd_dl_events",
+                    )
+                    st.download_button(
+                        "Signals JSONL",
+                        icon=":material/download:",
+                        data=sig_jsonl_bytes,
+                        file_name=SIGNALS_FILENAME,
+                        mime="application/x-ndjson",
+                        disabled=(not signals_list),
+                        on_click="ignore",
+                        key="orb_fwd_dl_signals",
                     )
 
             if not closed_df.empty:
@@ -2120,6 +2144,7 @@ else:
                             "Net_Points": st.column_config.NumberColumn("Net Pts", format="%.2f"),
                             "Gross_Pct": st.column_config.NumberColumn("Gross %", format="%.4f%%"),
                             "Net_Pct": st.column_config.NumberColumn("Net %", format="%.4f%%"),
+                            "Warning": st.column_config.TextColumn("Warning"),
                         },
                         hide_index=True,
                         key="orb_fwd_events_tbl",
@@ -2160,6 +2185,7 @@ else:
                             "Net_Points": st.column_config.NumberColumn("Net Pts", format="%.2f"),
                             "Gross_Pct": st.column_config.NumberColumn("Gross %", format="%.4f%%"),
                             "Net_Pct": st.column_config.NumberColumn("Net %", format="%.4f%%"),
+                            "Warning": st.column_config.TextColumn("Warning"),
                         },
                         hide_index=True,
                         key="orb_fwd_journal_tbl",

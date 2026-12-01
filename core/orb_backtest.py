@@ -1,10 +1,12 @@
 """
 Vectorized/session-level Opening Range Breakout (ORB) backtest engine for Mode A:
-Evaluates the three 1-minute ORB setups strictly on 1m candle closes with EOD exit at 15:29 IST:
+Evaluates the three 1-minute ORB setups strictly on 1m candle closes with EOD exit at 15:14 IST:
   1. 60m Breakout: OR > 0.5%, first 1m close outside 60m range before 12:00 PM.
-  2. 30m Retest: OR <= 0.5%, initial breakout -> pullback inside range -> 2nd breakout within 60 mins.
+  2. 30m Retest: OR <= 0.5%, initial breakout -> pullback inside range -> 2nd breakout within 60 mins
+     (invalidated if opposite boundary is crossed before pulling back).
   3. 5m Reversal: initial 5m breakout fails and closes on opposite side of 5m range before 12:00 PM.
-Includes holiday-aware NSE weekly/monthly Expiry & DTE calculation (handling the Sep 1, 2025 Thu->Tue switch).
+Includes holiday-aware NSE weekly/monthly Expiry & DTE calculation (handling the Sep 1, 2025 Thu->Tue switch),
+dual-boundary cross invalidation, 50+ pt gap-over next-open slippage handling, and 15:14 EOD priority over SL.
 """
 
 from __future__ import annotations
@@ -44,6 +46,8 @@ ALLOC_NORMALIZED = "normalized"
 
 MARKET_OPEN_MIN = 9 * 60 + 15   # 09:15 (555)
 FIRST_HOUR_OPEN_MAX_MIN = 9 * 60 + 20
+DEFAULT_EXIT_MINUTE = 15 * 60 + 14  # 15:14 (914)
+DEFAULT_GAP_SLIPPAGE_PTS = 50.0
 
 
 @dataclass(frozen=True)
@@ -79,7 +83,7 @@ class OrbConfig:
     retest_max_range_pct: float = 0.5
     cutoff_minute: int = 12 * 60          # 12:00 PM (720)
     retest_window_mins: int = 60
-    exit_minute: int = 15 * 60 + 29       # 15:29 PM (929)
+    exit_minute: int = DEFAULT_EXIT_MINUTE  # 15:14 PM (914)
     sl_mode: str = SL_OPPOSITE_BOUNDARY
     fixed_sl_pct: float = 0.5
     cost_bps_roundtrip: float = 0.0
@@ -88,6 +92,8 @@ class OrbConfig:
     is_index: bool = True
     min_session_bars: int = 180
     setup_specs: Optional[Tuple[SetupSpec, ...]] = None
+    gap_slippage_pts: float = DEFAULT_GAP_SLIPPAGE_PTS
+    invalidate_dual_cross: bool = True
 
 
 def resolve_setup_specs(cfg: OrbConfig) -> Tuple[SetupSpec, ...]:
@@ -236,9 +242,10 @@ def _simulate_exit(
     mins: np.ndarray,
     closes: np.ndarray,
     cfg: OrbConfig,
+    entry_px_override: Optional[float] = None,
 ) -> Tuple[int, float, float, str]:
-    """Simulate 1m-close SL exit or 15:29 EOD exit starting after ent_idx."""
-    entry_px = float(closes[ent_idx])
+    """Simulate 1m-close SL exit or EOD square-off (square-off takes priority on exit_minute bar)."""
+    entry_px = float(closes[ent_idx]) if entry_px_override is None else float(entry_px_override)
     if cfg.sl_mode == SL_RANGE_MIDPOINT:
         sl_lvl = 0.5 * (or_high + or_low)
         strict_cmp = False
@@ -255,7 +262,12 @@ def _simulate_exit(
     if eod_idx <= ent_idx:
         return eod_idx, float(closes[eod_idx]), sl_lvl, "EOD Close"
 
-    post_c = closes[ent_idx + 1 : eod_idx + 1]
+    # At exact exit_minute, Time_Square_Off (EOD Close) has priority over Stop Loss
+    sl_stop = eod_idx if int(mins[eod_idx]) == int(cfg.exit_minute) else (eod_idx + 1)
+    if sl_stop <= ent_idx + 1:
+        return eod_idx, float(closes[eod_idx]), sl_lvl, "EOD Close"
+
+    post_c = closes[ent_idx + 1 : sl_stop]
     if direction > 0:
         hit_mask = (post_c < sl_lvl) if strict_cmp else (post_c <= sl_lvl)
     else:
@@ -275,6 +287,49 @@ def _passes_range_filter(or_pct: float, range_op: str, threshold_pct: float) -> 
     if range_op == RANGE_LTE:
         return or_pct <= threshold_pct
     return True
+
+
+def _find_dual_cross_rel_pos(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    or_high: float,
+    or_low: float,
+    scan_idx: np.ndarray,
+) -> Optional[int]:
+    """Return first position in `scan_idx` where one candle crosses both OR boundaries."""
+    if len(scan_idx) == 0:
+        return None
+    dual_mask = (highs[scan_idx] > or_high) & (lows[scan_idx] < or_low)
+    if not dual_mask.any():
+        return None
+    return int(np.argmax(dual_mask))
+
+
+def _check_gap_slippage_entry(
+    ent_idx: int,
+    direction: int,
+    or_high: float,
+    or_low: float,
+    opens: np.ndarray,
+    closes: np.ndarray,
+    mins: np.ndarray,
+    cfg: OrbConfig,
+) -> Tuple[int, float, str, bool]:
+    """
+    Detect gap-over breakout (bar opened inside [or_low, or_high] and closed >= gap_slippage_pts beyond boundary).
+    Returns `(exec_idx, entry_px, warning_str, waiting_next_open)`.
+    """
+    if cfg.is_index and cfg.gap_slippage_pts > 0.0:
+        bar_open = float(opens[ent_idx])
+        bar_close = float(closes[ent_idx])
+        op_in_range = (or_low <= bar_open <= or_high)
+        overshoot = (bar_close - or_high) if direction > 0 else (or_low - bar_close)
+        if op_in_range and overshoot >= float(cfg.gap_slippage_pts):
+            next_idx = ent_idx + 1
+            if next_idx < len(opens) and int(mins[next_idx]) <= int(cfg.exit_minute):
+                return next_idx, float(opens[next_idx]), "HIGH_SLIPPAGE_WARNING", False
+            return ent_idx, bar_close, "HIGH_SLIPPAGE_WARNING", True
+    return ent_idx, float(closes[ent_idx]), "", False
 
 
 def _eval_setup_spec(
@@ -311,31 +366,43 @@ def _eval_setup_spec(
     if len(scan_idx) == 0:
         return None
 
+    dual_pos = (
+        _find_dual_cross_rel_pos(highs, lows, or_high, or_low, scan_idx)
+        if cfg.invalidate_dual_cross
+        else None
+    )
+
     sub_c = closes[scan_idx]
     bo_mask = (sub_c > or_high) | (sub_c < or_low)
     if not bo_mask.any():
         return None
 
-    if spec.mechanism == MECH_BREAKOUT:
-        ent_idx = int(scan_idx[int(np.argmax(bo_mask))])
-        direction = 1 if closes[ent_idx] > or_high else -1
-        return ent_idx, direction, or_high, or_low, or_pct
-
     first_pos = int(np.argmax(bo_mask))
+    if dual_pos is not None and dual_pos <= first_pos:
+        return None
+
     first_idx = int(scan_idx[first_pos])
     init_dir = 1 if closes[first_idx] > or_high else -1
+
+    if spec.mechanism == MECH_BREAKOUT:
+        return first_idx, init_dir, or_high, or_low, or_pct
 
     if spec.mechanism == MECH_RETEST:
         if len(scan_idx) < 3:
             return None
         deadline_min = int(mins[first_idx]) + int(spec.retest_window_mins)
         reentered = False
-        for idx in scan_idx[first_pos + 1 :]:
+        for rel_pos, idx in enumerate(scan_idx[first_pos + 1 :], start=first_pos + 1):
+            if dual_pos is not None and dual_pos <= rel_pos:
+                return None
             m_val = int(mins[idx])
             if m_val > deadline_min:
                 break
             px = float(closes[idx])
             if not reentered:
+                # Edge Case Invalidation: crossing opposite boundary before pulling back marks setup DEAD
+                if (init_dir > 0 and px < or_low) or (init_dir < 0 and px > or_high):
+                    return None
                 if or_low <= px <= or_high:
                     reentered = True
             else:
@@ -353,7 +420,10 @@ def _eval_setup_spec(
         rev_mask = (rem_c < or_low) if init_dir > 0 else (rem_c > or_high)
         if not rev_mask.any():
             return None
-        ent_idx = int(rem_idx[int(np.argmax(rev_mask))])
+        rev_pos = first_pos + 1 + int(np.argmax(rev_mask))
+        if dual_pos is not None and dual_pos <= rev_pos:
+            return None
+        ent_idx = int(scan_idx[rev_pos])
         return ent_idx, -init_dir, or_high, or_low, or_pct
 
     return None
@@ -376,10 +446,12 @@ def _run_orb_prepared(
             if dir_label not in cfg.allow_directions:
                 continue
 
-            ex_idx, exit_px, sl_lvl, exit_reason = _simulate_exit(
-                ent_idx, direction, or_high, or_low, mins, closes, cfg
+            exec_idx, entry_px, entry_warn, _ = _check_gap_slippage_entry(
+                ent_idx, direction, or_high, or_low, opens, closes, mins, cfg
             )
-            entry_px = float(closes[ent_idx])
+            ex_idx, exit_px, sl_lvl, exit_reason = _simulate_exit(
+                exec_idx, direction, or_high, or_low, mins, closes, cfg, entry_px_override=entry_px
+            )
             gross_pts = float(direction) * (exit_px - entry_px)
             gross_pct = (gross_pts / entry_px) * 100.0 if entry_px > 0 else 0.0
             cost_pts = entry_px * (cfg.cost_bps_roundtrip / 10000.0)
@@ -398,7 +470,7 @@ def _run_orb_prepared(
                     "OR_High": round(or_high, 2),
                     "OR_Low": round(or_low, 2),
                     "OR_Pct": round(or_pct, 3),
-                    "Entry_Time": _fmt_minute(int(mins[ent_idx])),
+                    "Entry_Time": _fmt_minute(int(mins[exec_idx])),
                     "Entry_Price": round(entry_px, 2),
                     "SL_Level": round(sl_lvl, 2),
                     "Exit_Time": _fmt_minute(int(mins[ex_idx])),
@@ -408,6 +480,7 @@ def _run_orb_prepared(
                     "Net_Points": round(net_pts, 2),
                     "Gross_Pct": round(gross_pct, 4),
                     "Net_Pct": round(net_pct, 4),
+                    "Warning": entry_warn,
                 }
             )
     return pd.DataFrame(records)

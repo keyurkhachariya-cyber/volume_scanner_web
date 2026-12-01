@@ -208,21 +208,22 @@ class OrbForwardTest(unittest.TestCase):
 
     def test_retest_and_reversal_substates_plus_eod_parity_with_backtest(self):
         d1 = date(2025, 9, 9)  # 0 DTE Tuesday
-        # 5m OR [24995..25005] -> 1st breakout Long @ 09:22, Reversal Short @ 09:28 -> holds to 15:29 (24950)
-        # 30m OR [24980..25020] (0.16% <= 0.5%) -> 1st breakout Long @ 09:50, pullback @ 10:05, 2nd breakout @ 10:25 -> EOD 15:29
+        # 5m OR [24995..25005] -> 1st breakout Long @ 09:22, Reversal Short @ 09:28 -> holds or SL before 15:14
+        # 30m OR [24980..25020] (0.16% <= 0.5%) -> 1st breakout Long @ 09:50, pullback @ 10:05, 2nd breakout @ 10:25 -> EOD 15:14
         bars = _build_session_bars(
             d1,
             {
                 (9, 15): (25000.0, 25005.0, 24995.0, 25000.0),
-                (9, 22): (25003.0, 25015.0, 24980.0, 25012.0),  # 5m init Long & sets 30m low=24980
+                (9, 22): (25003.0, 25015.0, 25001.0, 25012.0),  # 5m init Long (stays clear of lower OR boundary)
                 (9, 28): (24996.0, 24997.0, 24985.0, 24988.0),  # 5m Reversal SHORT @ 24988
+                (9, 35): (25000.0, 25004.0, 24980.0, 25000.0),  # sets 30m low=24980 without breaching 5m SHORT SL (25005)
                 (9, 40): (25010.0, 25020.0, 25000.0, 25010.0),  # 30m high = 25020 (0.16%)
                 (9, 50): (25015.0, 25035.0, 25010.0, 25030.0),  # 30m 1st breakout Long @ 09:50
                 **{(m // 60, m % 60): (25025.0, 25032.0, 25022.0, 25028.0) for m in range(9 * 60 + 51, 10 * 60 + 5)},
                 (10, 5): (25012.0, 25015.0, 24995.0, 25000.0),  # pullback inside [24980..25020]
                 **{(m // 60, m % 60): (25010.0, 25018.0, 25005.0, 25012.0) for m in range(10 * 60 + 6, 10 * 60 + 25)},
                 (10, 25): (25015.0, 25045.0, 25010.0, 25040.0), # 30m Retest LONG @ 10:25
-                (15, 29): (24952.0, 24955.0, 24945.0, 24950.0), # EOD close 24950
+                (15, 14): (24952.0, 24955.0, 24945.0, 24950.0), # EOD close 24950 at 15:14
             },
         )
         recipes = ofwd.default_nifty_forward_recipes()
@@ -379,7 +380,7 @@ class OrbForwardTest(unittest.TestCase):
             {
                 (9, 15): (25000.0, 25160.0, 25000.0, 25090.0),
                 (10, 25): (25150.0, 25190.0, 25145.0, 25180.0),
-                (15, 29): (25220.0, 25225.0, 25210.0, 25215.0),
+                (15, 14): (25220.0, 25225.0, 25210.0, 25215.0),
             },
         )
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -400,22 +401,25 @@ class OrbForwardTest(unittest.TestCase):
                 mode_ctrl.set_value("Forward Test (Paper)").run()
                 self.assertEqual(list(at.exception), [])
 
-                # Entry documented immediately to CSV with Status=OPEN
+                # Entry documented immediately to CSV + JSONL signal log with Status=OPEN
                 t_file = Path(tmpdir) / ofwd.TRADES_FILENAME
                 e_file = Path(tmpdir) / ofwd.EVENTS_FILENAME
+                s_file = Path(tmpdir) / ofwd.SIGNALS_FILENAME
                 self.assertTrue(t_file.exists())
                 self.assertTrue(e_file.exists())
+                self.assertTrue(s_file.exists())
                 tdf = pd.read_csv(t_file)
                 self.assertEqual(tdf.iloc[0]["Status"], "OPEN")
                 self.assertEqual(tdf.iloc[0]["Entry_Time"], "10:25")
 
-                # Advance simulated clock to EOD -> Exit logged to file automatically on Check Now
-                at.session_state["_orb_fwd_as_of_override"] = localize_ist(datetime.combine(today_ist, time(15, 31)))
+                # Advance simulated clock past 15:14 EOD -> Exit logged to file automatically on Check Now
+                at.session_state["_orb_fwd_as_of_override"] = localize_ist(datetime.combine(today_ist, time(15, 16)))
                 at.button(key="orb_fwd_check_now").click().run()
                 self.assertEqual(list(at.exception), [])
                 tdf2 = pd.read_csv(t_file)
                 edf2 = pd.read_csv(e_file)
                 self.assertEqual(tdf2.iloc[0]["Status"], "CLOSED")
+                self.assertEqual(tdf2.iloc[0]["Exit_Time"], "15:14")
                 self.assertEqual(tdf2.iloc[0]["Exit_Reason"], "EOD Close")
                 self.assertEqual(list(edf2["Event_Type"]), ["ENTRY", "EXIT"])
 
@@ -558,6 +562,101 @@ class OrbForwardTest(unittest.TestCase):
         self.assertTrue(meta_fb["ws_blocked"])
         self.assertEqual(meta_fb["data_source"], "Upstox v3 Intraday")
         self.assertEqual(len(df_fb), 1)
+
+    def test_orb_kinetic_forward_warnings_dead_states_and_signal_jsonl(self):
+        d1 = date(2025, 9, 9)
+        recipes = ofwd.default_nifty_forward_recipes()
+        self.assertTrue(all(int(r["exit_minute"]) == 15 * 60 + 14 for r in recipes))
+
+        # Construct full session:
+        # - 5m OR [25040..25070]: 09:25 engulfs both boundaries -> DEAD for 5m Reversal
+        # - 30m OR [25000..25090] (0.359% <= 0.50%): 09:50 breaks UP (>25090), 10:00 breaks DOWN (<25000) directly -> DEAD for 30m Retest
+        # - 60m OR [24985..25150] (0.659% > 0.50%): 10:30 opens inside OR (25120) & closes 25205 (+55 pts >= 50) ->
+        #   waits next bar open -> enters at 10:31 open (25210) with HIGH_SLIPPAGE_WARNING ->
+        #   holds until 15:14 where 15:14 bar ALSO breaches SL (<24985) -> exits via EOD Close at 15:14!
+        bars_full = _build_session_bars(
+            d1,
+            {
+                (9, 15): (25050.0, 25070.0, 25040.0, 25060.0),
+                (9, 25): (25055.0, 25085.0, 25000.0, 25082.0),  # engulfs 5m OR + sets 30m low=25000
+                (9, 40): (25070.0, 25090.0, 25050.0, 25060.0),  # 30m OR [25000..25090]
+                (9, 50): (25085.0, 25105.0, 25080.0, 25100.0),  # 30m 1st breakout UP
+                **{(m // 60, m % 60): (25098.0, 25105.0, 25092.0, 25100.0) for m in range(9 * 60 + 51, 10 * 60)},
+                (10, 0): (25010.0, 25012.0, 24985.0, 24990.0),  # 30m opposite-boundary cross -> DEAD; sets 60m low=24985
+                (10, 5): (25020.0, 25060.0, 25015.0, 25050.0),  # pullback inside (ignored)
+                (10, 10): (25100.0, 25150.0, 25080.0, 25090.0), # sets 60m OR [24985..25150] = 0.659% (>0.50%)
+                (10, 20): (25085.0, 25110.0, 25080.0, 25105.0), # 2nd 30m breakout (ignored since DEAD)
+                (10, 30): (25120.0, 25210.0, 25115.0, 25205.0), # 60m gap-over breakout (+55 pts >= 50)
+                (10, 31): (25210.0, 25220.0, 25200.0, 25205.0), # next bar open executes @ 25210
+                (15, 14): (24980.0, 24985.0, 24965.0, 24970.0), # simultaneous SL breach & 15:14 square-off
+            },
+            base_price=25060.0,
+        )
+        bars_upto_1030 = bars_full[bars_full["minute_of_day"] <= (10 * 60 + 30)].copy()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_dir = Path(tmpdir)
+
+            # 1. At 10:31:20 BEFORE 10:31 bar arrives -> 5m & 30m are DEAD, 60m awaits next bar open with Warning
+            r_wait = ofwd.evaluate_and_record_forward_session(
+                recipes,
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2025, 9, 9, 10, 31, 20)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol={od.NIFTY_SYMBOL: (bars_upto_1030, {"data_source": "Mock", "live_ltp": 25205.0})},
+            )
+            by_setup_w = {s["Setup"]: s for s in r_wait["statuses"]}
+            self.assertEqual(by_setup_w["5m Reversal"]["State"], "DEAD")
+            self.assertEqual(by_setup_w["30m Retest"]["State"], "DEAD")
+            self.assertEqual(by_setup_w["60m Breakout"]["State"], "WAITING_SIGNAL")
+            self.assertEqual(by_setup_w["60m Breakout"]["Warning"], "HIGH_SLIPPAGE_WARNING")
+            self.assertIn("awaiting next bar open", by_setup_w["60m Breakout"]["Detail"])
+            self.assertEqual(r_wait["newly_logged_entries"], [])
+            self.assertEqual(ofwd.load_forward_signals(log_dir), [])
+
+            # 2. At 10:31:25 once 10:31 forming bar arrives -> executes on 10:31 open (25210.0) & writes orb_forward_signals.jsonl
+            r_ent = ofwd.evaluate_and_record_forward_session(
+                recipes,
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2025, 9, 9, 10, 31, 25)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol={od.NIFTY_SYMBOL: (bars_full, {"data_source": "Mock WS", "live_ltp": 25215.0})},
+            )
+            self.assertEqual(len(r_ent["newly_logged_entries"]), 1)
+            self.assertEqual(r_ent["newly_logged_entries"][0]["Warning"], "HIGH_SLIPPAGE_WARNING")
+            by_setup_e = {s["Setup"]: s for s in r_ent["statuses"]}
+            self.assertEqual(by_setup_e["60m Breakout"]["State"], "OPEN")
+            self.assertEqual(by_setup_e["60m Breakout"]["Entry_Time"], "10:31")
+            self.assertAlmostEqual(float(by_setup_e["60m Breakout"]["Entry_Price"]), 25210.0)
+            self.assertEqual(by_setup_e["60m Breakout"]["Warning"], "HIGH_SLIPPAGE_WARNING")
+
+            sigs = ofwd.load_forward_signals(log_dir)
+            self.assertEqual(len(sigs), 1)
+            self.assertEqual(sigs[0]["strategyMode"], "ORB_60_MOMENTUM")
+            self.assertEqual(sigs[0]["action"], "BUY")
+            self.assertAlmostEqual(float(sigs[0]["triggerPrice"]), 25210.0)
+            self.assertEqual(sigs[0]["squareOffTime"], "15:14:00")
+            self.assertEqual(sigs[0]["warnings"], ["HIGH_SLIPPAGE_WARNING"])
+
+            # 3. At 15:15:00 -> simultaneous SL & 15:14 bar resolves to EOD Close @ 15:14
+            r_eod = ofwd.evaluate_and_record_forward_session(
+                recipes,
+                target_date=d1,
+                as_of_ist=localize_ist(datetime(2025, 9, 9, 15, 15, 0)),
+                log_dir=log_dir,
+                holidays_set=set(),
+                bars_by_symbol={od.NIFTY_SYMBOL: (bars_full, {"data_source": "Mock WS", "live_ltp": 24970.0})},
+            )
+            self.assertEqual(len(r_eod["newly_logged_exits"]), 1)
+            tdf = ofwd.load_forward_trades(log_dir)
+            self.assertEqual(len(tdf), 1)
+            self.assertEqual(tdf.iloc[0]["Status"], "CLOSED")
+            self.assertEqual(tdf.iloc[0]["Exit_Time"], "15:14")
+            self.assertEqual(tdf.iloc[0]["Exit_Reason"], "EOD Close")
+            self.assertAlmostEqual(float(tdf.iloc[0]["Exit_Price"]), 24970.0)
+            self.assertEqual(tdf.iloc[0]["Warning"], "HIGH_SLIPPAGE_WARNING")
 
 
 if __name__ == "__main__":

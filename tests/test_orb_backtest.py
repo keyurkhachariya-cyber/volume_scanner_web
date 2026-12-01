@@ -71,8 +71,8 @@ class OrbBacktestTest(unittest.TestCase):
         d2 = date(2025, 9, 8)   # 1 DTE Monday
 
         # Session 1:
-        # - 5m range: [19995, 20005]. Breaks above at 09:22 (close=20010), fails & closes below 19995 at 09:28 (close=19990 -> SHORT), EOD exit at 15:29 (19900 -> +90 pts)
-        # - 30m range: still inside [19980, 20020] (0.2% <= 0.5%). First breakout up at 09:50 (20030), pulls back inside at 10:05 (20000), 2nd breakout at 10:25 (20035 -> LONG), hits EOD 15:29? Let's test separate clean session for 60m & 30m!
+        # - 5m range: [19995, 20005]. Breaks above at 09:22 (close=20010), fails & closes below 19995 at 09:28 (close=19990 -> SHORT), EOD exit at 15:14 (19900 -> +90 pts)
+        # - 30m range: still inside [19980, 20020] (0.2% <= 0.5%). First breakout up at 09:50 (20030), pulls back inside at 10:05 (20000), 2nd breakout at 10:25 (20035 -> LONG), hits EOD 15:14? Let's test separate clean session for 60m & 30m!
         s1_ov = {
             (9, 15): (20000.0, 20010.0, 19990.0, 20000.0),
             (9, 22): (20005.0, 20012.0, 20004.0, 20011.0),  # 5m initial breakout LONG (wicks kept inside 60m bounds)
@@ -81,30 +81,30 @@ class OrbBacktestTest(unittest.TestCase):
             (10, 10): (20050.0, 20120.0, 20000.0, 20020.0), # sets 60m OR [19985..20120] = 135/20000 = 0.675% (>0.5%)
             (10, 40): (20110.0, 20135.0, 20105.0, 20130.0), # 60m Breakout LONG @ 20130 -> hits SL (<19985) at 11:20!
             (11, 20): (19990.0, 19992.0, 19970.0, 19975.0), # 60m LONG stops out @ 19975 (<19985)
-            (15, 29): (19950.0, 19955.0, 19945.0, 19950.0), # 5m Reversal EOD exit @ 19950 (+38 pts)
+            (15, 14): (19950.0, 19955.0, 19945.0, 19950.0), # 5m Reversal EOD exit @ 19950 (+38 pts)
         }
         df_s1 = _build_session_bars(d1, s1_ov, base_price=20000.0)
 
         # Session 2 (clean narrow 30m OR <= 0.5%):
-        # 30m OR = [19980, 20020] (0.20%). Breakout up at 09:50 (20030), pulls back at 10:05 (20000), 2nd breakout at 10:25 (20040 -> LONG), exits 15:29 (20140 -> +100 pts).
+        # 30m OR = [19980, 20020] (0.20%). Breakout up at 09:50 (20030), pulls back at 10:05 (20000), 2nd breakout at 10:25 (20040 -> LONG), exits 15:14 (20140 -> +100 pts).
         # Also breaks out AFTER 12:00 for 60m check? Narrow 0.2% skips 60m (>0.5%).
         s2_ov = {
             (9, 15): (20000.0, 20020.0, 19980.0, 20000.0),
             (9, 50): (20010.0, 20035.0, 20005.0, 20030.0),  # 1st breakout @ 09:50 (deadline 10:50)
             (10, 5): (20015.0, 20018.0, 19995.0, 20000.0),   # pullback inside [19980, 20020]
             (10, 25): (20015.0, 20045.0, 20010.0, 20040.0),  # retest entry LONG @ 20040 (within 35m <= 60m)
-            (15, 29): (20135.0, 20145.0, 20130.0, 20140.0),  # EOD exit @ 20140 (+100 pts)
+            (15, 14): (20135.0, 20145.0, 20130.0, 20140.0),  # EOD exit @ 20140 (+100 pts)
         }
         df_s2 = _build_session_bars(d2, s2_ov, base_price=20000.0)
 
         # Session 3 (clean 5m Reversal EOD Win):
-        # 5m OR [19995..20005]. Breaks above at 09:22 (20011), reverses below 19995 at 09:28 (19988 -> SHORT), holds until 15:29 (19950 -> +38 pts).
+        # 5m OR [19995..20005]. Breaks above at 09:22 (20011), reverses below 19995 at 09:28 (19988 -> SHORT), holds until 15:14 (19950 -> +38 pts).
         d3 = date(2025, 9, 9)  # 0 DTE Tuesday next week
         s3_ov = {
             (9, 15): (20000.0, 20005.0, 19995.0, 20000.0),
             (9, 22): (20002.0, 20012.0, 20001.0, 20011.0),
             (9, 28): (19995.0, 19996.0, 19985.0, 19988.0),
-            (15, 29): (19952.0, 19955.0, 19945.0, 19950.0),
+            (15, 14): (19952.0, 19955.0, 19945.0, 19950.0),
         }
         df_s3 = _build_session_bars(d3, s3_ov, base_price=20000.0)
 
@@ -122,7 +122,7 @@ class OrbBacktestTest(unittest.TestCase):
         self.assertAlmostEqual(t_bo["Net_Points"], -155.0)
         self.assertNotIn((d2, ob.SETUP_BREAKOUT_60M), by_key)
 
-        # 5m Reversal on d1 stopped out at 09:50 (20030 > 20010), while on d3 held cleanly to 15:29 EOD (+38 pts)
+        # 5m Reversal on d1 stopped out at 09:50 (20030 > 20010), while on d3 held cleanly to 15:14 EOD (+38 pts)
         t_rev_d1 = by_key[(d1, ob.SETUP_REVERSAL_5M)]
         self.assertEqual(t_rev_d1["Direction"], "Short")
         self.assertEqual(t_rev_d1["Entry_Time"], "09:28")
@@ -132,6 +132,7 @@ class OrbBacktestTest(unittest.TestCase):
 
         t_rev_d3 = by_key[(d3, ob.SETUP_REVERSAL_5M)]
         self.assertEqual(t_rev_d3["Direction"], "Short")
+        self.assertEqual(t_rev_d3["Exit_Time"], "15:14")
         self.assertEqual(t_rev_d3["Exit_Reason"], "EOD Close")
         self.assertAlmostEqual(t_rev_d3["Net_Points"], 38.0)
 
@@ -139,7 +140,7 @@ class OrbBacktestTest(unittest.TestCase):
         t_ret = by_key[(d2, ob.SETUP_RETEST_30M)]
         self.assertEqual(t_ret["Direction"], "Long")
         self.assertEqual(t_ret["Entry_Time"], "10:25")
-        self.assertEqual(t_ret["Exit_Time"], "15:29")
+        self.assertEqual(t_ret["Exit_Time"], "15:14")
         self.assertAlmostEqual(t_ret["Net_Points"], 100.0)
         self.assertEqual(summary["overall"]["Trades"], len(trades))
 
@@ -490,6 +491,86 @@ class OrbBacktestTest(unittest.TestCase):
             mode_ctrl.set_value("Portfolio Builder").run()
             at_orb.button(key="orb_port_clear").click().run()
             self.assertEqual(list(at_orb.exception), [])
+
+    def test_orb_kinetic_rules_1514_invalidation_gap_dual_and_sl_priority(self):
+        # 1. Default exit_minute == 15:14 and explicit 15:29 override
+        self.assertEqual(ob.OrbConfig().exit_minute, 15 * 60 + 14)
+
+        d_gap = date(2025, 9, 2)
+        # 60m OR [20000..20120] = 0.60% (>0.50%). 10:30 opens inside OR (20100) and closes +55 pts above (20175) ->
+        # executes on next bar 10:31 open (20180) with HIGH_SLIPPAGE_WARNING; 15:14 bar ALSO closes below SL (19980) -> EOD Close wins!
+        df_gap = _build_session_bars(
+            d_gap,
+            {
+                (9, 15): (20000.0, 20120.0, 20000.0, 20050.0),
+                (10, 30): (20100.0, 20180.0, 20095.0, 20175.0),
+                (10, 31): (20180.0, 20190.0, 20170.0, 20185.0),
+                (15, 14): (19995.0, 20005.0, 19975.0, 19980.0),  # breaches SL=20000 on exact exit_minute!
+                (15, 29): (20240.0, 20250.0, 20230.0, 20245.0),
+            },
+            base_price=20050.0,
+        )
+        t_def, _ = ob.run_orb_backtest(
+            df_gap,
+            config=ob.OrbConfig(setups=(ob.SETUP_BREAKOUT_60M,), cost_bps_roundtrip=0.0),
+            holidays_set=set(),
+        )
+        self.assertEqual(len(t_def), 1)
+        row_g = t_def.iloc[0]
+        self.assertEqual(row_g["Entry_Time"], "10:31")
+        self.assertAlmostEqual(float(row_g["Entry_Price"]), 20180.0)
+        self.assertEqual(row_g["Warning"], "HIGH_SLIPPAGE_WARNING")
+        self.assertEqual(row_g["Exit_Time"], "15:14")
+        self.assertEqual(row_g["Exit_Reason"], "EOD Close")
+        self.assertAlmostEqual(float(row_g["Exit_Price"]), 19980.0)
+
+        # With exit_minute=15:29, 15:14 Stop Loss triggers normally (no Time_Square_Off priority until 15:29)
+        t_29, _ = ob.run_orb_backtest(
+            df_gap,
+            config=ob.OrbConfig(setups=(ob.SETUP_BREAKOUT_60M,), exit_minute=15 * 60 + 29, cost_bps_roundtrip=0.0),
+            holidays_set=set(),
+        )
+        self.assertEqual(t_29.iloc[0]["Exit_Time"], "15:14")
+        self.assertEqual(t_29.iloc[0]["Exit_Reason"], "Stop Loss")
+
+        # 2. Mode B (30m Retest) opposite-boundary invalidation before pullback -> DEAD (0 trades)
+        d_inv = date(2025, 9, 8)
+        df_inv = _build_session_bars(
+            d_inv,
+            {
+                (9, 15): (20020.0, 20040.0, 20000.0, 20020.0),  # 30m OR [20000..20040] = 0.20% <= 0.50%
+                (9, 50): (20030.0, 20060.0, 20028.0, 20055.0),  # 1st breakout UP (> 20040)
+                **{(m // 60, m % 60): (20045.0, 20055.0, 20042.0, 20050.0) for m in range(9 * 60 + 51, 10 * 60)},
+                (10, 0): (20030.0, 20035.0, 19980.0, 19985.0),  # crosses opposite boundary 20000 directly (no dual cross) -> DEAD
+                (10, 10): (20005.0, 20030.0, 20002.0, 20020.0), # pullback inside (ignored since DEAD)
+                (10, 20): (20030.0, 20065.0, 20025.0, 20060.0), # 2nd breakout UP (ignored since DEAD)
+            },
+            base_price=20020.0,
+        )
+        t_inv, _ = ob.run_orb_backtest(
+            df_inv,
+            config=ob.OrbConfig(setups=(ob.SETUP_RETEST_30M,), cost_bps_roundtrip=0.0),
+            holidays_set=set(),
+        )
+        self.assertTrue(t_inv.empty)
+
+        # 3. Dual-boundary single-candle cross before entry invalidates setup -> 0 trades
+        d_dual = date(2025, 9, 9)
+        df_dual = _build_session_bars(
+            d_dual,
+            {
+                (9, 15): (20000.0, 20020.0, 20000.0, 20010.0),  # 5m OR [20000..20020]
+                (9, 25): (20010.0, 20035.0, 19985.0, 20030.0),  # single candle crosses BOTH >20020 and <20000 -> DEAD
+                (9, 32): (20005.0, 20010.0, 19975.0, 19980.0),  # subsequent reversal bar must NOT trade
+            },
+            base_price=20010.0,
+        )
+        t_dual, _ = ob.run_orb_backtest(
+            df_dual,
+            config=ob.OrbConfig(setups=(ob.SETUP_REVERSAL_5M,), cost_bps_roundtrip=0.0),
+            holidays_set=set(),
+        )
+        self.assertTrue(t_dual.empty)
 
 
 if __name__ == "__main__":
