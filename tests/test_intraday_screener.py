@@ -507,6 +507,61 @@ class TestScreenerFeedsAndPaperSimulation(unittest.TestCase):
             self.assertEqual(len(events_2), len(events_1))
             self.assertTrue((tmp_dir / f"watchlist_{target_day.isoformat()}.json").exists())
 
+    def test_nse_archive_and_nextapi_parsers(self):
+        reg_csv = "\n".join(
+            [
+                "ScripCode,Symbol,Nse Exclusive,Status,Series,GSM,Long_Term_Additional_Surveillance_Measure (Long Term ASM),Unsolicited_SMS,Insolvency_Resolution_Process(IRP),Short_Term_Additional_Surveillance_Measure (Short Term ASM)",
+                "NA,RELIANCE,N,A,EQ,100,100,100,100,100",
+                "NA,AGIIL,N,A,EQ,100,100,100,100,1",
+                "NA,BLISSGVS,N,A,EQ,100,4,100,100,100",
+                "NA,BLUECHIP,N,A,BE,2,100,100,100,100",
+            ]
+        )
+        surv = isf._parse_reg_ind_surveillance_csv(reg_csv)
+        self.assertEqual(surv["st_asm"], {"AGIIL"})
+        self.assertEqual(surv["lt_asm"], {"BLISSGVS"})
+        self.assertEqual(surv["gsm"], {"BLUECHIP"})
+        self.assertNotIn("RELIANCE", surv["st_asm"] | surv["lt_asm"] | surv["gsm"])
+
+        sec_csv = "\n".join(
+            [
+                "Symbol,Series,Security Name,Band,Remarks",
+                "RELIANCE,EQ,RELIANCE INDUSTRIES LIMITED,No Band,-",
+                "SMALLCAP,EQ,SMALL CAP LTD,5,-",
+            ]
+        )
+        bands = isf._parse_sec_list_bands(sec_csv)
+        self.assertEqual(bands["RELIANCE"]["series"], "EQ")
+        self.assertIsNone(bands["RELIANCE"]["static_band_pct"])
+        self.assertEqual(bands["SMALLCAP"]["static_band_pct"], 5.0)
+
+        sector_csv = "\n".join(
+            [
+                "Company Name,Industry,Symbol,Series,ISIN Code",
+                "HDFC Bank Ltd.,Financial Services,HDFCBANK,EQ,INE040A01034",
+            ]
+        )
+        self.assertEqual(isf._parse_sector_csv(sector_csv, sector_label="BANKING"), {"HDFCBANK": "BANKING"})
+        self.assertEqual(isf._parse_sector_csv(sector_csv, sector_label=None), {"HDFCBANK": "FINANCIAL SERVICES"})
+
+        nextapi_payload = {
+            "equityResponse": [
+                {
+                    "orderBook": {"buyPrice1": 1369.0, "sellPrice1": 1369.5},
+                    "metaData": {"series": "EQ"},
+                    "priceInfo": {"priceBand": "1245.10-1521.70", "ppriceBand": "No Band"},
+                }
+            ]
+        }
+        q_parsed = isf._parse_nextapi_quote_entry(nextapi_payload)
+        self.assertIsNotNone(q_parsed)
+        self.assertAlmostEqual(q_parsed["best_bid"], 1369.0)
+        self.assertAlmostEqual(q_parsed["best_ask"], 1369.5)
+        self.assertAlmostEqual(q_parsed["lower_circuit"], 1245.10)
+        self.assertAlmostEqual(q_parsed["upper_circuit"], 1521.70)
+        self.assertIsNone(q_parsed["static_band_pct"])
+        self.assertEqual(q_parsed["series"], "EQ")
+
 
 class TestIntradayScreenerUI(unittest.TestCase):
     def test_streamlit_page_smoke_and_run(self):

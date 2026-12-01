@@ -63,7 +63,6 @@ _NSE_BACKOFF_SEC = 120.0
 _SECTOR_INDEX_MAP: Tuple[Tuple[str, str], ...] = (
     ("NIFTY BANK", "BANKING"),
     ("NIFTY PSU BANK", "BANKING"),
-    ("NIFTY PRIVATE BANK", "BANKING"),
     ("NIFTY FIN SERVICE", "FINANCIAL SERVICES"),
     ("NIFTY IT", "IT"),
     ("NIFTY AUTO", "AUTO"),
@@ -79,6 +78,43 @@ _SECTOR_INDEX_MAP: Tuple[Tuple[str, str], ...] = (
     ("NIFTY CONSUMER DURABLES", "CONSUMER DURABLES"),
     ("NIFTY COMMODITIES", "COMMODITIES"),
 )
+
+_SECTOR_CSV_SLUGS: Tuple[Tuple[str, str], ...] = (
+    ("ind_niftybanklist.csv", "BANKING"),
+    ("ind_niftypsubanklist.csv", "BANKING"),
+    ("ind_niftyfinancelist.csv", "FINANCIAL SERVICES"),
+    ("ind_niftyitlist.csv", "IT"),
+    ("ind_niftyautolist.csv", "AUTO"),
+    ("ind_niftypharmalist.csv", "PHARMA"),
+    ("ind_niftyhealthcarelist.csv", "HEALTHCARE"),
+    ("ind_niftymetallist.csv", "METALS"),
+    ("ind_niftyfmcglist.csv", "FMCG"),
+    ("ind_niftyenergylist.csv", "ENERGY"),
+    ("ind_niftyoilgaslist.csv", "OIL & GAS"),
+    ("ind_niftyrealtylist.csv", "REALTY"),
+    ("ind_niftymedialist.csv", "MEDIA"),
+    ("ind_niftyinfralist.csv", "INFRASTRUCTURE"),
+    ("ind_niftyconsumerdurableslist.csv", "CONSUMER DURABLES"),
+    ("ind_niftycommoditieslist.csv", "COMMODITIES"),
+)
+
+_NIFTY500_INDUSTRY_MAP: Dict[str, str] = {
+    "FINANCIAL SERVICES": "FINANCIAL SERVICES",
+    "INFORMATION TECHNOLOGY": "IT",
+    "AUTOMOBILE AND AUTO COMPONENTS": "AUTO",
+    "HEALTHCARE": "HEALTHCARE",
+    "METALS & MINING": "METALS",
+    "FAST MOVING CONSUMER GOODS": "FMCG",
+    "POWER": "ENERGY",
+    "OIL GAS & CONSUMABLE FUELS": "OIL & GAS",
+    "REALTY": "REALTY",
+    "MEDIA ENTERTAINMENT & PUBLICATION": "MEDIA",
+    "CONSUMER DURABLES": "CONSUMER DURABLES",
+    "CAPITAL GOODS": "INFRASTRUCTURE",
+    "CONSTRUCTION": "INFRASTRUCTURE",
+    "CONSTRUCTION MATERIALS": "COMMODITIES",
+    "CHEMICALS": "COMMODITIES",
+}
 
 _ORDER_REG_KEYWORDS = (
     "order",
@@ -267,13 +303,30 @@ def fetch_nse_all_indices() -> Tuple[Dict[str, Dict[str, Any]], Optional[str]]:
         return {}, f"NSE allIndices unavailable ({exc})"
 
 
+def _parse_sector_csv(text: str, sector_label: Optional[str] = None) -> Dict[str, str]:
+    """Parse NSE Archives index constituent CSV into {TICKER: SECTOR}."""
+    mapped: Dict[str, str] = {}
+    reader = csv.DictReader(io.StringIO(text))
+    for row in reader:
+        sym = str(row.get("Symbol") or row.get("SYMBOL") or "").strip().upper()
+        if not sym:
+            continue
+        if sector_label:
+            mapped[sym] = sector_label
+        else:
+            ind = str(row.get("Industry") or "").strip().upper()
+            if ind:
+                mapped[sym] = _NIFTY500_INDUSTRY_MAP.get(ind, ind)
+    return mapped
+
+
 def fetch_nse_sector_map(
     today: Optional[date] = None,
     all_indices: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, str], Dict[str, float], List[str]]:
     """
-    Build {TICKER: sector_name} and {sector_name: index_chg_pct} from NSE sectoral index endpoints.
-    Cached once per day for sector membership; index % changes stay live.
+    Build {TICKER: sector_name} from official NSE Archives index CSVs and
+    {sector_name: index_chg_pct} from live NSE allIndices.
     """
     ref_day = today or datetime.now(IST).date()
     warnings: List[str] = []
@@ -283,7 +336,7 @@ def fetch_nse_sector_map(
         for idx_name, sector_label in _SECTOR_INDEX_MAP:
             entry = all_indices.get(idx_name)
             if isinstance(entry, dict):
-                pct = _safe_float(entry.get("percentChange") or entry.get("pChange"))
+                pct = _safe_float(entry.get("percentChange") or entry.get("pChange") or entry.get("percChange"))
                 if pct is not None and sector_label not in sector_chg:
                     sector_chg[sector_label] = pct
 
@@ -292,33 +345,71 @@ def fetch_nse_sector_map(
         return cached_map, sector_chg, warnings
 
     sector_map: Dict[str, str] = {}
-    for idx_name, sector_label in _SECTOR_INDEX_MAP[:10]:
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"}
+
+    def _fetch_csv(slug: str, label: Optional[str]) -> Tuple[Optional[str], Dict[str, str], Optional[str]]:
+        url = f"https://nsearchives.nseindia.com/content/indices/{slug}"
         try:
-            url = f"https://www.nseindia.com/api/equity-stockIndices?index={_url_quote(idx_name)}"
-            payload = _fetch_nse_endpoint(
-                url,
-                referer="https://www.nseindia.com/market-data/live-equity-market",
-                timeout=6,
-            )
-            for row in (payload or {}).get("data") or []:
-                if not isinstance(row, dict):
-                    continue
-                sym = str(row.get("symbol") or "").strip().upper()
-                if sym and sym != idx_name and sym not in sector_map:
-                    sector_map[sym] = sector_label
+            resp = requests.get(url, headers=headers, timeout=8)
+            resp.raise_for_status()
+            return label, _parse_sector_csv(resp.text, sector_label=label), None
         except Exception as exc:
-            warnings.append(f"{idx_name}: {exc}")
-            break
+            return label, {}, f"{slug}: {exc}"
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(_fetch_csv, slug, label) for slug, label in _SECTOR_CSV_SLUGS]
+        f_n500 = pool.submit(_fetch_csv, "ind_nifty500list.csv", None)
+        for fut in futs:
+            _, parsed, err = fut.result()
+            if parsed:
+                for sym, sec in parsed.items():
+                    sector_map.setdefault(sym, sec)
+            elif err:
+                warnings.append(err)
+        _, n500_parsed, err_500 = f_n500.result()
+        if n500_parsed:
+            for sym, sec in n500_parsed.items():
+                sector_map.setdefault(sym, sec)
+        elif err_500:
+            warnings.append(err_500)
 
     if sector_map:
         _write_daily_json_cache("nse_sector_map", ref_day, sector_map)
+        warnings = []  # Clear partial notices when sector map populated cleanly
     return sector_map, sector_chg, warnings
+
+
+def _parse_reg_ind_surveillance_csv(text: str) -> Dict[str, Set[str]]:
+    """
+    Parse NSE `REG_INDDDMMYY.csv` surveillance indicators.
+    In NSE's REG_IND schema, '100' (or blank/'NA'/'-') means clean; stage codes ('0','1','2',...) indicate active measures.
+    """
+    st_asm: Set[str] = set()
+    lt_asm: Set[str] = set()
+    gsm: Set[str] = set()
+    clean_tokens = {"", "100", "NA", "-", "NONE"}
+
+    reader = csv.DictReader(io.StringIO(text))
+    for row in reader:
+        sym = str(row.get("Symbol") or row.get("SYMBOL") or "").strip().upper()
+        if not sym:
+            continue
+        gsm_val = str(row.get("GSM") or "").strip().upper()
+        lt_val = str(row.get("Long_Term_Additional_Surveillance_Measure (Long Term ASM)") or "").strip().upper()
+        st_val = str(row.get("Short_Term_Additional_Surveillance_Measure (Short Term ASM)") or "").strip().upper()
+        if gsm_val not in clean_tokens:
+            gsm.add(sym)
+        if lt_val not in clean_tokens:
+            lt_asm.add(sym)
+        if st_val not in clean_tokens:
+            st_asm.add(sym)
+    return {"st_asm": st_asm, "lt_asm": lt_asm, "gsm": gsm}
 
 
 def fetch_nse_surveillance_blacklist(today: Optional[date] = None) -> Tuple[Dict[str, Set[str]], Optional[str]]:
     """
-    Fetch ASM / GSM surveillance sets from NSE public endpoints (cached daily).
-    Returns ({'st_asm': set, 'lt_asm': set, 'gsm': set}, warning).
+    Fetch official ASM / GSM surveillance sets from NSE Archives `REG_IND{DDMMYY}.csv` (cached daily).
+    Steps back up to 7 days if today's EOD surveillance file has not yet been published.
     """
     ref_day = today or datetime.now(IST).date()
     cached = _read_daily_json_cache("nse_surveillance", ref_day)
@@ -329,54 +420,69 @@ def fetch_nse_surveillance_blacklist(today: Optional[date] = None) -> Tuple[Dict
             "gsm": set(cached.get("gsm") or []),
         }, None
 
-    st_asm: Set[str] = set()
-    lt_asm: Set[str] = set()
-    gsm: Set[str] = set()
-    errors: List[str] = []
-
-    endpoints = (
-        ("asm", "https://www.nseindia.com/api/report-asm"),
-        ("gsm", "https://www.nseindia.com/api/report-gsm"),
-    )
-    for kind, url in endpoints:
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"}
+    last_err: Optional[str] = None
+    for offset in range(7):
+        probe_day = ref_day - timedelta(days=offset)
+        if probe_day.weekday() >= 5:
+            continue
+        stamp = probe_day.strftime("%d%m%y")
+        url = f"https://nsearchives.nseindia.com/content/cm/REG_IND{stamp}.csv"
         try:
-            payload = _fetch_nse_endpoint(
-                url,
-                referer="https://www.nseindia.com/regulations/listing-compliance/nse-market-surveillance",
-                timeout=6,
+            resp = requests.get(url, headers=headers, timeout=8)
+            if resp.status_code == 404:
+                last_err = f"REG_IND{stamp}.csv not published yet (404)"
+                continue
+            resp.raise_for_status()
+            parsed = _parse_reg_ind_surveillance_csv(resp.text)
+            _write_daily_json_cache(
+                "nse_surveillance",
+                ref_day,
+                {
+                    "st_asm": sorted(parsed["st_asm"]),
+                    "lt_asm": sorted(parsed["lt_asm"]),
+                    "gsm": sorted(parsed["gsm"]),
+                },
             )
-            rows: List[Any] = []
-            if isinstance(payload, dict):
-                for val in payload.values():
-                    if isinstance(val, list):
-                        rows.extend(val)
-            elif isinstance(payload, list):
-                rows = payload
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                sym = str(row.get("symbol") or row.get("sm_symbol") or "").strip().upper()
-                if not sym:
-                    continue
-                if kind == "gsm":
-                    gsm.add(sym)
-                else:
-                    stage = str(row.get("stage") or row.get("asm_stage") or row.get("type") or "").upper()
-                    if "SHORT" in stage or "ST" in stage:
-                        st_asm.add(sym)
-                    else:
-                        lt_asm.add(sym)
+            return parsed, None
         except Exception as exc:
-            errors.append(f"{kind.upper()}: {exc}")
+            last_err = f"NSE surveillance REG_IND unavailable ({exc})"
 
-    if st_asm or lt_asm or gsm:
-        _write_daily_json_cache(
-            "nse_surveillance",
-            ref_day,
-            {"st_asm": sorted(st_asm), "lt_asm": sorted(lt_asm), "gsm": sorted(gsm)},
-        )
-    warning = "; ".join(errors) if errors and not (st_asm or lt_asm or gsm) else None
-    return {"st_asm": st_asm, "lt_asm": lt_asm, "gsm": gsm}, warning
+    return {"st_asm": set(), "lt_asm": set(), "gsm": set()}, last_err
+
+
+def _parse_sec_list_bands(text: str) -> Dict[str, Dict[str, Any]]:
+    """Parse NSE `sec_list.csv` into {TICKER: {'series': str, 'static_band_pct': Optional[float]}}."""
+    out: Dict[str, Dict[str, Any]] = {}
+    reader = csv.DictReader(io.StringIO(text))
+    for row in reader:
+        sym = str(row.get("Symbol") or row.get("SYMBOL") or "").strip().upper()
+        if not sym:
+            continue
+        ser = str(row.get("Series") or row.get("SERIES") or "").strip().upper()
+        band_val = _safe_float(row.get("Band"))
+        out[sym] = {"series": ser, "static_band_pct": band_val}
+    return out
+
+
+def fetch_nse_sec_list_bands(today: Optional[date] = None) -> Tuple[Dict[str, Dict[str, Any]], Optional[str]]:
+    """Fetch official NSE `sec_list.csv` static price bands & series (cached daily)."""
+    ref_day = today or datetime.now(IST).date()
+    cached = _read_daily_json_cache("nse_sec_list", ref_day)
+    if isinstance(cached, dict) and cached:
+        return cached, None
+
+    url = "https://nsearchives.nseindia.com/content/equities/sec_list.csv"
+    try:
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"}, timeout=10)
+        resp.raise_for_status()
+        parsed = _parse_sec_list_bands(resp.text)
+        if parsed:
+            _write_daily_json_cache("nse_sec_list", ref_day, parsed)
+            return parsed, None
+    except Exception as exc:
+        return {}, f"NSE sec_list.csv unavailable ({exc})"
+    return {}, "NSE sec_list.csv returned empty map"
 
 
 def fetch_nse_corp_actions_ex_date(target_day: Optional[date] = None) -> Tuple[Dict[str, str], Optional[str]]:
@@ -636,8 +742,46 @@ def _fetch_upstox_depth_and_circuits(
     return out
 
 
+def _parse_nextapi_quote_entry(payload: Any) -> Optional[Dict[str, Any]]:
+    """Parse NSE NextApi `GetQuoteApi` payload into L1 depth, circuit bounds, static band, and series."""
+    if not isinstance(payload, dict):
+        return None
+    eq_list = payload.get("equityResponse")
+    if not isinstance(eq_list, list) or not eq_list or not isinstance(eq_list[0], dict):
+        return None
+    entry = eq_list[0]
+    order_book = entry.get("orderBook") if isinstance(entry.get("orderBook"), dict) else {}
+    price_info = entry.get("priceInfo") if isinstance(entry.get("priceInfo"), dict) else {}
+    meta_data = entry.get("metaData") if isinstance(entry.get("metaData"), dict) else {}
+
+    buy1 = _safe_float(order_book.get("buyPrice1"))
+    sell1 = _safe_float(order_book.get("sellPrice1"))
+    best_bid = buy1 if (buy1 is not None and buy1 > 0.0) else None
+    best_ask = sell1 if (sell1 is not None and sell1 > 0.0) else None
+
+    lower_cp: Optional[float] = None
+    upper_cp: Optional[float] = None
+    band_span = str(price_info.get("priceBand") or "").strip()
+    if "-" in band_span:
+        parts = [p.strip() for p in band_span.split("-", 1)]
+        if len(parts) == 2:
+            lower_cp = _safe_float(parts[0])
+            upper_cp = _safe_float(parts[1])
+
+    band_pct = _safe_float(price_info.get("ppriceBand") or price_info.get("pPriceBand"))
+    series = str(meta_data.get("series") or "").strip().upper() or None
+    return {
+        "best_bid": best_bid,
+        "best_ask": best_ask,
+        "upper_circuit": upper_cp,
+        "lower_circuit": lower_cp,
+        "static_band_pct": band_pct,
+        "series": series,
+    }
+
+
 def _fetch_nse_quote_depth_fallback(tickers: List[str], max_calls: int = 12) -> Dict[str, Dict[str, Optional[float]]]:
-    """Fetch L1 bid/ask and price band from NSE equity quote endpoint for top shortlisted tickers."""
+    """Fetch L1 bid/ask and price band from NSE NextApi quote endpoint for top shortlisted tickers."""
     out: Dict[str, Dict[str, Optional[float]]] = {}
     targets = tickers[:max_calls]
     if not targets:
@@ -645,38 +789,16 @@ def _fetch_nse_quote_depth_fallback(tickers: List[str], max_calls: int = 12) -> 
 
     def _one(sym: str) -> Tuple[str, Optional[Dict[str, Optional[float]]]]:
         try:
-            q_url = f"https://www.nseindia.com/api/quote-equity?symbol={_url_quote(sym)}"
+            q_url = (
+                "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+                f"?functionName=getSymbolData&marketType=N&series=EQ&symbol={_url_quote(sym)}"
+            )
             payload = _fetch_nse_endpoint(
                 q_url,
                 referer=f"https://www.nseindia.com/get-quotes/equity?symbol={_url_quote(sym)}",
                 timeout=6,
             )
-            info = (payload or {}).get("info") or {}
-            price_info = (payload or {}).get("priceInfo") or {}
-            metadata = (payload or {}).get("metadata") or {}
-            trade_url = f"https://www.nseindia.com/api/quote-equity?symbol={_url_quote(sym)}&section=trade_info"
-            trade_payload = _fetch_nse_endpoint(
-                trade_url,
-                referer=f"https://www.nseindia.com/get-quotes/equity?symbol={_url_quote(sym)}",
-                timeout=6,
-            )
-            order_book = (trade_payload or {}).get("marketDeptOrderBook") or {}
-            bids = order_book.get("bid") or []
-            asks = order_book.get("ask") or []
-            best_bid = _safe_float(bids[0].get("price")) if bids and isinstance(bids[0], dict) else None
-            best_ask = _safe_float(asks[0].get("price")) if asks and isinstance(asks[0], dict) else None
-            band_raw = str(price_info.get("pPriceBand") or metadata.get("pdSectorInd") or "")
-            band_pct = _safe_float(price_info.get("pPriceBand"))
-            return sym, {
-                "best_bid": best_bid,
-                "best_ask": best_ask,
-                "upper_circuit": _safe_float(price_info.get("upperCP")),
-                "lower_circuit": _safe_float(price_info.get("lowerCP")),
-                "static_band_pct": band_pct,
-                "series": str(metadata.get("series") or info.get("series") or "").strip().upper() or None,  # type: ignore[dict-item]
-                "is_fno": bool(info.get("isFNOSec")) if "isFNOSec" in info else None,  # type: ignore[dict-item]
-                "band_raw": band_raw,  # type: ignore[dict-item]
-            }
+            return sym, _parse_nextapi_quote_entry(payload)
         except Exception:
             return sym, None
 
@@ -1052,9 +1174,10 @@ def collect_live_screener_inputs(
     feed_warnings: List[str] = []
 
     # 1. Parallel NSE metadata & index feeds
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         f_indices = pool.submit(fetch_nse_all_indices)
         f_series = pool.submit(fetch_nse_equity_series_map, target_day)
+        f_seclist = pool.submit(fetch_nse_sec_list_bands, target_day)
         f_surv = pool.submit(fetch_nse_surveillance_blacklist, target_day)
         f_corp = pool.submit(fetch_nse_corp_actions_ex_date, target_day)
         f_ann = pool.submit(fetch_nse_corporate_announcements, now_ist)
@@ -1062,12 +1185,13 @@ def collect_live_screener_inputs(
 
         all_indices, idx_err = f_indices.result()
         series_map, ser_err = f_series.result()
+        sec_list_map, sec_list_err = f_seclist.result()
         surveillance, surv_err = f_surv.result()
         corp_ex_map, corp_err = f_corp.result()
         ann_map, ann_err = f_ann.result()
         preopen_map, pre_err = f_pre.result()
 
-    for w in (idx_err, ser_err, surv_err, corp_err, ann_err, pre_err):
+    for w in (idx_err, ser_err, sec_list_err, surv_err, corp_err, ann_err, pre_err):
         if w:
             feed_warnings.append(w)
 
@@ -1184,8 +1308,18 @@ def collect_live_screener_inputs(
             or cat_type == CATALYST_ORDER_WIN_REGULATORY
         )
 
-        ser = str(q_info.get("series") or hint.get("series") or series_map.get(tkr) or "EQ").upper()
+        sec_entry = sec_list_map.get(tkr, {})
+        ser = str(
+            q_info.get("series")
+            or hint.get("series")
+            or sec_entry.get("series")
+            or series_map.get(tkr)
+            or "EQ"
+        ).upper()
         is_fno = bool(q_info["is_fno"]) if q_info.get("is_fno") is not None else (tkr in fno_set)
+        static_band = _safe_float(q_info.get("static_band_pct"))
+        if static_band is None:
+            static_band = _safe_float(sec_entry.get("static_band_pct"))
         today_to = float(intra_stats["today_turnover_inr"] or hint.get("today_turnover_inr") or 0.0)
 
         candidates.append(
@@ -1199,7 +1333,7 @@ def collect_live_screener_inputs(
                 in_gsm=tkr in surveillance["gsm"],
                 has_unadjusted_corp_action_ex_date=tkr in corp_ex_map,
                 corp_action_note=corp_ex_map.get(tkr, ""),
-                static_band_pct=_safe_float(q_info.get("static_band_pct")),
+                static_band_pct=static_band,
                 upper_circuit_limit=_safe_float(q_info.get("upper_circuit")),
                 lower_circuit_limit=_safe_float(q_info.get("lower_circuit")),
                 adv_20d=float(d_stats["adv_20d"] or 0.0),
