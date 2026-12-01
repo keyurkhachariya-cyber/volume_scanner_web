@@ -142,6 +142,8 @@ def new_symbol_quote_state(feed_date: Optional[date] = None) -> Dict[str, Any]:
         "day_low": None,
         "atp": None,
         "vtt": None,
+        "best_bid": None,
+        "best_ask": None,
         "last_vtt": None,
         "last_ts_sec": None,
         "minute_vols": {},
@@ -265,8 +267,10 @@ class BaseMarketStream:
         vtt: Optional[float],
         explicit_minute_bars: Optional[List[Tuple[int, float]]] = None,
         explicit_minute_ohlc: Optional[List[Tuple[int, float, float, float, float, Optional[float]]]] = None,
+        best_bid: Optional[float] = None,
+        best_ask: Optional[float] = None,
     ) -> None:
-        """Merge one live tick or snapshot into symbol state, tracking 1m volume, 1m OHLC bars, and VWAP."""
+        """Merge one live tick or snapshot into symbol state, tracking 1m volume, 1m OHLC bars, L1 depth, and VWAP."""
         state = self._get_or_reset_state_locked(sym, feed_date)
         if ltp is not None and ltp > 0:
             state["ltp"] = ltp
@@ -278,6 +282,10 @@ class BaseMarketStream:
             state["day_low"] = day_low if state["day_low"] is None else min(state["day_low"], day_low)
         if atp is not None and atp > 0:
             state["atp"] = atp
+        if best_bid is not None and best_bid > 0:
+            state["best_bid"] = float(best_bid)
+        if best_ask is not None and best_ask > 0:
+            state["best_ask"] = float(best_ask)
         if tick_sec is not None:
             prev_ts = state["last_ts_sec"]
             state["last_ts_sec"] = tick_sec if prev_ts is None else max(prev_ts, tick_sec)
@@ -509,6 +517,10 @@ class BaseMarketStream:
                 "day_open": state.get("day_open"),
                 "day_high": state.get("day_high"),
                 "day_low": state.get("day_low"),
+                "atp": state.get("atp"),
+                "vtt": state.get("vtt"),
+                "best_bid": state.get("best_bid"),
+                "best_ask": state.get("best_ask"),
                 "feed_date": state.get("feed_date"),
                 "tick_sec": state.get("last_ts_sec"),
             }

@@ -28,7 +28,7 @@ from urllib.parse import quote as _url_quote
 import numpy as np
 import requests
 
-from core.holidays import get_holidays, get_previous_trading_day
+from core.holidays import get_holidays, get_previous_trading_day, is_market_open, is_wss_active_window
 from core.intraday_screener import (
     CATALYST_EARNINGS_SURPRISE,
     CATALYST_NONE,
@@ -48,7 +48,10 @@ from core.utils import (
     parse_nse_ts,
 )
 from providers.base import ArrayBundle, MarketDataProvider
+from providers.fivepaisa.instruments import resolve_scrip_codes
+from providers.fivepaisa.stream import get_active_fivepaisa_stream, get_or_start_fivepaisa_stream
 from providers.upstox.instruments import resolve_instrument_keys
+from providers.upstox.stream import get_active_upstox_stream, get_or_start_upstox_stream
 from providers.yahoo.provider import YahooProvider
 
 SCREENER_CACHE_DIR = CACHE_DIR / "intraday_screener"
@@ -729,8 +732,10 @@ def _fetch_upstox_depth_and_circuits(
                 depth = entry.get("depth") if isinstance(entry.get("depth"), dict) else {}
                 buys = depth.get("buy") if isinstance(depth.get("buy"), list) else []
                 sells = depth.get("sell") if isinstance(depth.get("sell"), list) else []
-                best_bid = _safe_float(buys[0].get("price")) if buys and isinstance(buys[0], dict) else None
-                best_ask = _safe_float(sells[0].get("price")) if sells and isinstance(sells[0], dict) else None
+                raw_bid = _safe_float(buys[0].get("price")) if buys and isinstance(buys[0], dict) else None
+                raw_ask = _safe_float(sells[0].get("price")) if sells and isinstance(sells[0], dict) else None
+                best_bid = raw_bid if (raw_bid is not None and raw_bid > 0.0) else None
+                best_ask = raw_ask if (raw_ask is not None and raw_ask > 0.0) else None
                 out[ticker] = {
                     "best_bid": best_bid,
                     "best_ask": best_ask,
@@ -1108,14 +1113,25 @@ def _extract_intraday_technicals(
         latest_b = max(buckets_5m.keys())
         bounce_5m_high, pullback_5m_low = buckets_5m[latest_b]
 
-    # Current 15m volume: opening 09:15-09:30 during 09:30-09:45, else latest completed/active 15m bucket
+    # Current 15m volume: opening 09:15-09:30 during 09:30-09:44, else latest COMPLETED 15m bucket
+    # (prevents comparing a 1-minute stub bar at e.g. 10:15 against a full 15-minute 20D baseline)
     elapsed_from_open = max(0, int(t_s[-1]) - open_sec)
     cur_15m_idx = elapsed_from_open // 900
-    # At 09:30-09:34 (primary screener), evaluate the completed 09:15-09:30 opening 15m bar (idx 0)
-    if cutoff_time <= time(9, 44):
+    if cutoff_time <= time(9, 44) or cur_15m_idx == 0:
         target_15m_idx = 0
     else:
-        target_15m_idx = max(0, cur_15m_idx)
+        cur_start = open_sec + cur_15m_idx * 900
+        # Consider the current 15m bucket complete only when it spans a full 15m bar
+        # (~14m for 1m bars, ~10m for 5m bars); otherwise use the prior completed 15m bucket.
+        diffs = np.diff(t_s)
+        pos_diffs = diffs[diffs > 0]
+        step_sec = int(np.min(pos_diffs)) if len(pos_diffs) > 0 else 60
+        min_complete_span = max(600, 900 - step_sec - 60) if step_sec < 300 else 600
+        cur_mask = (t_s >= cur_start) & (t_s < cur_start + 900)
+        cur_span_sec = (int(t_s[cur_mask][-1]) - cur_start) if cur_mask.any() else 0
+        is_complete = cur_span_sec >= min_complete_span
+        target_15m_idx = cur_15m_idx if is_complete else max(0, cur_15m_idx - 1)
+
     b15_start = open_sec + target_15m_idx * 900
     b15_end = b15_start + 900
     b15_mask = (t_s >= b15_start) & (t_s < b15_end)
@@ -1136,6 +1152,145 @@ def _extract_intraday_technicals(
     }
 
 
+def _get_or_start_screener_ws_stream(
+    provider: MarketDataProvider,
+    syms_ns: List[str],
+    auto_start: bool,
+) -> Tuple[Any, Optional[str]]:
+    """Attach to or start the singleton Upstox/5paisa WebSocket stream for `syms_ns`."""
+    prov_id = getattr(provider, "provider_id", "yahoo")
+    if prov_id == "upstox":
+        tok = str(getattr(provider, "access_token", "") or "").strip()
+        if not tok:
+            return None, "Upstox access token is missing for Live WSS."
+        try:
+            _, key_to_sym = resolve_instrument_keys(syms_ns)
+        except Exception as exc:
+            return None, f"Failed resolving Upstox keys for WSS: {exc}"
+        if not key_to_sym:
+            return None, "No Upstox instrument keys mapped for WSS."
+        return get_or_start_upstox_stream(tok, key_to_sym, auto_start=auto_start), None
+
+    if prov_id == "fivepaisa":
+        tok = str(getattr(provider, "access_token", "") or "").strip()
+        cc = str(getattr(provider, "client_code", "") or "").strip()
+        if not tok or not cc:
+            return None, "5paisa access token or client code is missing for Live WSS."
+        try:
+            _, code_to_sym = resolve_scrip_codes(syms_ns)
+        except Exception as exc:
+            return None, f"Failed resolving 5paisa scrip codes for WSS: {exc}"
+        if not code_to_sym:
+            return None, "No 5paisa scrip codes mapped for WSS."
+        return get_or_start_fivepaisa_stream(tok, cc, code_to_sym, auto_start=auto_start), None
+
+    return None, None
+
+
+def _collect_wss_intraday_and_depth(
+    provider: MarketDataProvider,
+    hist_provider: MarketDataProvider,
+    syms_ns: List[str],
+    target_day: date,
+    now_ist: datetime,
+) -> Tuple[Dict[str, ArrayBundle], Dict[str, Dict[str, Optional[float]]], Dict[str, Any], Optional[str]]:
+    """
+    Seed unseeded symbols into the active Upstox/5paisa WS stream (once per connect)
+    and read in-memory 1m OHLCV bundles + live L1 bid/ask quotes.
+    """
+    wss_active_now = is_wss_active_window(now_ist, background_refresh=True)
+    stream, err = _get_or_start_screener_ws_stream(provider, syms_ns, auto_start=wss_active_now)
+    if stream is None:
+        return {}, {}, {"ws_connected": False, "ws_started": False, "mode": "rest"}, err
+
+    if wss_active_now and now_ist.time() >= time(9, 16):
+        unseeded = [s for s in syms_ns if stream.needs_symbol_ohlc_seed(target_day, s)]
+        if unseeded:
+            seed_bundles, seed_failed = provider.fetch_bars([(s, "1d") for s in unseeded], "1m", 8)
+            if seed_failed:
+                fb_seed, _ = hist_provider.fetch_bars([(s, "7d") for s in sorted(seed_failed)], "1m", 6)
+                seed_bundles.update(fb_seed)
+            for s in unseeded:
+                b = seed_bundles.get(s)
+                if b is not None:
+                    stream.seed_symbol_intraday_ohlc(target_day, s, b)
+
+    ws_bundles: Dict[str, ArrayBundle] = {}
+    ws_depth: Dict[str, Dict[str, Optional[float]]] = {}
+    for ns_sym in syms_ns:
+        b = stream.get_minute_ohlc_bundle(ns_sym, target_day)
+        if b is not None:
+            ws_bundles[ns_sym] = b
+        q = stream.get_live_quote(ns_sym)
+        if q and (q.get("best_bid") is not None or q.get("best_ask") is not None):
+            ws_depth[_strip_ns(ns_sym)] = {
+                "best_bid": _safe_float(q.get("best_bid")),
+                "best_ask": _safe_float(q.get("best_ask")),
+            }
+
+    status = dict(stream.get_status())
+    status["mode"] = "wss" if status.get("ws_connected") else "wss_starting"
+    return ws_bundles, ws_depth, status, status.get("error")
+
+
+def fetch_watchlist_intraday_bars(
+    tickers: Sequence[str],
+    target_day: date,
+    provider: Optional[MarketDataProvider] = None,
+    is_replay: bool = False,
+) -> Tuple[Dict[str, ArrayBundle], Dict[str, Any]]:
+    """
+    Lightweight bar fetcher for live auto-refresh monitoring of the 3–5 watchlist picks.
+    Uses active in-memory Upstox/5paisa WSS 1m bundles when connected (0 REST calls per tick),
+    falling back cleanly to REST only for missing symbols or non-WSS providers.
+    """
+    syms_ns = [_to_ns(t) for t in tickers if _strip_ns(t)]
+    if not syms_ns:
+        return {}, {"mode": "idle", "ws_connected": False}
+
+    active_provider = provider if provider is not None else YahooProvider()
+    prov_id = getattr(active_provider, "provider_id", "yahoo")
+    use_ws = bool(getattr(active_provider, "use_live_ws", False))
+    now_ist = datetime.now(IST)
+    hist_provider: MarketDataProvider = YahooProvider() if prov_id in ("upstox", "fivepaisa") else active_provider
+
+    if not is_replay and use_ws and prov_id in ("upstox", "fivepaisa"):
+        ws_bundles, _, ws_status, _ = _collect_wss_intraday_and_depth(
+            provider=active_provider,
+            hist_provider=hist_provider,
+            syms_ns=syms_ns,
+            target_day=target_day,
+            now_ist=now_ist,
+        )
+        missing = [s for s in syms_ns if s not in ws_bundles]
+        if missing:
+            rest_b, failed = active_provider.fetch_bars([(s, "1d") for s in missing], "1m", 4)
+            if failed:
+                fb_b, _ = hist_provider.fetch_bars([(s, "7d") for s in sorted(failed)], "1m", 4)
+                rest_b.update(fb_b)
+            ws_bundles.update(rest_b)
+        return ws_bundles, ws_status
+
+    intra_interval = "1m" if (now_ist.date() - target_day).days <= 6 else "5m"
+    intra_period = "7d" if intra_interval == "1m" else "30d"
+    # Upstox /historical-candle only stores completed prior days; today's replay must query /intraday (start=None)
+    use_hist_dates = prov_id in ("upstox", "fivepaisa") and (target_day < now_ist.date())
+    intra_start = target_day.isoformat() if use_hist_dates else None
+    intra_end = (target_day + timedelta(days=1)).isoformat() if use_hist_dates else None
+
+    bundles, failed = active_provider.fetch_bars(
+        [(s, intra_period) for s in syms_ns],
+        intra_interval,
+        4,
+        intra_start,
+        intra_end,
+    )
+    if failed and prov_id in ("upstox", "fivepaisa"):
+        fb_b, _ = hist_provider.fetch_bars([(s, intra_period) for s in sorted(failed)], intra_interval, 4)
+        bundles.update(fb_b)
+    return bundles, {"mode": "replay" if is_replay else "rest", "ws_connected": False}
+
+
 def collect_live_screener_inputs(
     target_day: Optional[date] = None,
     cutoff_time: Optional[time] = None,
@@ -1145,6 +1300,7 @@ def collect_live_screener_inputs(
     manual_catalysts: Optional[Dict[str, Dict[str, Any]]] = None,
     upstox_access_token: str = "",
     max_candidates: int = 45,
+    is_replay_mode: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Gather all live/replay inputs required by `run_intraday_screener`:
@@ -1164,7 +1320,7 @@ def collect_live_screener_inputs(
             target_day = now_ist.date()
             is_replay = False
     else:
-        is_replay = target_day < now_ist.date()
+        is_replay = bool(is_replay_mode) if is_replay_mode is not None else (target_day < now_ist.date() or cutoff_time is not None)
 
     eff_cutoff = cutoff_time or (time(15, 30) if is_replay else now_ist.time())
     active_provider = provider if provider is not None else YahooProvider()
@@ -1198,19 +1354,61 @@ def collect_live_screener_inputs(
     sector_map, sector_chg_map, sec_warns = fetch_nse_sector_map(target_day, all_indices=all_indices)
     feed_warnings.extend(sec_warns)
 
-    # 2. Candidate ticker selection
+    # 2. Candidate ticker selection + historical daily pre-ranking when replaying past dates
+    fno_syms_all, _ = universe_mod.get_fno_universe(force_refresh=False)
+    fno_set = {_strip_ns(s) for s in fno_syms_all}
     mover_hints: Dict[str, Dict[str, Any]] = {}
+    pre_daily_bundles: Dict[str, ArrayBundle] = {}
+
+    is_past_calendar_day = target_day < now_ist.date()
     if custom_tickers:
         tickers = [_strip_ns(s) for s in custom_tickers if _strip_ns(s)][:max_candidates]
-    elif universe_mode == "NSE F&O Universe":
-        fno_syms, _ = universe_mod.get_fno_universe(force_refresh=False)
-        tickers = [_strip_ns(s) for s in fno_syms[:max_candidates]]
+    elif universe_mode == "NSE F&O Universe" or is_past_calendar_day:
+        # Rank full F&O universe by target_day move & relative daily volume instead of alphabetical A–L slice
+        # or stale today-only NSE live movers when replaying an earlier trading session.
+        pre_daily_bundles, _ = hist_provider.fetch_bars(
+            [(s, "60d") for s in fno_syms_all],
+            "1d",
+            8,
+        )
+        scored_fno: List[Tuple[float, str]] = []
+        day_start_sec = ist_epoch_sec(target_day, time(0, 0))
+        day_end_sec = day_start_sec + 86400
+        for ns_s in fno_syms_all:
+            tkr = _strip_ns(ns_s)
+            b = pre_daily_bundles.get(ns_s)
+            if not b or b.get("ts_sec") is None or b.get("close") is None:
+                continue
+            ts = b["ts_sec"]
+            c = b["close"]
+            v = b.get("volume")
+            prior = (ts < day_start_sec) & np.isfinite(c) & (c > 0)
+            on_day = (ts >= day_start_sec) & (ts < day_end_sec) & np.isfinite(c) & (c > 0)
+            if not prior.any() or not on_day.any():
+                continue
+            prev_c = float(c[prior][-1])
+            day_c = float(c[on_day][-1])
+            pct_abs = abs((day_c - prev_c) / prev_c) * 100.0 if prev_c > 0 else 0.0
+            vol_ratio = 1.0
+            if v is not None:
+                vp = np.nan_to_num(v[prior], nan=0.0)
+                vd = float(np.nan_to_num(v[on_day][-1], nan=0.0))
+                adv = float(np.mean(vp[-20:])) if len(vp) > 0 else 0.0
+                if adv > 0:
+                    vol_ratio = vd / adv
+            scored_fno.append((pct_abs * max(0.5, vol_ratio), tkr))
+        if scored_fno:
+            scored_fno.sort(key=lambda x: (-x[0], x[1]))
+            tickers = [t for _, t in scored_fno[:max_candidates]]
+            if is_past_calendar_day and universe_mode == "NSE Movers & Volume Shockers":
+                feed_warnings.append(
+                    f"Historical date {target_day.isoformat()}: ranked top {len(tickers)} F&O movers/volume shockers for that date (NSE live movers API only covers today)."
+                )
+        else:
+            tickers = [_strip_ns(s) for s in fno_syms_all[:max_candidates]]
     else:
         tickers, mover_hints, mover_warns = fetch_nse_movers_pool(max_symbols=max_candidates)
         feed_warnings.extend(mover_warns)
-
-    fno_syms_all, _ = universe_mod.get_fno_universe(force_refresh=False)
-    fno_set = {_strip_ns(s) for s in fno_syms_all}
 
     # 3. Macro + Nifty 50 + India VIX
     macro = fetch_macro_snapshot(
@@ -1224,15 +1422,33 @@ def collect_live_screener_inputs(
     syms_ns = [_to_ns(t) for t in tickers]
     intra_interval = "1m" if (now_ist.date() - target_day).days <= 6 else "5m"
     intra_period = "7d" if intra_interval == "1m" else "30d"
-    intra_start = target_day.isoformat() if (prov_id in ("upstox", "fivepaisa") and is_replay) else None
-    intra_end = (target_day + timedelta(days=1)).isoformat() if intra_start else None
+    # Upstox /historical-candle only stores completed prior days; today's replay must query /intraday (start=None)
+    use_hist_dates = prov_id in ("upstox", "fivepaisa") and (target_day < now_ist.date())
+    intra_start = target_day.isoformat() if use_hist_dates else None
+    intra_end = (target_day + timedelta(days=1)).isoformat() if use_hist_dates else None
+    use_live_ws = bool(getattr(active_provider, "use_live_ws", False)) and (not is_replay) and prov_id in ("upstox", "fivepaisa")
 
+    ws_status: Dict[str, Any] = {"ws_connected": False, "ws_started": False, "mode": "replay" if is_replay else "rest"}
+    ws_bundles: Dict[str, ArrayBundle] = {}
+    ws_depth_map: Dict[str, Dict[str, Optional[float]]] = {}
+    if use_live_ws:
+        ws_bundles, ws_depth_map, ws_status, ws_err = _collect_wss_intraday_and_depth(
+            provider=active_provider,
+            hist_provider=hist_provider,
+            syms_ns=syms_ns,
+            target_day=target_day,
+            now_ist=now_ist,
+        )
+        if ws_err:
+            feed_warnings.append(ws_err)
+
+    missing_daily_syms = [s for s in syms_ns if s not in pre_daily_bundles]
+    missing_intra_syms = [s for s in syms_ns if s not in ws_bundles]
     with ThreadPoolExecutor(max_workers=3) as pool:
-        f_daily = pool.submit(
-            hist_provider.fetch_bars,
-            [(s, "60d") for s in syms_ns],
-            "1d",
-            8,
+        f_daily = (
+            pool.submit(hist_provider.fetch_bars, [(s, "60d") for s in missing_daily_syms], "1d", 8)
+            if missing_daily_syms
+            else None
         )
         f_15m = pool.submit(
             hist_provider.fetch_bars,
@@ -1240,21 +1456,33 @@ def collect_live_screener_inputs(
             "15m",
             8,
         )
-        f_intra = pool.submit(
-            active_provider.fetch_bars,
-            [(s, intra_period) for s in syms_ns],
-            intra_interval,
-            8,
-            intra_start,
-            intra_end,
+        f_intra = (
+            pool.submit(
+                active_provider.fetch_bars,
+                [(s, intra_period) for s in missing_intra_syms],
+                intra_interval,
+                8,
+                intra_start,
+                intra_end,
+            )
+            if missing_intra_syms
+            else None
         )
-        daily_bundles, _ = f_daily.result()
+        daily_bundles = dict(pre_daily_bundles)
+        if f_daily is not None:
+            fetched_d, _ = f_daily.result()
+            daily_bundles.update(fetched_d)
         bundles_15m, _ = f_15m.result()
-        intra_bundles, intra_failed = f_intra.result()
+        intra_bundles = dict(ws_bundles)
+        intra_failed: Set[str] = set()
+        if f_intra is not None:
+            fetched_intra, intra_failed = f_intra.result()
+            intra_bundles.update(fetched_intra)
 
-    if intra_failed and prov_id in ("upstox", "fivepaisa"):
+    missing_after_broker = sorted(set(intra_failed) | {s for s in missing_intra_syms if s not in intra_bundles})
+    if missing_after_broker and prov_id in ("upstox", "fivepaisa"):
         fb_bundles, _ = hist_provider.fetch_bars(
-            [(s, intra_period) for s in sorted(intra_failed)],
+            [(s, intra_period) for s in missing_after_broker],
             interval=intra_interval,
             max_workers=6,
         )
@@ -1263,12 +1491,21 @@ def collect_live_screener_inputs(
         if prov_err:
             feed_warnings.append(prov_err)
 
-    # 5. L1 Bid-Ask Depth & Circuit Limits (Upstox batch quote if token present, else NSE quote fallback)
+    # 5. L1 Bid-Ask Depth & Circuit Limits (skip live quotes during Historical Replay to prevent lookahead)
     depth_map: Dict[str, Dict[str, Optional[float]]] = {}
-    if (upstox_access_token or "").strip():
-        depth_map = _fetch_upstox_depth_and_circuits(syms_ns, upstox_access_token)
-    if not depth_map and not is_replay:
-        depth_map = _fetch_nse_quote_depth_fallback(tickers, max_calls=12)
+    if not is_replay:
+        if (upstox_access_token or "").strip():
+            depth_map = _fetch_upstox_depth_and_circuits(syms_ns, upstox_access_token)
+        if not depth_map:
+            depth_map = _fetch_nse_quote_depth_fallback(tickers, max_calls=12)
+        # Merge live WSS L1 bid/ask ticks over REST snapshots when present
+        for tkr, ws_q in ws_depth_map.items():
+            merged = dict(depth_map.get(tkr) or {})
+            if ws_q.get("best_bid") is not None:
+                merged["best_bid"] = ws_q["best_bid"]
+            if ws_q.get("best_ask") is not None:
+                merged["best_ask"] = ws_q["best_ask"]
+            depth_map[tkr] = merged
 
     manual_cat_norm = {
         _strip_ns(k): v for k, v in (manual_catalysts or {}).items() if isinstance(v, dict)
@@ -1373,4 +1610,5 @@ def collect_live_screener_inputs(
         "candidates": candidates,
         "intra_bundles": intra_bundles,
         "feed_warnings": feed_warnings,
+        "ws_status": ws_status,
     }

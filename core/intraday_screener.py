@@ -86,6 +86,7 @@ class ScreenerConfig:
     rejected_series: Tuple[str, ...] = ("BE", "BZ", "ST", "XT", "SM")
     min_static_band_non_fno_pct: float = 5.0
     circuit_atr_buffer_mult: float = 0.5
+    skip_narrow_fno_flex_band: bool = True
     min_adv_20d: int = 100_000
     min_turnover_inr: float = 50_000_000.0  # ₹5,00,00,000 (5 Cr)
 
@@ -468,7 +469,22 @@ def evaluate_stage1_regulatory(
     atr = cand.daily_atr_14
     dist_upper: Optional[float] = None
     dist_lower: Optional[float] = None
-    if atr is not None and atr > 0.0 and cand.ltp > 0.0:
+    # Broker quote feeds (e.g. Upstox) sometimes report a narrow ±3% rolling flex operating range
+    # on "No Band" F&O equities instead of the true 10%+ exchange freeze band.
+    is_narrow_fno_flex = False
+    if (
+        cfg.skip_narrow_fno_flex_band
+        and cand.is_fno
+        and cand.static_band_pct is None
+        and cand.upper_circuit_limit is not None
+        and cand.lower_circuit_limit is not None
+        and cand.ltp > 0.0
+    ):
+        band_span_pct = ((cand.upper_circuit_limit - cand.lower_circuit_limit) / cand.ltp) * 100.0
+        if 0.0 < band_span_pct < 9.0:
+            is_narrow_fno_flex = True
+
+    if atr is not None and atr > 0.0 and cand.ltp > 0.0 and not is_narrow_fno_flex:
         min_buffer = cfg.circuit_atr_buffer_mult * atr
         if cand.upper_circuit_limit is not None and cand.upper_circuit_limit > 0.0:
             dist_upper = cand.upper_circuit_limit - cand.ltp

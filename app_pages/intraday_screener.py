@@ -3,8 +3,10 @@ Intraday Stock Screener & Selection Engine (v2 Specification) — Standalone Str
 
 Strictly decoupled from `app_pages/scanner.py` and `app_pages/orb_backtest.py`:
 - Displays IST Session State Machine & Pre-Market Macro / Nifty / India VIX Regime.
+- Supports Yahoo Finance, Upstox v3 (REST + Live WSS), and 5paisa Xstream (REST + Live WSS).
 - Runs Stages 1–5 (Regulatory, Microstructure, Catalysts, Technicals, Ranking & MIS Sizing).
-- Exports the Section 8 JSON Watchlist contract and runs isolated paper monitoring & 15:10 MIS squareoff.
+- Exports the Section 8 JSON Watchlist contract and runs isolated `@st.fragment` paper monitoring
+  with automated 15:10–15:20 MIS squareoff.
 """
 
 from __future__ import annotations
@@ -12,16 +14,14 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from core.holidays import get_holidays, get_previous_trading_day
+from core.holidays import get_holidays, get_previous_trading_day, is_wss_active_window
 from core.intraday_screener import (
-    BIAS_BEARISH,
-    BIAS_BULLISH,
     CATALYST_EARNINGS_SURPRISE,
     CATALYST_NONE,
     CATALYST_ORDER_WIN_REGULATORY,
@@ -33,13 +33,19 @@ from core.intraday_screener import (
 import core.intraday_screener_feeds as screener_feeds
 import core.intraday_screener_paper as screener_paper
 from core.utils import IST
+import providers
 from providers import FivePaisaProvider, MarketDataProvider, UpstoxProvider, YahooProvider
+from providers.common.stream_base import enforce_market_hours_shutdown
 
 # Isolated session state keys (prefixed with `isv2_`)
 st.session_state.setdefault("isv2_result", None)
 st.session_state.setdefault("isv2_feed_meta", None)
 st.session_state.setdefault("isv2_paper_trades", None)
 st.session_state.setdefault("isv2_paper_events", None)
+st.session_state.setdefault("isv2_auto_refresh", False)
+st.session_state.setdefault("isv2_ws_auto_armed_key", None)
+st.session_state.setdefault("isv2_last_ws_ticks", None)
+st.session_state.setdefault("isv2_last_monitor_min", None)
 st.session_state.setdefault(
     "isv2_manual_catalysts_df",
     pd.DataFrame(
@@ -56,18 +62,38 @@ st.session_state.setdefault(
 )
 
 
-def _resolve_selected_provider(source_label: str) -> MarketDataProvider:
+def _resolve_selected_provider(source_label: str, use_live_ws: bool = True) -> MarketDataProvider:
     """Resolve MarketDataProvider read-only from shared session credentials."""
     if source_label == "Upstox v3":
         tok = str(st.session_state.get("upstox_access_token") or "").strip()
         if tok:
-            return UpstoxProvider(access_token=tok, use_live_ws=False)
+            return UpstoxProvider(access_token=tok, use_live_ws=bool(use_live_ws))
     elif source_label == "5paisa Xstream":
         tok = str(st.session_state.get("fivepaisa_access_token") or "").strip()
         cc = str(st.session_state.get("fivepaisa_client_code") or "").strip()
+        ukey = str(st.session_state.get("_fp_user_key") or "").strip()
         if tok:
-            return FivePaisaProvider(access_token=tok, client_code=cc, use_live_ws=False)
+            return FivePaisaProvider(
+                access_token=tok,
+                client_code=cc,
+                user_key=ukey,
+                use_live_ws=bool(use_live_ws),
+            )
     return YahooProvider()
+
+
+def _get_active_ws_status(source_label: str, use_live_ws: bool) -> Optional[Dict[str, Any]]:
+    """Inspect active singleton WebSocket stream status without triggering network I/O."""
+    if not use_live_ws:
+        return None
+    if source_label == "Upstox v3":
+        tok = str(st.session_state.get("upstox_access_token") or "").strip()
+        return providers.get_upstox_stream_status(tok) if tok else None
+    if source_label == "5paisa Xstream":
+        tok = str(st.session_state.get("fivepaisa_access_token") or "").strip()
+        cc = str(st.session_state.get("fivepaisa_client_code") or "").strip()
+        return providers.get_fivepaisa_stream_status(tok, cc) if tok else None
+    return None
 
 
 def _parse_manual_catalysts(df: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
@@ -103,6 +129,9 @@ def _style_audit_status(val: Any) -> str:
 now_ist = datetime.now(IST)
 holidays_set = get_holidays()
 session_info = resolve_session_state(now_ist=now_ist, holidays_set=holidays_set)
+wss_window_now = is_wss_active_window(now_ist, background_refresh=True)
+if not wss_window_now:
+    enforce_market_hours_shutdown()
 
 st.title(":material/radar: Intraday Stock Screener & Selection Engine (v2)")
 st.caption(
@@ -120,10 +149,45 @@ with st.sidebar:
         key="isv2_data_source",
     ) or "Yahoo Finance"
 
-    if data_source == "Upstox v3" and not st.session_state.get("upstox_access_token"):
-        st.warning("No Upstox token found in session — falling back to Yahoo Finance unless logged in on the main page.")
-    if data_source == "5paisa Xstream" and not st.session_state.get("fivepaisa_access_token"):
-        st.warning("No 5paisa token found in session — falling back to Yahoo Finance unless logged in on the main page.")
+    use_live_ws = False
+    if data_source in ("Upstox v3", "5paisa Xstream"):
+        use_live_ws = st.checkbox(
+            "Stream Live WSS",
+            value=True,
+            key="isv2_use_live_ws",
+            help="Stream real-time ticks via Upstox MarketDataStreamerV3 or 5paisa MarketFeedV3 (09:05–15:35 IST).",
+        )
+        if data_source == "Upstox v3":
+            if not st.session_state.get("upstox_access_token"):
+                tok_in = st.text_input(
+                    "Upstox Access Token (Daily)",
+                    value="",
+                    type="password",
+                    key="isv2_upstox_tok_input",
+                ).strip()
+                if tok_in:
+                    st.session_state.upstox_access_token = tok_in
+            if not st.session_state.get("upstox_access_token"):
+                st.warning("No Upstox token found — enter token above or log in on the main page (falling back to Yahoo).")
+        elif data_source == "5paisa Xstream":
+            if not st.session_state.get("fivepaisa_access_token"):
+                fp_tok_in = st.text_input(
+                    "5paisa JWT Access Token",
+                    value="",
+                    type="password",
+                    key="isv2_fp_tok_input",
+                ).strip()
+                fp_cc_in = st.text_input(
+                    "5paisa Client Code",
+                    value=str(st.session_state.get("fivepaisa_client_code") or ""),
+                    key="isv2_fp_cc_input",
+                ).strip()
+                if fp_tok_in:
+                    st.session_state.fivepaisa_access_token = fp_tok_in
+                if fp_cc_in:
+                    st.session_state.fivepaisa_client_code = fp_cc_in
+            if not st.session_state.get("fivepaisa_access_token"):
+                st.warning("No 5paisa token found — enter token above or log in on the main page (falling back to Yahoo).")
 
     run_mode = st.segmented_control(
         "Session mode",
@@ -132,7 +196,12 @@ with st.sidebar:
         key="isv2_run_mode",
     ) or "Live / Latest Session"
 
-    default_replay_day = get_previous_trading_day(now_ist.date())
+    is_today_session_ready = (
+        now_ist.weekday() < 5
+        and now_ist.date() not in holidays_set
+        and now_ist.time() >= time(9, 35)
+    )
+    default_replay_day = now_ist.date() if is_today_session_ready else get_previous_trading_day(now_ist.date())
     if run_mode == "Historical Replay":
         target_day = st.date_input(
             "Replay trading date",
@@ -142,13 +211,68 @@ with st.sidebar:
         )
         cutoff_time = st.time_input(
             "Replay cutoff time (IST)",
-            value=time(10, 15),
+            value=time(9, 35),
             step=timedelta(minutes=5),
             key="isv2_replay_cutoff",
         )
     else:
         target_day = None
         cutoff_time = None
+
+    ws_status_live = _get_active_ws_status(data_source, use_live_ws and run_mode == "Live / Latest Session")
+    ws_connected_now = bool(ws_status_live and ws_status_live.get("ws_connected"))
+
+    # Auto-arm fast live monitoring once when WSS connects during active market hours
+    arm_key = (
+        f"{data_source}:{bool(st.session_state.get('upstox_access_token') or st.session_state.get('fivepaisa_access_token'))}"
+        if (use_live_ws and ws_connected_now and wss_window_now and run_mode == "Live / Latest Session")
+        else None
+    )
+    if arm_key and st.session_state.isv2_ws_auto_armed_key != arm_key:
+        st.session_state.isv2_auto_refresh = True
+        st.session_state.isv2_ws_auto_armed_key = arm_key
+    elif arm_key is None and st.session_state.isv2_ws_auto_armed_key is not None:
+        st.session_state.isv2_ws_auto_armed_key = None
+
+    auto_monitor = st.checkbox(
+        "Auto-refresh paper monitor",
+        key="isv2_auto_refresh",
+        disabled=(run_mode == "Historical Replay"),
+        help="Streams live WSS / REST watchlist bars in an isolated fragment without full-page reruns.",
+    )
+    cadence_options = (
+        [1, 2, 5, 10, 30, 60]
+        if (use_live_ws and data_source in ("Upstox v3", "5paisa Xstream"))
+        else [10, 30, 60]
+    )
+    cadence_labels = {
+        1: "1 second (Live WSS)",
+        2: "2 seconds",
+        5: "5 seconds",
+        10: "10 seconds",
+        30: "30 seconds",
+        60: "1 minute",
+    }
+    monitor_sec = st.selectbox(
+        "Monitor refresh interval",
+        options=cadence_options,
+        index=0,
+        format_func=lambda s: cadence_labels.get(s, f"{s}s"),
+        key="isv2_monitor_sec",
+    )
+
+    if ws_status_live is not None:
+        if ws_status_live.get("ws_connected"):
+            st.caption(
+                f":material/wifi: Live WSS connected · {ws_status_live.get('ticks', 0):,} ticks · "
+                f"{ws_status_live.get('symbols_with_ticks', 0)} symbols"
+            )
+        elif ws_status_live.get("ws_blocked"):
+            st.warning(ws_status_live.get("error") or "WSS blocked — using REST fallback.")
+        elif ws_status_live.get("ws_started"):
+            st.caption(":material/sync: Live WSS connecting…")
+        elif ws_status_live.get("error"):
+            st.caption(f":material/warning: {ws_status_live['error']}")
 
     universe_mode = st.selectbox(
         "Candidate pool",
@@ -221,8 +345,11 @@ with st.container(border=True):
     bar_left, bar_right = st.columns([3, 1], vertical_alignment="center")
     with bar_left:
         freeze_badge = "Trading freeze active" if session_info.trading_freeze else "Execution window open"
+        ws_badge_txt = ""
+        if ws_status_live and ws_status_live.get("ws_connected"):
+            ws_badge_txt = f" · Live WSS ({ws_status_live.get('ticks', 0):,} ticks)"
         st.markdown(
-            f"**IST Session State:** `{session_info.state}` · {freeze_badge} · {session_info.note}"
+            f"**IST Session State:** `{session_info.state}` · {freeze_badge}{ws_badge_txt} · {session_info.note}"
         )
         st.caption(f"Clock: {session_info.as_of_ist}")
     with bar_right:
@@ -235,7 +362,10 @@ with st.container(border=True):
         )
 
 if run_clicked:
-    active_provider = _resolve_selected_provider(data_source)
+    active_provider = _resolve_selected_provider(
+        data_source,
+        use_live_ws=bool(use_live_ws and run_mode == "Live / Latest Session"),
+    )
     custom_list = (
         [x.strip().upper() for x in custom_tickers_raw.split(",") if x.strip()]
         if universe_mode == "Custom Ticker List"
@@ -244,7 +374,7 @@ if run_clicked:
     manual_cats = _parse_manual_catalysts(st.session_state.isv2_manual_catalysts_df)
     up_tok = str(st.session_state.get("upstox_access_token") or "").strip() if data_source == "Upstox v3" else ""
 
-    with st.spinner("Fetching NSE feeds, macro cues, 20D ATR/ADV baselines, and intraday bars..."):
+    with st.spinner("Fetching NSE feeds, macro cues, 20D ATR/ADV baselines, and intraday/WSS bars..."):
         bundle_inputs = screener_feeds.collect_live_screener_inputs(
             target_day=target_day,
             cutoff_time=cutoff_time,
@@ -254,6 +384,7 @@ if run_clicked:
             manual_catalysts=manual_cats,
             upstox_access_token=up_tok,
             max_candidates=int(max_candidates),
+            is_replay_mode=(run_mode == "Historical Replay"),
         )
         eval_dt = (
             datetime.combine(bundle_inputs["target_day"], bundle_inputs["cutoff_time"], tzinfo=None)
@@ -281,16 +412,19 @@ if run_clicked:
             "is_replay": bundle_inputs["is_replay"],
             "intra_interval": bundle_inputs["intra_interval"],
             "feed_warnings": bundle_inputs["feed_warnings"],
+            "ws_status": bundle_inputs.get("ws_status") or {},
         }
         st.session_state.isv2_paper_trades = trades_df
         st.session_state.isv2_paper_events = events_df
+        st.session_state.isv2_last_ws_ticks = (bundle_inputs.get("ws_status") or {}).get("ticks")
+        st.session_state.isv2_last_monitor_min = datetime.now(IST).strftime("%H:%M")
 
 res = st.session_state.isv2_result
 meta_info = st.session_state.isv2_feed_meta
 
 if res is None:
     st.info(
-        "Click **Run screener** above to execute Stages 1–5 on live NSE/Yahoo/broker data or switch to **Historical Replay** in the sidebar to back-check any recent trading session."
+        "Click **Run screener** above to execute Stages 1–5 on live NSE/Yahoo/Upstox/5paisa feeds or switch to **Historical Replay** in the sidebar to inspect any recent trading session."
     )
 else:
     payload = res["payload"]
@@ -329,6 +463,11 @@ else:
 
     if regime != REGIME_ACTIVE and sm.get("no_trade_reasons"):
         st.warning(f"**NO_TRADE triggered:** {', '.join(sm['no_trade_reasons'])}")
+    if meta_info and not meta_info.get("is_replay") and session_info.state == "MARKET_CLOSED":
+        st.info(
+            "Market is closed right now — **Live / Latest Session** evaluated end-of-day bars. "
+            "Switch **Session mode** to **Historical Replay** at **09:35 IST** to inspect the morning `PRIMARY_SCREENER` watchlist."
+        )
 
     tab_watch, tab_funnel, tab_paper, tab_macro = st.tabs(
         [
@@ -463,31 +602,116 @@ else:
             st.dataframe(styled, hide_index=True)
 
     with tab_paper:
-        trades_df = st.session_state.isv2_paper_trades
-        if trades_df is None:
-            trades_df = screener_paper.load_paper_trades(screener_paper.DEFAULT_PAPER_DIR)
-        events_df = st.session_state.isv2_paper_events
-        if events_df is None:
-            events_df = screener_paper.load_paper_events(screener_paper.DEFAULT_PAPER_DIR)
+        is_live_run = bool(meta_info and not meta_info.get("is_replay") and run_mode == "Live / Latest Session")
+        monitor_run_every: Optional[int] = (
+            int(monitor_sec)
+            if (auto_monitor and is_live_run and wss_window_now and bool(watchlist))
+            else None
+        )
 
-        p_col1, p_col2, p_col3, p_col4 = st.columns(4)
-        total_net = float(pd.to_numeric(trades_df["Net_PnL_INR"], errors="coerce").fillna(0).sum()) if not trades_df.empty else 0.0
-        open_cnt = int((trades_df["Status"] == "OPEN").sum()) if not trades_df.empty else 0
-        closed_cnt = int((trades_df["Status"] == "CLOSED").sum()) if not trades_df.empty else 0
-        p_col1.metric("Paper net P&L", f"₹{total_net:,.2f}", border=True)
-        p_col2.metric("Open positions", open_cnt, border=True)
-        p_col3.metric("Closed positions", closed_cnt, border=True)
-        with p_col4:
-            if st.button("Clear paper logs", icon=":material/delete:", width="stretch", key="isv2_clear_paper"):
-                screener_paper.clear_paper_logs(screener_paper.DEFAULT_PAPER_DIR)
-                st.session_state.isv2_paper_trades = screener_paper.load_paper_trades(screener_paper.DEFAULT_PAPER_DIR)
-                st.session_state.isv2_paper_events = screener_paper.load_paper_events(screener_paper.DEFAULT_PAPER_DIR)
-                st.rerun()
+        @st.fragment(run_every=monitor_run_every)
+        def _render_live_paper_monitor() -> None:
+            mon_now = datetime.now(IST)
+            mon_tickers = [str(w["ticker"]) for w in (payload.get("watchlist") or []) if w.get("ticker")]
+            is_replay_flag = bool(meta_info.get("is_replay")) if meta_info else False
+            mon_day = (
+                date.fromisoformat(meta_info["target_day"])
+                if meta_info and meta_info.get("target_day")
+                else mon_now.date()
+            )
 
-        st.subheader("Simulated MIS positions (09:35–15:20 IST)")
-        st.dataframe(trades_df, hide_index=True)
-        with st.expander("Paper execution event log", expanded=False):
-            st.dataframe(events_df, hide_index=True)
+            live_ws_stat = _get_active_ws_status(data_source, use_live_ws and not is_replay_flag)
+            cur_ticks = live_ws_stat.get("ticks") if live_ws_stat else None
+            cur_min = mon_now.strftime("%H:%M")
+
+            mon_col1, mon_col2 = st.columns([3, 1], vertical_alignment="center")
+            with mon_col1:
+                if live_ws_stat and live_ws_stat.get("ws_connected"):
+                    st.caption(
+                        f":material/bolt: Live WSS active ({data_source}) · {live_ws_stat.get('ticks', 0):,} ticks · "
+                        f"Last checked {mon_now.strftime('%H:%M:%S IST')}"
+                    )
+                elif monitor_run_every:
+                    st.caption(
+                        f":material/autorenew: Auto-refreshing every {monitor_run_every}s · Last checked {mon_now.strftime('%H:%M:%S IST')}"
+                    )
+                else:
+                    st.caption(f"Paper monitor snapshot as of {meta_info.get('cutoff_time') if meta_info else cur_min} IST")
+            with mon_col2:
+                manual_refresh = st.button(
+                    "Refresh monitor",
+                    icon=":material/refresh:",
+                    width="stretch",
+                    key="isv2_refresh_monitor",
+                )
+
+            should_poll = manual_refresh or (
+                monitor_run_every is not None
+                and bool(mon_tickers)
+                and (
+                    not (live_ws_stat and live_ws_stat.get("ws_connected"))
+                    or cur_ticks != st.session_state.get("isv2_last_ws_ticks")
+                    or cur_min != st.session_state.get("isv2_last_monitor_min")
+                )
+            )
+            if should_poll and mon_tickers:
+                prev_events_df = st.session_state.isv2_paper_events
+                prev_ev_count = len(prev_events_df) if prev_events_df is not None else 0
+                mon_provider = _resolve_selected_provider(
+                    data_source,
+                    use_live_ws=bool(use_live_ws and not is_replay_flag),
+                )
+                mon_bundles, mon_stat = screener_feeds.fetch_watchlist_intraday_bars(
+                    tickers=mon_tickers,
+                    target_day=mon_day,
+                    provider=mon_provider,
+                    is_replay=is_replay_flag,
+                )
+                trades_new, events_new = screener_paper.evaluate_and_record_paper_watchlist(
+                    payload=payload,
+                    intra_bundles=mon_bundles,
+                    target_day=mon_day,
+                    cutoff_time=mon_now.time() if not is_replay_flag else time.fromisoformat(meta_info["cutoff_time"]),
+                    log_dir=screener_paper.DEFAULT_PAPER_DIR,
+                )
+                st.session_state.isv2_paper_trades = trades_new
+                st.session_state.isv2_paper_events = events_new
+                st.session_state.isv2_last_ws_ticks = mon_stat.get("ticks") if mon_stat else cur_ticks
+                st.session_state.isv2_last_monitor_min = cur_min
+                if len(events_new) > prev_ev_count:
+                    for ev in events_new.iloc[prev_ev_count:].to_dict("records"):
+                        st.toast(
+                            f"PAPER {ev['Event_Type']}: {ev['Ticker']} {ev['Direction']} @ ₹{ev['Price']} ({ev['Bar_Time']})",
+                            icon=":material/notifications_active:",
+                        )
+
+            trades_df = st.session_state.isv2_paper_trades
+            if trades_df is None:
+                trades_df = screener_paper.load_paper_trades(screener_paper.DEFAULT_PAPER_DIR)
+            events_df = st.session_state.isv2_paper_events
+            if events_df is None:
+                events_df = screener_paper.load_paper_events(screener_paper.DEFAULT_PAPER_DIR)
+
+            p_col1, p_col2, p_col3, p_col4 = st.columns(4)
+            total_net = float(pd.to_numeric(trades_df["Net_PnL_INR"], errors="coerce").fillna(0).sum()) if not trades_df.empty else 0.0
+            open_cnt = int((trades_df["Status"] == "OPEN").sum()) if not trades_df.empty else 0
+            closed_cnt = int((trades_df["Status"] == "CLOSED").sum()) if not trades_df.empty else 0
+            p_col1.metric("Paper net P&L", f"₹{total_net:,.2f}", border=True)
+            p_col2.metric("Open positions", open_cnt, border=True)
+            p_col3.metric("Closed positions", closed_cnt, border=True)
+            with p_col4:
+                if st.button("Clear paper logs", icon=":material/delete:", width="stretch", key="isv2_clear_paper"):
+                    screener_paper.clear_paper_logs(screener_paper.DEFAULT_PAPER_DIR)
+                    st.session_state.isv2_paper_trades = screener_paper.load_paper_trades(screener_paper.DEFAULT_PAPER_DIR)
+                    st.session_state.isv2_paper_events = screener_paper.load_paper_events(screener_paper.DEFAULT_PAPER_DIR)
+                    st.rerun()
+
+            st.subheader("Simulated MIS positions (09:35–15:20 IST)")
+            st.dataframe(trades_df, hide_index=True)
+            with st.expander("Paper execution event log", expanded=False):
+                st.dataframe(events_df, hide_index=True)
+
+        _render_live_paper_monitor()
 
     with tab_macro:
         with st.container(horizontal=True):

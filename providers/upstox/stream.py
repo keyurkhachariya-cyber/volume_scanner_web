@@ -471,6 +471,15 @@ class UpstoxMarketStream(BaseMarketStream):
         if vtt is None:
             vtt = day_vol_fallback
 
+        best_bid: Optional[float] = None
+        best_ask: Optional[float] = None
+        ml = market_ff.get("marketLevel")
+        if isinstance(ml, dict):
+            quotes = ml.get("bidAskQuote")
+            if isinstance(quotes, list) and quotes and isinstance(quotes[0], dict):
+                best_bid = _to_float(quotes[0].get("bidP"))
+                best_ask = _to_float(quotes[0].get("askP"))
+
         raw_ts_ms = ltt_ms if (ltt_ms is not None and ltt_ms > 0) else msg_ts_ms
         tick_sec = int(raw_ts_ms // 1000) if (raw_ts_ms is not None and raw_ts_ms > 0) else None
         feed_date: Optional[date] = None
@@ -491,6 +500,8 @@ class UpstoxMarketStream(BaseMarketStream):
             vtt=vtt,
             explicit_minute_bars=i1_bars or None,
             explicit_minute_ohlc=i1_ohlc or None,
+            best_bid=best_bid,
+            best_ask=best_ask,
         )
 
 

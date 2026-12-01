@@ -433,6 +433,20 @@ class FivePaisaMarketStream(BaseMarketStream):
             if tick.get("AverageRate") is not None
             else tick.get("AvgRate", tick.get("ATP"))
         )
+        best_bid = to_float(
+            tick.get("BidRate")
+            if tick.get("BidRate") is not None
+            else (tick.get("BidPrice") if tick.get("BidPrice") is not None else tick.get("BuyPrice"))
+        )
+        best_ask = to_float(
+            tick.get("OffRate")
+            if tick.get("OffRate") is not None
+            else (
+                tick.get("OfferPrice")
+                if tick.get("OfferPrice") is not None
+                else (tick.get("AskPrice") if tick.get("AskPrice") is not None else tick.get("SellPrice"))
+            )
+        )
 
         tick_sec = _parse_tick_epoch_sec(tick)
         feed_date: Optional[date] = (
@@ -449,6 +463,8 @@ class FivePaisaMarketStream(BaseMarketStream):
             day_low=day_low,
             atp=atp,
             vtt=vtt,
+            best_bid=best_bid,
+            best_ask=best_ask,
         )
 
 

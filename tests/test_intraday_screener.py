@@ -18,6 +18,10 @@ import core.intraday_screener as isc
 import core.intraday_screener_feeds as isf
 import core.intraday_screener_paper as isp
 from core.utils import IST, ist_epoch_sec
+from providers.fivepaisa.provider import FivePaisaProvider
+from providers.fivepaisa.stream import FivePaisaMarketStream
+from providers.upstox.provider import UpstoxProvider
+from providers.upstox.stream import UpstoxMarketStream
 
 
 def _make_valid_candidate(
@@ -170,6 +174,35 @@ class TestIntradayScreenerEngine(unittest.TestCase):
             ok, reasons, _ = isc.evaluate_stage1_regulatory(_make_valid_candidate(**kw), cfg)
             self.assertFalse(ok, msg=label)
             self.assertIn(exp_code, reasons, msg=label)
+
+        # Narrow ±3% rolling F&O flex operating band (<9% span) must not falsely reject healthy F&O leaders
+        ok_flex, r_flex, _ = isc.evaluate_stage1_regulatory(
+            _make_valid_candidate(
+                is_fno=True,
+                static_band_pct=None,
+                ltp=1333.4,
+                upper_circuit_limit=1381.6,
+                lower_circuit_limit=1301.2,
+                daily_atr_14=32.0,
+            ),
+            cfg,
+        )
+        self.assertTrue(ok_flex, msg=r_flex)
+
+        # Non-F&O cash stock with narrow band IS still strictly rejected
+        ok_cash, r_cash, _ = isc.evaluate_stage1_regulatory(
+            _make_valid_candidate(
+                is_fno=False,
+                static_band_pct=10.0,
+                ltp=1333.4,
+                upper_circuit_limit=1381.6,
+                lower_circuit_limit=1325.0,
+                daily_atr_14=32.0,
+            ),
+            cfg,
+        )
+        self.assertFalse(ok_cash)
+        self.assertIn("CIRCUIT_PROXIMITY_LOWER", r_cash)
 
     def test_stage2_microstructure_and_statutory_edge(self):
         cfg = isc.ScreenerConfig()
@@ -428,6 +461,30 @@ class TestScreenerFeedsAndPaperSimulation(unittest.TestCase):
         self.assertAlmostEqual(tech["current_15m_volume"], 300_000.0)
         self.assertAlmostEqual(tech["pullback_5m_low"], 1004.0)
 
+        # Verify partial 15m bucket guard: at 10:15 (only 1 bar in 10:15-10:30),
+        # must evaluate the completed 10:00-10:15 15m bucket instead of the 1-minute stub.
+        ts_1015, o_2, h_2, l_2, c_2, v_2 = [], [], [], [], [], []
+        for m in range(61):  # 09:15 through 10:15 inclusive
+            t = (datetime.combine(target_day, time(9, 15)) + timedelta(minutes=m)).time()
+            ts_1015.append(ist_epoch_sec(target_day, t))
+            o_2.append(1000.0)
+            h_2.append(1010.0)
+            l_2.append(995.0)
+            c_2.append(1005.0)
+            # 10:00-10:14 (m=45..59) has 25,000/min = 375,000; 10:15 (m=60) stub has 5,000
+            v_2.append(5_000.0 if m == 60 else (25_000.0 if 45 <= m < 60 else 10_000.0))
+        bundle_1015 = {
+            "ts_sec": np.array(ts_1015, dtype=np.int64),
+            "open": np.array(o_2, dtype=np.float64),
+            "high": np.array(h_2, dtype=np.float64),
+            "low": np.array(l_2, dtype=np.float64),
+            "close": np.array(c_2, dtype=np.float64),
+            "volume": np.array(v_2, dtype=np.float64),
+        }
+        tech_1015 = isf._extract_intraday_technicals(bundle_1015, target_day, cutoff_time=time(10, 15))
+        self.assertAlmostEqual(tech_1015["current_15m_volume"], 375_000.0)
+        self.assertEqual(tech_1015["bucket_sec_of_day"], 10 * 3600)
+
     def test_paper_simulation_entry_sl_mis_squareoff_and_idempotency(self):
         target_day = date(2026, 12, 1)
         payload = {
@@ -562,6 +619,157 @@ class TestScreenerFeedsAndPaperSimulation(unittest.TestCase):
         self.assertIsNone(q_parsed["static_band_pct"])
         self.assertEqual(q_parsed["series"], "EQ")
 
+    def test_upstox_and_fivepaisa_wss_depth_and_watchlist_bundles(self):
+        today = date(2026, 12, 1)
+        now_ist = IST.localize(datetime(2026, 12, 1, 10, 5))
+        t_ms = str(int(now_ist.timestamp() * 1000))
+        t_915_ms = str(int(IST.localize(datetime(2026, 12, 1, 9, 15)).timestamp() * 1000))
+        t_1004_ms = str(int(IST.localize(datetime(2026, 12, 1, 10, 4)).timestamp() * 1000))
+
+        # 1. UpstoxMarketStream ingests marketLevel.bidAskQuote L1 depth + I1 1m OHLCV bars
+        u_stream = UpstoxMarketStream("tok_wss_test", {"NSE_EQ|INE002": "RELIANCE.NS"})
+        u_stream._connected = True
+        u_stream._started = True
+        u_stream._on_message(
+            {
+                "currentTs": t_ms,
+                "feeds": {
+                    "NSE_EQ|INE002": {
+                        "fullFeed": {
+                            "marketFF": {
+                                "ltpc": {"ltp": 1372.5, "ltt": t_ms},
+                                "marketLevel": {
+                                    "bidAskQuote": [
+                                        {"bidP": 1372.4, "bidQ": 120, "askP": 1372.6, "askQ": 85}
+                                    ]
+                                },
+                                "atp": 1370.1,
+                                "vtt": 500000,
+                                "marketOHLC": {
+                                    "ohlc": [
+                                        {
+                                            "interval": "1d",
+                                            "ts": t_915_ms,
+                                            "open": 1365.0,
+                                            "high": 1375.0,
+                                            "low": 1364.0,
+                                            "close": 1372.5,
+                                            "vol": 500000,
+                                        },
+                                        {
+                                            "interval": "I1",
+                                            "ts": t_1004_ms,
+                                            "open": 1371.0,
+                                            "high": 1373.0,
+                                            "low": 1370.5,
+                                            "close": 1372.5,
+                                            "vol": 12000,
+                                        },
+                                    ]
+                                },
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        u_q = u_stream.get_live_quote("RELIANCE.NS")
+        self.assertIsNotNone(u_q)
+        self.assertAlmostEqual(u_q["best_bid"], 1372.4)
+        self.assertAlmostEqual(u_q["best_ask"], 1372.6)
+        u_bundle = u_stream.get_minute_ohlc_bundle("RELIANCE.NS", today)
+        self.assertIsNotNone(u_bundle)
+        self.assertEqual(len(u_bundle["ts_sec"]), 2)
+
+        # 2. FivePaisaMarketStream ingests BidRate / OffRate L1 depth + builds live 1m bar
+        fp_stream = FivePaisaMarketStream("fp_tok", "501234", {"2885": "RELIANCE.NS"})
+        fp_stream._connected = True
+        fp_stream._started = True
+        fp_stream._on_message(
+            [
+                {
+                    "Token": 2885,
+                    "LastRate": 1372.5,
+                    "TotalQty": 510000,
+                    "OpenRate": 1365.0,
+                    "High": 1375.0,
+                    "Low": 1364.0,
+                    "AverageRate": 1370.2,
+                    "BidRate": 1372.3,
+                    "OffRate": 1372.6,
+                    "TickDt": f"/Date({int(now_ist.timestamp() * 1000)})/",
+                }
+            ]
+        )
+        fp_q = fp_stream.get_live_quote("RELIANCE.NS")
+        self.assertIsNotNone(fp_q)
+        self.assertAlmostEqual(fp_q["best_bid"], 1372.3)
+        self.assertAlmostEqual(fp_q["best_ask"], 1372.6)
+        fp_bundle = fp_stream.get_minute_ohlc_bundle("RELIANCE.NS", today)
+        self.assertIsNotNone(fp_bundle)
+        self.assertGreaterEqual(len(fp_bundle["ts_sec"]), 1)
+
+        # 3. fetch_watchlist_intraday_bars serves in-memory WSS bundles with 0 REST calls once seeded
+        u_stream.seed_symbol_intraday_ohlc(
+            today,
+            "RELIANCE.NS",
+            {
+                "ts_sec": np.array([ist_epoch_sec(today, time(9, 15))], dtype=np.int64),
+                "open": np.array([1365.0]),
+                "high": np.array([1368.0]),
+                "low": np.array([1364.0]),
+                "close": np.array([1367.0]),
+                "volume": np.array([15000.0]),
+            },
+        )
+        up_prov = UpstoxProvider(access_token="tok_wss_test", use_live_ws=True)
+        fp_prov = FivePaisaProvider(access_token="fp_tok", client_code="501234", use_live_ws=True)
+        with (
+            patch("core.intraday_screener_feeds.is_wss_active_window", return_value=True),
+            patch("core.intraday_screener_feeds.resolve_instrument_keys", return_value=({"RELIANCE.NS": "NSE_EQ|INE002"}, {"NSE_EQ|INE002": "RELIANCE.NS"})),
+            patch("core.intraday_screener_feeds.get_or_start_upstox_stream", return_value=u_stream),
+            patch("core.intraday_screener_feeds.resolve_scrip_codes", return_value=({"RELIANCE.NS": "2885"}, {"2885": "RELIANCE.NS"})),
+            patch("core.intraday_screener_feeds.get_or_start_fivepaisa_stream", return_value=fp_stream),
+            patch.object(up_prov, "fetch_bars", side_effect=AssertionError("Connected WSS must not call REST fetch_bars")),
+            patch.object(fp_prov, "fetch_bars", return_value=({}, set())),
+            patch("core.intraday_screener_feeds.datetime") as mock_dt,
+        ):
+            mock_dt.now.return_value = now_ist
+            mock_dt.fromtimestamp = datetime.fromtimestamp
+            ws_b_u, ws_stat_u = isf.fetch_watchlist_intraday_bars(["RELIANCE"], target_day=today, provider=up_prov, is_replay=False)
+            self.assertTrue(ws_stat_u["ws_connected"])
+            self.assertIn("RELIANCE.NS", ws_b_u)
+
+            ws_b_fp, ws_stat_fp = isf.fetch_watchlist_intraday_bars(["RELIANCE"], target_day=today, provider=fp_prov, is_replay=False)
+            self.assertTrue(ws_stat_fp["ws_connected"])
+            self.assertIn("RELIANCE.NS", ws_b_fp)
+
+        # 4. _fetch_upstox_depth_and_circuits converts 0.0 post-close depth prices to None
+        mock_resp = type("Resp", (), {
+            "status_code": 200,
+            "content": json.dumps({
+                "status": "success",
+                "data": {
+                    "NSE_EQ:RELIANCE": {
+                        "instrument_token": "NSE_EQ|INE002",
+                        "upper_circuit_limit": 1414.2,
+                        "lower_circuit_limit": 1332.0,
+                        "depth": {
+                            "buy": [{"price": 1369.1, "quantity": 10}],
+                            "sell": [{"price": 0.0, "quantity": 0}],
+                        },
+                    }
+                },
+            }).encode("utf-8"),
+        })()
+        with (
+            patch("core.intraday_screener_feeds.resolve_instrument_keys", return_value=({"RELIANCE.NS": "NSE_EQ|INE002"}, {"NSE_EQ|INE002": "RELIANCE.NS"})),
+            patch("core.intraday_screener_feeds.requests.get", return_value=mock_resp),
+        ):
+            parsed_depth = isf._fetch_upstox_depth_and_circuits(["RELIANCE.NS"], "tok_dummy")
+            self.assertAlmostEqual(parsed_depth["RELIANCE"]["best_bid"], 1369.1)
+            self.assertIsNone(parsed_depth["RELIANCE"]["best_ask"])
+
 
 class TestIntradayScreenerUI(unittest.TestCase):
     def test_streamlit_page_smoke_and_run(self):
@@ -616,6 +824,71 @@ class TestIntradayScreenerUI(unittest.TestCase):
             at.switch_page("app_pages/intraday_screener.py").run()
             self.assertEqual(list(at.exception), [])
             self.assertTrue(any("Intraday Stock Screener" in t.value for t in at.title))
+
+    def test_ui_live_wss_auto_arm_and_monitor_refresh(self):
+        page_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "app_pages", "intraday_screener.py")
+        )
+        today = date(2026, 12, 1)
+        fake_inputs = {
+            "target_day": today,
+            "cutoff_time": time(10, 15),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [
+                _make_valid_candidate("TATAMOTORS", "AUTO"),
+                _make_valid_candidate("INFY", "IT"),
+            ],
+            "intra_bundles": {},
+            "feed_warnings": [],
+            "ws_status": {"ws_connected": True, "ws_started": True, "ticks": 42, "mode": "wss"},
+        }
+        ws_state = {"ws_connected": True, "ws_started": True, "ticks": 42, "symbols_with_ticks": 2}
+        mon_bars = {
+            "TATAMOTORS.NS": {
+                "ts_sec": np.array([ist_epoch_sec(today, time(10, 16))], dtype=np.int64),
+                "open": np.array([981.0]),
+                "high": np.array([983.0]),
+                "low": np.array([980.0]),
+                "close": np.array([982.5]),
+                "volume": np.array([15000.0]),
+            },
+            "INFY.NS": {
+                "ts_sec": np.array([ist_epoch_sec(today, time(10, 16))], dtype=np.int64),
+                "open": np.array([981.0]),
+                "high": np.array([984.0]),
+                "low": np.array([980.5]),
+                "close": np.array([983.0]),
+                "volume": np.array([12000.0]),
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            at = AppTest.from_file(page_path, default_timeout=15)
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=today),
+                patch("core.holidays.is_wss_active_window", return_value=True),
+                patch("providers.get_upstox_stream_status", side_effect=lambda tok: dict(ws_state) if tok else None),
+                patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_inputs),
+                patch("core.intraday_screener_feeds.fetch_watchlist_intraday_bars", return_value=(mon_bars, ws_state)),
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", Path(tmp)),
+            ):
+                at.session_state.upstox_access_token = "TOK_LIVE_WSS_V2"
+                at.run()
+                [c for c in at.segmented_control if c.label == "Market data feed"][0].set_value("Upstox v3").run()
+                self.assertEqual(list(at.exception), [])
+                self.assertTrue(at.session_state.isv2_use_live_ws)
+                self.assertTrue(at.session_state.isv2_auto_refresh)
+
+                [b for b in at.button if b.label == "Run screener"][0].click().run()
+                self.assertEqual(list(at.exception), [])
+                [b for b in at.button if b.label == "Refresh monitor"][0].click().run()
+                self.assertEqual(list(at.exception), [])
+                trades = at.session_state.isv2_paper_trades
+                self.assertIsNotNone(trades)
+                self.assertTrue((trades["Status"] == "OPEN").any())
 
 
 if __name__ == "__main__":
