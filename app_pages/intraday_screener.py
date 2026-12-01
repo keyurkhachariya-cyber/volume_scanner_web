@@ -276,10 +276,18 @@ with st.sidebar:
 
     universe_mode = st.selectbox(
         "Candidate pool",
-        options=["NSE Movers & Volume Shockers", "NSE F&O Universe", "Custom Ticker List"],
+        options=[
+            "NSE Movers & Volume Shockers",
+            "Upstox F&O Batch Rank (All ~218)",
+            "Upstox F&O Smartlist (Live)",
+            "NSE F&O Universe",
+            "Custom Ticker List",
+        ],
         index=0,
         key="isv2_universe_mode",
     )
+    if universe_mode.startswith("Upstox") and not st.session_state.get("upstox_access_token"):
+        st.caption(":material/info: Upstox token not loaded — will fall back to NSE movers until logged in.")
     custom_tickers_raw = ""
     if universe_mode == "Custom Ticker List":
         custom_tickers_raw = st.text_area(
@@ -372,7 +380,9 @@ if run_clicked:
         else None
     )
     manual_cats = _parse_manual_catalysts(st.session_state.isv2_manual_catalysts_df)
-    up_tok = str(st.session_state.get("upstox_access_token") or "").strip() if data_source == "Upstox v3" else ""
+    up_tok = str(st.session_state.get("upstox_access_token") or "").strip() if (
+        data_source == "Upstox v3" or universe_mode.startswith("Upstox")
+    ) else ""
 
     with st.spinner("Fetching NSE feeds, macro cues, 20D ATR/ADV baselines, and intraday/WSS bars..."):
         bundle_inputs = screener_feeds.collect_live_screener_inputs(

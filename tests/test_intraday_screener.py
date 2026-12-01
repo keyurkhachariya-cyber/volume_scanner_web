@@ -770,6 +770,78 @@ class TestScreenerFeedsAndPaperSimulation(unittest.TestCase):
             self.assertAlmostEqual(parsed_depth["RELIANCE"]["best_bid"], 1369.1)
             self.assertIsNone(parsed_depth["RELIANCE"]["best_ask"])
 
+    def test_upstox_smartlist_and_batch_rank_pools(self):
+        # 1. Upstox Smartlist Futures mover pool mapping
+        fut_map = {
+            "RELIANCE": [{"key": "NSE_FO|111", "expiry": 999, "lot_size": 250}],
+            "INFY": [{"key": "NSE_FO|222", "expiry": 999, "lot_size": 400}],
+            "SBIN": [{"key": "NSE_FO|333", "expiry": 999, "lot_size": 750}],
+        }
+
+        def _fake_smartlist_get(url, headers=None, timeout=8):
+            if "PRICE_GAINERS" in url:
+                body = {"status": "success", "data": {"smartlist": [{"instrument_key": "NSE_FO|111", "price": {"change_pct": 3.4}}]}}
+            elif "PRICE_LOSERS" in url:
+                body = {"status": "success", "data": {"smartlist": [{"instrument_key": "NSE_FO|222", "price": {"change_pct": -2.8}}]}}
+            else:
+                body = {"status": "success", "data": {"smartlist": [{"instrument_key": "NSE_FO|333", "price": {"change_pct": 1.9}}]}}
+            return type("Resp", (), {"status_code": 200, "content": json.dumps(body).encode("utf-8")})()
+
+        with (
+            patch("core.intraday_screener_feeds.get_upstox_nse_fut_map", return_value=fut_map),
+            patch("core.intraday_screener_feeds.requests.get", side_effect=_fake_smartlist_get),
+        ):
+            syms, hints, warns = isf.fetch_upstox_smartlist_movers("tok_dummy", max_symbols=10)
+            self.assertEqual(set(syms), {"RELIANCE", "INFY", "SBIN"})
+            self.assertEqual(warns, [])
+            self.assertAlmostEqual(hints["RELIANCE"]["nse_pct_chg"], 3.4)
+            self.assertAlmostEqual(hints["INFY"]["nse_pct_chg"], -2.8)
+
+        # 2. Upstox 1-call Batch Rank pool across F&O symbols + reusable depth_map
+        batch_payload = {
+            "status": "success",
+            "data": {
+                "NSE_EQ:RELIANCE": {
+                    "instrument_token": "NSE_EQ|INE002",
+                    "last_price": 1380.0,
+                    "net_change": 40.0,  # +2.99%
+                    "volume": 5_000_000,
+                    "average_price": 1370.0,
+                    "upper_circuit_limit": 1500.0,
+                    "lower_circuit_limit": 1240.0,
+                    "depth": {"buy": [{"price": 1379.9}], "sell": [{"price": 1380.1}]},
+                },
+                "NSE_EQ:INFY": {
+                    "instrument_token": "NSE_EQ|INE009",
+                    "last_price": 1800.0,
+                    "net_change": -5.0,  # -0.28%
+                    "volume": 500_000,
+                    "average_price": 1801.0,
+                    "upper_circuit_limit": 1980.0,
+                    "lower_circuit_limit": 1620.0,
+                    "depth": {"buy": [{"price": 1799.8}], "sell": [{"price": 1800.2}]},
+                },
+            },
+        }
+        batch_resp = type("Resp", (), {"status_code": 200, "content": json.dumps(batch_payload).encode("utf-8")})()
+        with (
+            patch(
+                "core.intraday_screener_feeds.resolve_instrument_keys",
+                return_value=(
+                    {"RELIANCE.NS": "NSE_EQ|INE002", "INFY.NS": "NSE_EQ|INE009"},
+                    {"NSE_EQ|INE002": "RELIANCE.NS", "NSE_EQ|INE009": "INFY.NS"},
+                ),
+            ),
+            patch("core.intraday_screener_feeds.requests.get", return_value=batch_resp),
+        ):
+            ranked, b_hints, b_depth, b_warns = isf.fetch_upstox_fno_batch_ranked_pool(
+                ["RELIANCE.NS", "INFY.NS"], "tok_dummy", max_symbols=5
+            )
+            self.assertEqual(ranked, ["RELIANCE", "INFY"])
+            self.assertEqual(b_warns, [])
+            self.assertAlmostEqual(b_depth["RELIANCE"]["best_bid"], 1379.9)
+            self.assertGreater(b_hints["RELIANCE"]["today_turnover_inr"], 6_000_000_000.0)
+
 
 class TestIntradayScreenerUI(unittest.TestCase):
     def test_streamlit_page_smoke_and_run(self):

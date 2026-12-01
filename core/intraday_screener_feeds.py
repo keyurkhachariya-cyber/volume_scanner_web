@@ -18,6 +18,7 @@ import csv
 from datetime import date, datetime, time, timedelta
 import io
 import json
+import math
 from pathlib import Path
 import re
 import threading
@@ -50,7 +51,7 @@ from core.utils import (
 from providers.base import ArrayBundle, MarketDataProvider
 from providers.fivepaisa.instruments import resolve_scrip_codes
 from providers.fivepaisa.stream import get_active_fivepaisa_stream, get_or_start_fivepaisa_stream
-from providers.upstox.instruments import resolve_instrument_keys
+from providers.upstox.instruments import get_upstox_nse_fut_map, resolve_instrument_keys
 from providers.upstox.stream import get_active_upstox_stream, get_or_start_upstox_stream
 from providers.yahoo.provider import YahooProvider
 
@@ -689,25 +690,26 @@ def fetch_nse_movers_pool(max_symbols: int = 50) -> Tuple[List[str], Dict[str, D
     return ordered_syms[:max_symbols], hints, warnings
 
 
-def _fetch_upstox_depth_and_circuits(
-    symbols_ns: List[str],
+def _fetch_upstox_batch_quote_records(
+    symbols_ns: Sequence[str],
     access_token: str,
-) -> Dict[str, Dict[str, Optional[float]]]:
-    """Read-only Upstox /v2/market-quote/quotes lookup for L1 bid/ask depth and circuit limits."""
+) -> Tuple[Dict[str, Dict[str, Any]], Optional[str]]:
+    """Read-only Upstox /v2/market-quote/quotes lookup returning L1 depth, circuits, price, and turnover."""
     tok = (access_token or "").strip()
     if not tok or not symbols_ns:
-        return {}
+        return {}, "Upstox access token is missing."
     try:
         sym_to_key, _ = resolve_instrument_keys(symbols_ns)
-    except Exception:
-        return {}
+    except Exception as exc:
+        return {}, f"Failed resolving Upstox equity keys: {exc}"
     if not sym_to_key:
-        return {}
+        return {}, "No Upstox equity instrument keys mapped."
 
     key_to_sym = {k: _strip_ns(s) for s, k in sym_to_key.items()}
     keys = list(key_to_sym.keys())
-    out: Dict[str, Dict[str, Optional[float]]] = {}
+    out: Dict[str, Dict[str, Any]] = {}
     headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
+    last_err: Optional[str] = None
 
     for i in range(0, len(keys), 450):
         chunk = ",".join(keys[i : i + 450])
@@ -715,6 +717,7 @@ def _fetch_upstox_depth_and_circuits(
             url = f"https://api.upstox.com/v2/market-quote/quotes?instrument_key={_url_quote(chunk, safe=',|')}"
             resp = requests.get(url, headers=headers, timeout=8)
             if resp.status_code != 200:
+                last_err = f"Upstox batch quotes returned HTTP {resp.status_code}."
                 continue
             payload = decode_json_response(resp)
             data = (payload or {}).get("data") or {}
@@ -736,15 +739,178 @@ def _fetch_upstox_depth_and_circuits(
                 raw_ask = _safe_float(sells[0].get("price")) if sells and isinstance(sells[0], dict) else None
                 best_bid = raw_bid if (raw_bid is not None and raw_bid > 0.0) else None
                 best_ask = raw_ask if (raw_ask is not None and raw_ask > 0.0) else None
+
+                ltp = _safe_float(entry.get("last_price"))
+                net_chg = _safe_float(entry.get("net_change"))
+                prev_close = (
+                    (ltp - net_chg)
+                    if (ltp is not None and net_chg is not None and (ltp - net_chg) > 0.0)
+                    else None
+                )
+                pct_chg = (
+                    ((net_chg / prev_close) * 100.0)
+                    if (net_chg is not None and prev_close is not None and prev_close > 0.0)
+                    else None
+                )
+                vol = _safe_float(entry.get("volume")) or 0.0
+                atp = _safe_float(entry.get("average_price")) or (ltp or 0.0)
+                today_to = (vol * atp) if (vol > 0.0 and atp > 0.0) else 0.0
+
                 out[ticker] = {
                     "best_bid": best_bid,
                     "best_ask": best_ask,
                     "upper_circuit": _safe_float(entry.get("upper_circuit_limit")),
                     "lower_circuit": _safe_float(entry.get("lower_circuit_limit")),
+                    "ltp": ltp,
+                    "prev_close": prev_close,
+                    "pct_chg": pct_chg,
+                    "volume": vol,
+                    "today_turnover_inr": today_to,
                 }
-        except Exception:
+        except Exception as exc:
+            last_err = f"Upstox batch quotes error: {exc}"
             continue
-    return out
+    return out, (last_err if not out else None)
+
+
+def _fetch_upstox_depth_and_circuits(
+    symbols_ns: List[str],
+    access_token: str,
+) -> Dict[str, Dict[str, Optional[float]]]:
+    """Read-only Upstox /v2/market-quote/quotes lookup for L1 bid/ask depth and circuit limits."""
+    records, _ = _fetch_upstox_batch_quote_records(symbols_ns, access_token)
+    return {
+        tkr: {
+            "best_bid": rec["best_bid"],
+            "best_ask": rec["best_ask"],
+            "upper_circuit": rec["upper_circuit"],
+            "lower_circuit": rec["lower_circuit"],
+        }
+        for tkr, rec in records.items()
+    }
+
+
+def fetch_upstox_smartlist_movers(
+    access_token: str,
+    max_symbols: int = 50,
+) -> Tuple[List[str], Dict[str, Dict[str, Any]], List[str]]:
+    """
+    Fetch live F&O movers from Upstox `/v2/market/smartlist/futures`
+    across PRICE_GAINERS, PRICE_LOSERS, and MOST_ACTIVE categories.
+    """
+    tok = (access_token or "").strip()
+    if not tok:
+        syms, hints, warns = fetch_nse_movers_pool(max_symbols=max_symbols)
+        warns.insert(0, "Upstox token missing — fell back to NSE movers pool.")
+        return syms, hints, warns
+
+    try:
+        fut_map = get_upstox_nse_fut_map()
+    except Exception as exc:
+        syms, hints, warns = fetch_nse_movers_pool(max_symbols=max_symbols)
+        warns.insert(0, f"Upstox F&O master unavailable ({exc}) — fell back to NSE movers pool.")
+        return syms, hints, warns
+
+    fut_key_to_base: Dict[str, str] = {}
+    for sym_base, contracts in fut_map.items():
+        for c in contracts:
+            fkey = str(c.get("key") or "").strip()
+            if fkey and fkey not in fut_key_to_base:
+                fut_key_to_base[fkey] = sym_base.upper()
+
+    headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
+    categories = ("PRICE_GAINERS", "PRICE_LOSERS", "MOST_ACTIVE")
+    warnings: List[str] = []
+    ordered_syms: List[str] = []
+    seen: Set[str] = set()
+    hints: Dict[str, Dict[str, Any]] = {}
+
+    def _fetch_cat(cat: str) -> Tuple[str, List[Dict[str, Any]], Optional[str]]:
+        url = (
+            "https://api.upstox.com/v2/market/smartlist/futures"
+            f"?asset_type=STOCK&category={cat}&page_number=1&page_size=25"
+        )
+        try:
+            resp = requests.get(url, headers=headers, timeout=8)
+            if resp.status_code != 200:
+                return cat, [], f"Upstox Smartlist {cat} returned HTTP {resp.status_code}"
+            payload = decode_json_response(resp)
+            items = ((payload or {}).get("data") or {}).get("smartlist") or []
+            return cat, items if isinstance(items, list) else [], None
+        except Exception as exc:
+            return cat, [], f"Upstox Smartlist {cat}: {exc}"
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(_fetch_cat, categories))
+
+    for cat, items, err in results:
+        if err:
+            warnings.append(err)
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            ikey = str(item.get("instrument_key") or "").strip()
+            tkr = fut_key_to_base.get(ikey)
+            if not tkr:
+                continue
+            if tkr not in seen:
+                seen.add(tkr)
+                ordered_syms.append(tkr)
+            price_info = item.get("price") if isinstance(item.get("price"), dict) else {}
+            hint = hints.setdefault(tkr, {})
+            hint.setdefault("mover_sources", []).append(f"upstox_smartlist_{cat.lower()}")
+            pct = _safe_float(price_info.get("change_pct"))
+            if pct is not None and "nse_pct_chg" not in hint:
+                hint["nse_pct_chg"] = pct
+
+    if not ordered_syms:
+        fb_syms, fb_hints, fb_warns = fetch_nse_movers_pool(max_symbols=max_symbols)
+        return fb_syms, fb_hints, warnings + fb_warns
+
+    return ordered_syms[:max_symbols], hints, warnings
+
+
+def fetch_upstox_fno_batch_ranked_pool(
+    fno_syms: Sequence[str],
+    access_token: str,
+    max_symbols: int = 50,
+) -> Tuple[List[str], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Optional[float]]], List[str]]:
+    """
+    Rank all ~218 NSE F&O cash equities in 1 single Upstox `/v2/market-quote/quotes` GET call
+    by `|% Chg| × log10(Turnover Cr)` and reuse the response for L1 depth & circuits.
+    """
+    records, err = _fetch_upstox_batch_quote_records(fno_syms, access_token)
+    if not records:
+        fb_syms, fb_hints, fb_warns = fetch_nse_movers_pool(max_symbols=max_symbols)
+        warns = ([err] if err else []) + fb_warns
+        return fb_syms, fb_hints, {}, warns
+
+    scored: List[Tuple[float, str]] = []
+    hints: Dict[str, Dict[str, Any]] = {}
+    depth_map: Dict[str, Dict[str, Optional[float]]] = {}
+    for tkr, rec in records.items():
+        pct_abs = abs(float(rec["pct_chg"] or 0.0))
+        to_cr = max(0.0, float(rec["today_turnover_inr"] or 0.0) / 1e7)
+        score = pct_abs * max(0.5, math.log10(max(10.0, to_cr)))
+        scored.append((score, tkr))
+        hints[tkr] = {
+            "ltp": rec["ltp"],
+            "prev_close": rec["prev_close"],
+            "nse_pct_chg": rec["pct_chg"],
+            "today_turnover_inr": rec["today_turnover_inr"],
+            "mover_sources": ["upstox_fno_batch_rank"],
+        }
+        depth_map[tkr] = {
+            "best_bid": rec["best_bid"],
+            "best_ask": rec["best_ask"],
+            "upper_circuit": rec["upper_circuit"],
+            "lower_circuit": rec["lower_circuit"],
+        }
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    top_tickers = [t for _, t in scored[:max_symbols]]
+    return top_tickers, hints, {t: depth_map[t] for t in top_tickers if t in depth_map}, []
 
 
 def _parse_nextapi_quote_entry(payload: Any) -> Optional[Dict[str, Any]]:
@@ -1361,11 +1527,25 @@ def collect_live_screener_inputs(
     pre_daily_bundles: Dict[str, ArrayBundle] = {}
 
     is_past_calendar_day = target_day < now_ist.date()
+    pre_depth_map: Dict[str, Dict[str, Optional[float]]] = {}
     if custom_tickers:
         tickers = [_strip_ns(s) for s in custom_tickers if _strip_ns(s)][:max_candidates]
+    elif universe_mode == "Upstox F&O Smartlist (Live)" and not is_past_calendar_day:
+        tickers, mover_hints, up_warns = fetch_upstox_smartlist_movers(
+            access_token=upstox_access_token,
+            max_symbols=max_candidates,
+        )
+        feed_warnings.extend(up_warns)
+    elif universe_mode == "Upstox F&O Batch Rank (All ~218)" and not is_past_calendar_day:
+        tickers, mover_hints, pre_depth_map, up_warns = fetch_upstox_fno_batch_ranked_pool(
+            fno_syms=fno_syms_all,
+            access_token=upstox_access_token,
+            max_symbols=max_candidates,
+        )
+        feed_warnings.extend(up_warns)
     elif universe_mode == "NSE F&O Universe" or is_past_calendar_day:
         # Rank full F&O universe by target_day move & relative daily volume instead of alphabetical A–L slice
-        # or stale today-only NSE live movers when replaying an earlier trading session.
+        # or stale today-only live movers when replaying an earlier trading session.
         pre_daily_bundles, _ = hist_provider.fetch_bars(
             [(s, "60d") for s in fno_syms_all],
             "1d",
@@ -1400,9 +1580,9 @@ def collect_live_screener_inputs(
         if scored_fno:
             scored_fno.sort(key=lambda x: (-x[0], x[1]))
             tickers = [t for _, t in scored_fno[:max_candidates]]
-            if is_past_calendar_day and universe_mode == "NSE Movers & Volume Shockers":
+            if is_past_calendar_day and universe_mode != "NSE F&O Universe":
                 feed_warnings.append(
-                    f"Historical date {target_day.isoformat()}: ranked top {len(tickers)} F&O movers/volume shockers for that date (NSE live movers API only covers today)."
+                    f"Historical date {target_day.isoformat()}: ranked top {len(tickers)} F&O movers/volume shockers for that date (live mover APIs only cover today)."
                 )
         else:
             tickers = [_strip_ns(s) for s in fno_syms_all[:max_candidates]]
@@ -1494,7 +1674,9 @@ def collect_live_screener_inputs(
     # 5. L1 Bid-Ask Depth & Circuit Limits (skip live quotes during Historical Replay to prevent lookahead)
     depth_map: Dict[str, Dict[str, Optional[float]]] = {}
     if not is_replay:
-        if (upstox_access_token or "").strip():
+        if pre_depth_map:
+            depth_map = dict(pre_depth_map)
+        elif (upstox_access_token or "").strip():
             depth_map = _fetch_upstox_depth_and_circuits(syms_ns, upstox_access_token)
         if not depth_map:
             depth_map = _fetch_nse_quote_depth_fallback(tickers, max_calls=12)
