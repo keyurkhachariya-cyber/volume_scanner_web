@@ -11,6 +11,7 @@ __pycache__/
 # Local scanner cache & secrets
 .cache/
 forward_test_logs/
+intraday_screener_logs/
 .streamlit/secrets.toml
 *.log
 

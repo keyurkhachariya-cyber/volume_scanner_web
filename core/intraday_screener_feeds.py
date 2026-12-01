@@ -1,0 +1,1242 @@
+"""
+Live Data, Macro, Surveillance, Catalyst & Historical Bar Feeds for the v2 Intraday Stock Screener.
+
+Strictly isolated from `core/scanner.py` and `core/orb_backtest.py`:
+- Reuses `core.holidays`, `core.universe`, `core.utils`, and `providers/` read-only.
+- Ingests NSE India public feeds (Movers/Volume Shockers, Equity Master, Surveillance ASM/GSM,
+  Corporate Actions Ex-Date, Corporate Announcements, Pre-Open Equilibrium, All-Indices/Sectoral indices).
+- Fetches L1 bid-ask depth & circuit limits from Upstox `/v2/market-quote/quotes` when connected,
+  or NSE equity quote API fallback.
+- Computes completed-day Wilder ATR(14), ADV(20D), 20D turnover, time-matched 15m baseline volume,
+  opening range (09:15–09:30), cumulative VWAP, and 5m pullback/bounce levels.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
+from datetime import date, datetime, time, timedelta
+import io
+import json
+from pathlib import Path
+import re
+import threading
+import time as pytime
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from urllib.parse import quote as _url_quote
+
+import numpy as np
+import requests
+
+from core.holidays import get_holidays, get_previous_trading_day
+from core.intraday_screener import (
+    CATALYST_EARNINGS_SURPRISE,
+    CATALYST_NONE,
+    CATALYST_ORDER_WIN_REGULATORY,
+    MacroSnapshot,
+    StockCandidate,
+    compute_macro_bias,
+    compute_wilder_atr,
+)
+import core.universe as universe_mod
+from core.utils import (
+    CACHE_DIR,
+    IST,
+    decode_json_response,
+    ist_epoch_sec,
+    parse_nse_date,
+    parse_nse_ts,
+)
+from providers.base import ArrayBundle, MarketDataProvider
+from providers.upstox.instruments import resolve_instrument_keys
+from providers.yahoo.provider import YahooProvider
+
+SCREENER_CACHE_DIR = CACHE_DIR / "intraday_screener"
+
+_NSE_LOCK = threading.Lock()
+_NSE_SESSION: Any = None
+_NSE_SESSION_CREATED_MONO: float = 0.0
+_NSE_COOLDOWN_UNTIL_MONO: float = 0.0
+_NSE_SESSION_TTL_SEC = 1500.0
+_NSE_BACKOFF_SEC = 120.0
+
+_SECTOR_INDEX_MAP: Tuple[Tuple[str, str], ...] = (
+    ("NIFTY BANK", "BANKING"),
+    ("NIFTY PSU BANK", "BANKING"),
+    ("NIFTY PRIVATE BANK", "BANKING"),
+    ("NIFTY FIN SERVICE", "FINANCIAL SERVICES"),
+    ("NIFTY IT", "IT"),
+    ("NIFTY AUTO", "AUTO"),
+    ("NIFTY PHARMA", "PHARMA"),
+    ("NIFTY HEALTHCARE INDEX", "HEALTHCARE"),
+    ("NIFTY METAL", "METALS"),
+    ("NIFTY FMCG", "FMCG"),
+    ("NIFTY ENERGY", "ENERGY"),
+    ("NIFTY OIL & GAS", "OIL & GAS"),
+    ("NIFTY REALTY", "REALTY"),
+    ("NIFTY MEDIA", "MEDIA"),
+    ("NIFTY INFRA", "INFRASTRUCTURE"),
+    ("NIFTY CONSUMER DURABLES", "CONSUMER DURABLES"),
+    ("NIFTY COMMODITIES", "COMMODITIES"),
+)
+
+_ORDER_REG_KEYWORDS = (
+    "order",
+    "contract",
+    "award",
+    "letter of intent",
+    "letter of award",
+    "loa",
+    "usfda",
+    "approval",
+    "clearance",
+    "regulatory",
+    "acquisition",
+    "expansion",
+    "joint venture",
+)
+_EARNINGS_KEYWORDS = (
+    "financial results",
+    "unaudited financial",
+    "audited financial",
+    "quarterly results",
+    "q1",
+    "q2",
+    "q3",
+    "q4",
+    "earnings",
+)
+
+
+def _strip_ns(sym: str) -> str:
+    return (sym or "").strip().upper().removesuffix(".NS").removesuffix(".BO")
+
+
+def _to_ns(sym: str) -> str:
+    clean = _strip_ns(sym)
+    return f"{clean}.NS" if clean else ""
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or val == "" or val == "-":
+        return None
+    if isinstance(val, str):
+        val = val.replace(",", "").strip()
+        if not val or val == "-":
+            return None
+    try:
+        num = float(val)
+        return num if np.isfinite(num) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _get_nse_session(timeout: int = 8) -> Any:
+    """Create or reuse a cookie-warmed NSE curl_cffi browser session."""
+    global _NSE_SESSION, _NSE_SESSION_CREATED_MONO
+    from curl_cffi import requests as curl_requests
+
+    now_mono = pytime.monotonic()
+    with _NSE_LOCK:
+        if _NSE_SESSION is not None and (now_mono - _NSE_SESSION_CREATED_MONO) < _NSE_SESSION_TTL_SEC:
+            return _NSE_SESSION
+        if _NSE_SESSION is not None:
+            try:
+                _NSE_SESSION.close()
+            except Exception:
+                pass
+            _NSE_SESSION = None
+
+        sess = curl_requests.Session(impersonate="chrome")
+        sess.get(
+            "https://www.nseindia.com/",
+            headers={
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=timeout,
+        )
+        _NSE_SESSION = sess
+        _NSE_SESSION_CREATED_MONO = pytime.monotonic()
+        return sess
+
+
+def _fetch_nse_endpoint(
+    api_url: str,
+    referer: str = "https://www.nseindia.com/",
+    timeout: int = 8,
+) -> Any:
+    """Fetch JSON/text from an NSE endpoint with Akamai cooldown protection."""
+    global _NSE_COOLDOWN_UNTIL_MONO, _NSE_SESSION
+    now_mono = pytime.monotonic()
+    with _NSE_LOCK:
+        if now_mono < _NSE_COOLDOWN_UNTIL_MONO:
+            raise RuntimeError("NSE feed in cooldown backoff after rate limit.")
+
+    sess = _get_nse_session(timeout=timeout)
+    resp = sess.get(
+        api_url,
+        headers={
+            "Accept": "application/json, text/plain, */*",
+            "Referer": referer,
+        },
+        timeout=timeout,
+    )
+    if resp.status_code in (401, 403, 429):
+        with _NSE_LOCK:
+            _NSE_COOLDOWN_UNTIL_MONO = pytime.monotonic() + _NSE_BACKOFF_SEC
+            try:
+                sess.close()
+            except Exception:
+                pass
+            _NSE_SESSION = None
+        raise RuntimeError(f"NSE returned HTTP {resp.status_code} for {api_url}")
+    resp.raise_for_status()
+    return decode_json_response(resp)
+
+
+def _read_daily_json_cache(name: str, today: date) -> Optional[Any]:
+    path = SCREENER_CACHE_DIR / f"{name}_{today.isoformat()}.json"
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _write_daily_json_cache(name: str, today: date, payload: Any) -> None:
+    try:
+        SCREENER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = SCREENER_CACHE_DIR / f"{name}_{today.isoformat()}.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def fetch_nse_equity_series_map(today: Optional[date] = None) -> Tuple[Dict[str, str], Optional[str]]:
+    """
+    Fetch official NSE EQUITY_L.csv master mapping {TICKER: SERIES} (e.g. 'EQ', 'BE', 'BZ', 'SM').
+    Cached once per day under .cache/intraday_screener/.
+    """
+    ref_day = today or datetime.now(IST).date()
+    cached = _read_daily_json_cache("nse_equity_series", ref_day)
+    if isinstance(cached, dict) and cached:
+        return cached, None
+
+    url = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
+    try:
+        resp = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        reader = csv.DictReader(io.StringIO(resp.text))
+        series_map: Dict[str, str] = {}
+        for row in reader:
+            sym = str(row.get("SYMBOL") or "").strip().upper()
+            ser = str(row.get(" SERIES") or row.get("SERIES") or "").strip().upper()
+            if sym and ser:
+                series_map[sym] = ser
+        if series_map:
+            _write_daily_json_cache("nse_equity_series", ref_day, series_map)
+            return series_map, None
+    except Exception as exc:
+        return {}, f"NSE EQUITY_L.csv unavailable ({exc})"
+    return {}, "NSE EQUITY_L.csv returned empty map"
+
+
+def fetch_nse_all_indices() -> Tuple[Dict[str, Dict[str, Any]], Optional[str]]:
+    """Fetch NSE /api/allIndices for live Nifty 50, India VIX, and Sectoral Index % changes."""
+    try:
+        payload = _fetch_nse_endpoint(
+            "https://www.nseindia.com/api/allIndices",
+            referer="https://www.nseindia.com/market-data/live-market-indices",
+        )
+        rows = (payload or {}).get("data") or []
+        out: Dict[str, Dict[str, Any]] = {}
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("index") or item.get("indexSymbol") or "").strip().upper()
+            if name:
+                out[name] = item
+        return out, None
+    except Exception as exc:
+        return {}, f"NSE allIndices unavailable ({exc})"
+
+
+def fetch_nse_sector_map(
+    today: Optional[date] = None,
+    all_indices: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, str], Dict[str, float], List[str]]:
+    """
+    Build {TICKER: sector_name} and {sector_name: index_chg_pct} from NSE sectoral index endpoints.
+    Cached once per day for sector membership; index % changes stay live.
+    """
+    ref_day = today or datetime.now(IST).date()
+    warnings: List[str] = []
+    sector_chg: Dict[str, float] = {}
+
+    if all_indices:
+        for idx_name, sector_label in _SECTOR_INDEX_MAP:
+            entry = all_indices.get(idx_name)
+            if isinstance(entry, dict):
+                pct = _safe_float(entry.get("percentChange") or entry.get("pChange"))
+                if pct is not None and sector_label not in sector_chg:
+                    sector_chg[sector_label] = pct
+
+    cached_map = _read_daily_json_cache("nse_sector_map", ref_day)
+    if isinstance(cached_map, dict) and cached_map:
+        return cached_map, sector_chg, warnings
+
+    sector_map: Dict[str, str] = {}
+    for idx_name, sector_label in _SECTOR_INDEX_MAP[:10]:
+        try:
+            url = f"https://www.nseindia.com/api/equity-stockIndices?index={_url_quote(idx_name)}"
+            payload = _fetch_nse_endpoint(
+                url,
+                referer="https://www.nseindia.com/market-data/live-equity-market",
+                timeout=6,
+            )
+            for row in (payload or {}).get("data") or []:
+                if not isinstance(row, dict):
+                    continue
+                sym = str(row.get("symbol") or "").strip().upper()
+                if sym and sym != idx_name and sym not in sector_map:
+                    sector_map[sym] = sector_label
+        except Exception as exc:
+            warnings.append(f"{idx_name}: {exc}")
+            break
+
+    if sector_map:
+        _write_daily_json_cache("nse_sector_map", ref_day, sector_map)
+    return sector_map, sector_chg, warnings
+
+
+def fetch_nse_surveillance_blacklist(today: Optional[date] = None) -> Tuple[Dict[str, Set[str]], Optional[str]]:
+    """
+    Fetch ASM / GSM surveillance sets from NSE public endpoints (cached daily).
+    Returns ({'st_asm': set, 'lt_asm': set, 'gsm': set}, warning).
+    """
+    ref_day = today or datetime.now(IST).date()
+    cached = _read_daily_json_cache("nse_surveillance", ref_day)
+    if isinstance(cached, dict):
+        return {
+            "st_asm": set(cached.get("st_asm") or []),
+            "lt_asm": set(cached.get("lt_asm") or []),
+            "gsm": set(cached.get("gsm") or []),
+        }, None
+
+    st_asm: Set[str] = set()
+    lt_asm: Set[str] = set()
+    gsm: Set[str] = set()
+    errors: List[str] = []
+
+    endpoints = (
+        ("asm", "https://www.nseindia.com/api/report-asm"),
+        ("gsm", "https://www.nseindia.com/api/report-gsm"),
+    )
+    for kind, url in endpoints:
+        try:
+            payload = _fetch_nse_endpoint(
+                url,
+                referer="https://www.nseindia.com/regulations/listing-compliance/nse-market-surveillance",
+                timeout=6,
+            )
+            rows: List[Any] = []
+            if isinstance(payload, dict):
+                for val in payload.values():
+                    if isinstance(val, list):
+                        rows.extend(val)
+            elif isinstance(payload, list):
+                rows = payload
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                sym = str(row.get("symbol") or row.get("sm_symbol") or "").strip().upper()
+                if not sym:
+                    continue
+                if kind == "gsm":
+                    gsm.add(sym)
+                else:
+                    stage = str(row.get("stage") or row.get("asm_stage") or row.get("type") or "").upper()
+                    if "SHORT" in stage or "ST" in stage:
+                        st_asm.add(sym)
+                    else:
+                        lt_asm.add(sym)
+        except Exception as exc:
+            errors.append(f"{kind.upper()}: {exc}")
+
+    if st_asm or lt_asm or gsm:
+        _write_daily_json_cache(
+            "nse_surveillance",
+            ref_day,
+            {"st_asm": sorted(st_asm), "lt_asm": sorted(lt_asm), "gsm": sorted(gsm)},
+        )
+    warning = "; ".join(errors) if errors and not (st_asm or lt_asm or gsm) else None
+    return {"st_asm": st_asm, "lt_asm": lt_asm, "gsm": gsm}, warning
+
+
+def fetch_nse_corp_actions_ex_date(target_day: Optional[date] = None) -> Tuple[Dict[str, str], Optional[str]]:
+    """
+    Fetch NSE corporate actions and return {TICKER: subject} for Splits/Bonus/Rights with ex-date == target_day.
+    """
+    ref_day = target_day or datetime.now(IST).date()
+    cache_key = f"nse_corp_actions_{ref_day.isoformat()}"
+    cached = _read_daily_json_cache(cache_key, ref_day)
+    if isinstance(cached, dict):
+        return cached, None
+
+    try:
+        payload = _fetch_nse_endpoint(
+            "https://www.nseindia.com/api/corporates-corporateActions?index=equities",
+            referer="https://www.nseindia.com/companies-listing/corporate-filings-actions",
+            timeout=8,
+        )
+        rows = payload if isinstance(payload, list) else (payload or {}).get("data") or []
+        flagged: Dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            ex_dt = parse_nse_date(str(row.get("exDate") or ""))
+            subj = str(row.get("subject") or row.get("purpose") or "").strip()
+            low = subj.lower()
+            if (
+                sym
+                and ex_dt == ref_day
+                and any(k in low for k in ("split", "sub-division", "subdivision", "bonus", "rights"))
+            ):
+                flagged[sym] = subj
+        _write_daily_json_cache(cache_key, ref_day, flagged)
+        return flagged, None
+    except Exception as exc:
+        return {}, f"NSE corporate actions unavailable ({exc})"
+
+
+def fetch_nse_corporate_announcements(
+    now_ist: Optional[datetime] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], Optional[str]]:
+    """
+    Fetch recent NSE corporate announcements and classify fresh (<24h) Stage 3 catalysts.
+    """
+    ref_now = now_ist or datetime.now(IST)
+    try:
+        payload = _fetch_nse_endpoint(
+            "https://www.nseindia.com/api/corporate-announcements?index=equities",
+            referer="https://www.nseindia.com/companies-listing/corporate-filings-announcements",
+            timeout=8,
+        )
+        rows = payload if isinstance(payload, list) else (payload or {}).get("data") or []
+        out: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            dt_str = str(row.get("an_dt") or row.get("dt") or row.get("sort_date") or "").strip()
+            ann_dt = parse_nse_ts(dt_str)
+            age_hours: Optional[float] = None
+            if ann_dt is not None:
+                age_hours = max(0.0, (ref_now - ann_dt).total_seconds() / 3600.0)
+                if age_hours > 24.0:
+                    continue
+            desc = " ".join(
+                str(row.get(k) or "") for k in ("desc", "attchmntText", "sm_name")
+            ).strip()
+            low = desc.lower()
+            if any(k in low for k in _ORDER_REG_KEYWORDS):
+                cat_type = CATALYST_ORDER_WIN_REGULATORY
+            elif any(k in low for k in _EARNINGS_KEYWORDS):
+                cat_type = CATALYST_EARNINGS_SURPRISE
+            else:
+                continue
+            existing = out.get(sym)
+            if existing is None or (cat_type == CATALYST_ORDER_WIN_REGULATORY and existing["catalyst_type"] != cat_type):
+                out[sym] = {
+                    "catalyst_type": cat_type,
+                    "age_hours": round(age_hours, 2) if age_hours is not None else 1.0,
+                    "summary": desc[:140],
+                }
+        return out, None
+    except Exception as exc:
+        return {}, f"NSE announcements unavailable ({exc})"
+
+
+def fetch_nse_pre_open_equilibrium() -> Tuple[Dict[str, Dict[str, float]], Optional[str]]:
+    """Fetch NSE 09:08–09:15 single-price equilibrium & gap % for pre-open equities."""
+    try:
+        payload = _fetch_nse_endpoint(
+            "https://www.nseindia.com/api/market-data-pre-open?key=ALL",
+            referer="https://www.nseindia.com/market-data/pre-open-market-cm-and-emerge-market",
+            timeout=8,
+        )
+        rows = (payload or {}).get("data") or []
+        out: Dict[str, Dict[str, float]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else row
+            sym = str(meta.get("symbol") or "").strip().upper()
+            eq_price = _safe_float(meta.get("iep") or meta.get("lastPrice"))
+            prev_close = _safe_float(meta.get("previousClose"))
+            p_chg = _safe_float(meta.get("pChange"))
+            if sym and eq_price is not None and eq_price > 0:
+                gap = (
+                    p_chg
+                    if p_chg is not None
+                    else (((eq_price - prev_close) / prev_close) * 100.0 if prev_close and prev_close > 0 else 0.0)
+                )
+                out[sym] = {
+                    "equilibrium_price": eq_price,
+                    "gap_pct": round(gap, 3),
+                }
+        return out, None
+    except Exception as exc:
+        return {}, f"NSE pre-open unavailable ({exc})"
+
+
+def fetch_nse_movers_pool(max_symbols: int = 50) -> Tuple[List[str], Dict[str, Dict[str, Any]], List[str]]:
+    """
+    Fetch initial screening candidates from NSE Top Gainers, Top Losers, and Volume Shockers.
+    Falls back cleanly to cached F&O universe if NSE endpoints are unreachable.
+    """
+    hints: Dict[str, Dict[str, Any]] = {}
+    ordered_syms: List[str] = []
+    seen: Set[str] = set()
+    warnings: List[str] = []
+
+    endpoints = (
+        (
+            "gainers",
+            "https://www.nseindia.com/api/live-analysis-variations?index=gainers",
+            "https://www.nseindia.com/market-data/top-gainers-losers",
+        ),
+        (
+            "losers",
+            "https://www.nseindia.com/api/live-analysis-variations?index=losers",
+            "https://www.nseindia.com/market-data/top-gainers-losers",
+        ),
+        (
+            "volume_shockers",
+            "https://www.nseindia.com/api/live-analysis-volume-gainers",
+            "https://www.nseindia.com/market-data/volume-gainers-spurts",
+        ),
+    )
+
+    for feed_name, url, ref in endpoints:
+        try:
+            payload = _fetch_nse_endpoint(url, referer=ref, timeout=7)
+            rows: List[Any] = []
+            if isinstance(payload, dict):
+                if isinstance(payload.get("data"), list):
+                    rows = payload["data"]
+                else:
+                    for key in ("NIFTY", "BANKNIFTY", "FOSec", "allSec", "legends"):
+                        bucket = payload.get(key)
+                        if isinstance(bucket, dict) and isinstance(bucket.get("data"), list):
+                            rows.extend(bucket["data"])
+            elif isinstance(payload, list):
+                rows = payload
+
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                sym = str(row.get("symbol") or "").strip().upper()
+                if not sym or "NIFTY" in sym or "&" == sym:
+                    continue
+                if sym not in seen:
+                    seen.add(sym)
+                    ordered_syms.append(sym)
+                hint = hints.setdefault(sym, {})
+                for src_k, dst_k in (
+                    ("ltp", "ltp"),
+                    ("lastPrice", "ltp"),
+                    ("prev_price", "prev_close"),
+                    ("previousClose", "prev_close"),
+                    ("perChange", "nse_pct_chg"),
+                    ("pChange", "nse_pct_chg"),
+                    ("turnover", "today_turnover_inr"),
+                    ("totalTradedValue", "today_turnover_inr"),
+                ):
+                    val = _safe_float(row.get(src_k))
+                    if val is not None and dst_k not in hint:
+                        hint[dst_k] = val
+                ser = str(row.get("series") or "").strip().upper()
+                if ser and "series" not in hint:
+                    hint["series"] = ser
+                hint.setdefault("mover_sources", []).append(feed_name)
+        except Exception as exc:
+            warnings.append(f"NSE {feed_name}: {exc}")
+
+    if not ordered_syms:
+        fno_syms, fno_src = universe_mod.get_fno_universe(force_refresh=False)
+        ordered_syms = [_strip_ns(s) for s in fno_syms[:max_symbols]]
+        warnings.append(f"Using fallback universe ({fno_src}) because live NSE movers feed returned no symbols.")
+
+    return ordered_syms[:max_symbols], hints, warnings
+
+
+def _fetch_upstox_depth_and_circuits(
+    symbols_ns: List[str],
+    access_token: str,
+) -> Dict[str, Dict[str, Optional[float]]]:
+    """Read-only Upstox /v2/market-quote/quotes lookup for L1 bid/ask depth and circuit limits."""
+    tok = (access_token or "").strip()
+    if not tok or not symbols_ns:
+        return {}
+    try:
+        sym_to_key, _ = resolve_instrument_keys(symbols_ns)
+    except Exception:
+        return {}
+    if not sym_to_key:
+        return {}
+
+    key_to_sym = {k: _strip_ns(s) for s, k in sym_to_key.items()}
+    keys = list(key_to_sym.keys())
+    out: Dict[str, Dict[str, Optional[float]]] = {}
+    headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
+
+    for i in range(0, len(keys), 450):
+        chunk = ",".join(keys[i : i + 450])
+        try:
+            url = f"https://api.upstox.com/v2/market-quote/quotes?instrument_key={_url_quote(chunk, safe=',|')}"
+            resp = requests.get(url, headers=headers, timeout=8)
+            if resp.status_code != 200:
+                continue
+            payload = decode_json_response(resp)
+            data = (payload or {}).get("data") or {}
+            if not isinstance(data, dict):
+                continue
+            for entry_key, entry in data.items():
+                if not isinstance(entry, dict):
+                    continue
+                ikey = str(entry.get("instrument_token") or "").strip()
+                ticker = key_to_sym.get(ikey)
+                if not ticker and ":" in str(entry_key):
+                    ticker = str(entry_key).split(":", 1)[1].strip().upper()
+                if not ticker:
+                    continue
+                depth = entry.get("depth") if isinstance(entry.get("depth"), dict) else {}
+                buys = depth.get("buy") if isinstance(depth.get("buy"), list) else []
+                sells = depth.get("sell") if isinstance(depth.get("sell"), list) else []
+                best_bid = _safe_float(buys[0].get("price")) if buys and isinstance(buys[0], dict) else None
+                best_ask = _safe_float(sells[0].get("price")) if sells and isinstance(sells[0], dict) else None
+                out[ticker] = {
+                    "best_bid": best_bid,
+                    "best_ask": best_ask,
+                    "upper_circuit": _safe_float(entry.get("upper_circuit_limit")),
+                    "lower_circuit": _safe_float(entry.get("lower_circuit_limit")),
+                }
+        except Exception:
+            continue
+    return out
+
+
+def _fetch_nse_quote_depth_fallback(tickers: List[str], max_calls: int = 12) -> Dict[str, Dict[str, Optional[float]]]:
+    """Fetch L1 bid/ask and price band from NSE equity quote endpoint for top shortlisted tickers."""
+    out: Dict[str, Dict[str, Optional[float]]] = {}
+    targets = tickers[:max_calls]
+    if not targets:
+        return out
+
+    def _one(sym: str) -> Tuple[str, Optional[Dict[str, Optional[float]]]]:
+        try:
+            q_url = f"https://www.nseindia.com/api/quote-equity?symbol={_url_quote(sym)}"
+            payload = _fetch_nse_endpoint(
+                q_url,
+                referer=f"https://www.nseindia.com/get-quotes/equity?symbol={_url_quote(sym)}",
+                timeout=6,
+            )
+            info = (payload or {}).get("info") or {}
+            price_info = (payload or {}).get("priceInfo") or {}
+            metadata = (payload or {}).get("metadata") or {}
+            trade_url = f"https://www.nseindia.com/api/quote-equity?symbol={_url_quote(sym)}&section=trade_info"
+            trade_payload = _fetch_nse_endpoint(
+                trade_url,
+                referer=f"https://www.nseindia.com/get-quotes/equity?symbol={_url_quote(sym)}",
+                timeout=6,
+            )
+            order_book = (trade_payload or {}).get("marketDeptOrderBook") or {}
+            bids = order_book.get("bid") or []
+            asks = order_book.get("ask") or []
+            best_bid = _safe_float(bids[0].get("price")) if bids and isinstance(bids[0], dict) else None
+            best_ask = _safe_float(asks[0].get("price")) if asks and isinstance(asks[0], dict) else None
+            band_raw = str(price_info.get("pPriceBand") or metadata.get("pdSectorInd") or "")
+            band_pct = _safe_float(price_info.get("pPriceBand"))
+            return sym, {
+                "best_bid": best_bid,
+                "best_ask": best_ask,
+                "upper_circuit": _safe_float(price_info.get("upperCP")),
+                "lower_circuit": _safe_float(price_info.get("lowerCP")),
+                "static_band_pct": band_pct,
+                "series": str(metadata.get("series") or info.get("series") or "").strip().upper() or None,  # type: ignore[dict-item]
+                "is_fno": bool(info.get("isFNOSec")) if "isFNOSec" in info else None,  # type: ignore[dict-item]
+                "band_raw": band_raw,  # type: ignore[dict-item]
+            }
+        except Exception:
+            return sym, None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_one, s) for s in targets]
+        for fut in as_completed(futs):
+            sym, parsed = fut.result()
+            if parsed:
+                out[sym] = parsed
+    return out
+
+
+def fetch_macro_snapshot(
+    target_day: date,
+    cutoff_time: time,
+    provider: Optional[MarketDataProvider] = None,
+    all_indices: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> MacroSnapshot:
+    """
+    Fetch pre-market global macro cues + intraday Nifty 50 range and India VIX % change.
+    Evaluates Nifty range across 09:15–10:00 (or 09:15–cutoff_time if earlier than 10:00).
+    """
+    active_provider = provider if provider is not None else YahooProvider()
+    macro_tickers = ["^GSPC", "^IXIC", "BZ=F", "INR=X", "^NSEI", "^INDIAVIX"]
+    daily_bundles, _ = active_provider.fetch_bars(
+        [(s, "10d") for s in macro_tickers],
+        interval="1d",
+        max_workers=6,
+    )
+
+    def _daily_chg(sym: str) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        b = daily_bundles.get(sym)
+        if not b or b.get("close") is None or b.get("ts_sec") is None:
+            return None, None, None
+        ts = b["ts_sec"]
+        closes = b["close"]
+        day_start = ist_epoch_sec(target_day, time(0, 0))
+        valid = np.isfinite(closes) & (closes > 0)
+        ts_v = ts[valid]
+        c_v = closes[valid]
+        if len(c_v) < 2:
+            return None, None, None
+        prior_mask = ts_v < day_start
+        on_day_mask = (ts_v >= day_start) & (ts_v < day_start + 86400)
+        prev_c = float(c_v[prior_mask][-1]) if prior_mask.any() else float(c_v[-2])
+        last_c = float(c_v[on_day_mask][-1]) if on_day_mask.any() else float(c_v[-1])
+        if not prior_mask.any() and len(c_v) >= 2:
+            prev_c = float(c_v[-2])
+            last_c = float(c_v[-1])
+        chg = ((last_c - prev_c) / prev_c) * 100.0 if prev_c > 0 else None
+        return last_c, prev_c, chg
+
+    _, _, sp_chg = _daily_chg("^GSPC")
+    _, _, nq_chg = _daily_chg("^IXIC")
+    _, _, brent_chg = _daily_chg("BZ=F")
+    _, _, fx_chg = _daily_chg("INR=X")
+    nifty_last, nifty_prev, nifty_daily_chg = _daily_chg("^NSEI")
+    vix_last, vix_prev, vix_daily_chg = _daily_chg("^INDIAVIX")
+
+    gift_chg: Optional[float] = None
+    if all_indices:
+        for k in ("GIFT NIFTY", "NIFTY 50"):
+            if k in all_indices and k == "GIFT NIFTY":
+                gift_chg = _safe_float(all_indices[k].get("percentChange"))
+        if nifty_last is None and "NIFTY 50" in all_indices:
+            nifty_last = _safe_float(all_indices["NIFTY 50"].get("last"))
+            nifty_prev = _safe_float(all_indices["NIFTY 50"].get("previousClose"))
+            nifty_daily_chg = _safe_float(all_indices["NIFTY 50"].get("percentChange"))
+        if vix_last is None and "INDIA VIX" in all_indices:
+            vix_last = _safe_float(all_indices["INDIA VIX"].get("last"))
+            vix_prev = _safe_float(all_indices["INDIA VIX"].get("previousClose"))
+            vix_daily_chg = _safe_float(all_indices["INDIA VIX"].get("percentChange"))
+
+    # Intraday 1m/5m Nifty 50 & India VIX up to cutoff_time
+    intraday_bundles, _ = active_provider.fetch_bars(
+        [("^NSEI", "7d"), ("^INDIAVIX", "7d")],
+        interval="5m",
+        max_workers=2,
+    )
+    day_start = ist_epoch_sec(target_day, time(0, 0))
+    open_sec = day_start + 9 * 3600 + 15 * 60
+    cutoff_sec = day_start + cutoff_time.hour * 3600 + cutoff_time.minute * 60 + cutoff_time.second
+    range_cap_sec = min(cutoff_sec, day_start + 10 * 3600)
+    range_window_label = "09:15-10:00" if cutoff_time >= time(10, 0) else f"09:15-{cutoff_time.strftime('%H:%M')}"
+
+    nifty_range_pct: Optional[float] = None
+    nifty_intraday_chg: Optional[float] = nifty_daily_chg
+    nb = intraday_bundles.get("^NSEI")
+    if nb and nb.get("ts_sec") is not None and nb.get("close") is not None:
+        ts_n = nb["ts_sec"]
+        mask_cur = (ts_n >= open_sec) & (ts_n <= cutoff_sec)
+        if mask_cur.any():
+            c_cur = nb["close"][mask_cur]
+            valid_c = c_cur[np.isfinite(c_cur) & (c_cur > 0)]
+            if len(valid_c) > 0:
+                nifty_last = float(valid_c[-1])
+                if nifty_prev and nifty_prev > 0:
+                    nifty_intraday_chg = ((nifty_last - nifty_prev) / nifty_prev) * 100.0
+        mask_rng = (ts_n >= open_sec) & (ts_n <= range_cap_sec)
+        if mask_rng.any() and nb.get("high") is not None and nb.get("low") is not None:
+            hi_arr = nb["high"][mask_rng]
+            lo_arr = nb["low"][mask_rng]
+            hi_v = hi_arr[np.isfinite(hi_arr) & (hi_arr > 0)]
+            lo_v = lo_arr[np.isfinite(lo_arr) & (lo_arr > 0)]
+            if len(hi_v) > 0 and len(lo_v) > 0:
+                max_h = float(np.max(hi_v))
+                min_l = float(np.min(lo_v))
+                if min_l > 0:
+                    nifty_range_pct = ((max_h - min_l) / min_l) * 100.0
+
+    vix_intraday_chg: Optional[float] = vix_daily_chg
+    vb = intraday_bundles.get("^INDIAVIX")
+    if vb and vb.get("ts_sec") is not None and vb.get("close") is not None:
+        ts_v = vb["ts_sec"]
+        mask_v = (ts_v >= open_sec) & (ts_v <= cutoff_sec)
+        if mask_v.any():
+            cv = vb["close"][mask_v]
+            valid_cv = cv[np.isfinite(cv) & (cv > 0)]
+            if len(valid_cv) > 0:
+                vix_last = float(valid_cv[-1])
+                if vix_prev and vix_prev > 0:
+                    vix_intraday_chg = ((vix_last - vix_prev) / vix_prev) * 100.0
+
+    snap = MacroSnapshot(
+        sp500_chg_pct=round(sp_chg, 2) if sp_chg is not None else None,
+        nasdaq_chg_pct=round(nq_chg, 2) if nq_chg is not None else None,
+        gift_nifty_chg_pct=round(gift_chg, 2) if gift_chg is not None else None,
+        brent_crude_chg_pct=round(brent_chg, 2) if brent_chg is not None else None,
+        usdinr_chg_pct=round(fx_chg, 2) if fx_chg is not None else None,
+        nifty_ltp=round(nifty_last, 2) if nifty_last is not None else None,
+        nifty_prev_close=round(nifty_prev, 2) if nifty_prev is not None else None,
+        nifty_chg_pct=round(nifty_intraday_chg, 2) if nifty_intraday_chg is not None else None,
+        nifty_range_pct=round(nifty_range_pct, 3) if nifty_range_pct is not None else None,
+        nifty_range_window=range_window_label,
+        india_vix=round(vix_last, 2) if vix_last is not None else None,
+        india_vix_prev_close=round(vix_prev, 2) if vix_prev is not None else None,
+        india_vix_chg_pct=round(vix_intraday_chg, 2) if vix_intraday_chg is not None else None,
+    )
+    return compute_macro_bias(snap)
+
+
+def _compute_daily_baseline_stats(
+    bundle: Optional[ArrayBundle],
+    target_day: date,
+) -> Dict[str, Optional[float]]:
+    """Compute completed-day Wilder ATR(14), ADV(20D), 20D turnover, and prev_close before target_day."""
+    if not bundle or bundle.get("ts_sec") is None or bundle.get("close") is None:
+        return {"atr_14": None, "adv_20d": 0.0, "turnover_20d_inr": 0.0, "prev_close": 0.0}
+
+    ts = bundle["ts_sec"]
+    h = bundle.get("high")
+    l = bundle.get("low")
+    c = bundle.get("close")
+    v = bundle.get("volume")
+    if h is None or l is None or c is None:
+        return {"atr_14": None, "adv_20d": 0.0, "turnover_20d_inr": 0.0, "prev_close": 0.0}
+
+    day_start = ist_epoch_sec(target_day, time(0, 0))
+    prior_mask = (ts < day_start) & np.isfinite(h) & np.isfinite(l) & np.isfinite(c) & (c > 0)
+    if not prior_mask.any():
+        return {"atr_14": None, "adv_20d": 0.0, "turnover_20d_inr": 0.0, "prev_close": 0.0}
+
+    h_p = h[prior_mask]
+    l_p = l[prior_mask]
+    c_p = c[prior_mask]
+    atr_14 = compute_wilder_atr(h_p, l_p, c_p, period=14)
+    prev_close = float(c_p[-1])
+
+    adv_20d = 0.0
+    turnover_20d = 0.0
+    if v is not None:
+        v_p = np.nan_to_num(v[prior_mask], nan=0.0)
+        if len(v_p) > 0:
+            tail_v = v_p[-20:]
+            tail_c = c_p[-len(tail_v) :]
+            adv_20d = float(np.mean(tail_v))
+            turnover_20d = float(np.mean(tail_v * tail_c))
+
+    return {
+        "atr_14": atr_14,
+        "adv_20d": adv_20d,
+        "turnover_20d_inr": turnover_20d,
+        "prev_close": prev_close,
+    }
+
+
+def _compute_avg_15m_vol_20d(
+    bundle_15m: Optional[ArrayBundle],
+    target_day: date,
+    bucket_start_sec_of_day: int,
+) -> float:
+    """
+    Compute 20-day mean volume for the matching 15-minute IST clock bucket (default 09:15–09:30),
+    falling back to mean 15m bar volume across prior 20 days if the exact bucket is sparse.
+    """
+    if not bundle_15m or bundle_15m.get("ts_sec") is None or bundle_15m.get("volume") is None:
+        return 0.0
+
+    ts = bundle_15m["ts_sec"]
+    vols = np.nan_to_num(bundle_15m["volume"], nan=0.0)
+    day_start = ist_epoch_sec(target_day, time(0, 0))
+    prior_mask = (ts < day_start) & (vols > 0)
+    if not prior_mask.any():
+        return 0.0
+
+    ts_p = ts[prior_mask]
+    v_p = vols[prior_mask]
+    matched_vols: List[float] = []
+    for t_sec, vol in zip(ts_p, v_p):
+        dt = datetime.fromtimestamp(int(t_sec), IST)
+        sec_of_day = dt.hour * 3600 + dt.minute * 60
+        if abs(sec_of_day - bucket_start_sec_of_day) < 300:
+            matched_vols.append(float(vol))
+
+    if len(matched_vols) >= 5:
+        return float(np.mean(matched_vols[-20:]))
+    return float(np.mean(v_p[-(20 * 25) :]))
+
+
+def _extract_intraday_technicals(
+    bundle_intra: Optional[ArrayBundle],
+    target_day: date,
+    cutoff_time: time,
+) -> Dict[str, Optional[float]]:
+    """
+    Extract today's 09:15–09:30 OR_High/OR_Low, cumulative VWAP, latest 5m pullback/bounce,
+    current 15m volume (time-matched bucket), and LTP up to `cutoff_time`.
+    """
+    empty = {
+        "ltp": None,
+        "day_open": None,
+        "or_high": None,
+        "or_low": None,
+        "vwap": None,
+        "pullback_5m_low": None,
+        "bounce_5m_high": None,
+        "current_15m_volume": 0.0,
+        "today_turnover_inr": 0.0,
+        "bucket_sec_of_day": 9 * 3600 + 15 * 60,
+    }
+    if not bundle_intra or bundle_intra.get("ts_sec") is None or bundle_intra.get("close") is None:
+        return empty
+
+    ts = bundle_intra["ts_sec"]
+    o = bundle_intra.get("open")
+    h = bundle_intra.get("high")
+    l = bundle_intra.get("low")
+    c = bundle_intra.get("close")
+    v = bundle_intra.get("volume")
+
+    day_start = ist_epoch_sec(target_day, time(0, 0))
+    open_sec = day_start + 9 * 3600 + 15 * 60
+    or_end_sec = day_start + 9 * 3600 + 30 * 60
+    cutoff_sec = day_start + cutoff_time.hour * 3600 + cutoff_time.minute * 60 + cutoff_time.second
+
+    mask = (ts >= open_sec) & (ts <= cutoff_sec) & np.isfinite(c) & (c > 0)
+    if not mask.any():
+        return empty
+
+    t_s = ts[mask]
+    c_s = c[mask]
+    o_s = o[mask] if o is not None else c_s
+    h_s = h[mask] if h is not None else c_s
+    l_s = l[mask] if l is not None else c_s
+    v_s = np.nan_to_num(v[mask], nan=0.0) if v is not None else np.zeros(len(t_s), dtype=np.float64)
+
+    order = np.argsort(t_s, kind="mergesort")
+    t_s, o_s, h_s, l_s, c_s, v_s = t_s[order], o_s[order], h_s[order], l_s[order], c_s[order], v_s[order]
+
+    ltp = float(c_s[-1])
+    day_open = float(o_s[0]) if np.isfinite(o_s[0]) and o_s[0] > 0 else float(c_s[0])
+
+    # Opening Range: bars starting within [09:15, 09:30)
+    or_mask = t_s < or_end_sec
+    or_high: Optional[float] = None
+    or_low: Optional[float] = None
+    if or_mask.any():
+        hv = h_s[or_mask]
+        lv = l_s[or_mask]
+        hv = hv[np.isfinite(hv) & (hv > 0)]
+        lv = lv[np.isfinite(lv) & (lv > 0)]
+        if len(hv) > 0 and len(lv) > 0:
+            or_high = float(np.max(hv))
+            or_low = float(np.min(lv))
+
+    # Cumulative VWAP from 09:15 up to cutoff
+    tp = np.where(np.isfinite(h_s) & np.isfinite(l_s), (h_s + l_s + c_s) / 3.0, c_s)
+    valid_v = (v_s > 0) & np.isfinite(tp)
+    vwap = float(np.sum(tp[valid_v] * v_s[valid_v]) / np.sum(v_s[valid_v])) if valid_v.any() else None
+    today_turnover = float(np.sum(tp[valid_v] * v_s[valid_v])) if valid_v.any() else 0.0
+
+    # Latest completed 5m pullback/bounce low/high (anchored to post-09:25 5m buckets)
+    buckets_5m: Dict[int, Tuple[float, float]] = {}
+    for ts_val, hi_val, lo_val in zip(t_s, h_s, l_s):
+        b_id = int((int(ts_val) - open_sec) // 300)
+        if not np.isfinite(hi_val) or not np.isfinite(lo_val):
+            continue
+        prev = buckets_5m.get(b_id)
+        if prev is None:
+            buckets_5m[b_id] = (float(hi_val), float(lo_val))
+        else:
+            buckets_5m[b_id] = (max(prev[0], float(hi_val)), min(prev[1], float(lo_val)))
+
+    pullback_5m_low: Optional[float] = None
+    bounce_5m_high: Optional[float] = None
+    if buckets_5m:
+        latest_b = max(buckets_5m.keys())
+        bounce_5m_high, pullback_5m_low = buckets_5m[latest_b]
+
+    # Current 15m volume: opening 09:15-09:30 during 09:30-09:45, else latest completed/active 15m bucket
+    elapsed_from_open = max(0, int(t_s[-1]) - open_sec)
+    cur_15m_idx = elapsed_from_open // 900
+    # At 09:30-09:34 (primary screener), evaluate the completed 09:15-09:30 opening 15m bar (idx 0)
+    if cutoff_time <= time(9, 44):
+        target_15m_idx = 0
+    else:
+        target_15m_idx = max(0, cur_15m_idx)
+    b15_start = open_sec + target_15m_idx * 900
+    b15_end = b15_start + 900
+    b15_mask = (t_s >= b15_start) & (t_s < b15_end)
+    cur_15m_vol = float(np.sum(v_s[b15_mask])) if b15_mask.any() else 0.0
+    bucket_sec_of_day = (9 * 3600 + 15 * 60) + target_15m_idx * 900
+
+    return {
+        "ltp": ltp,
+        "day_open": day_open,
+        "or_high": or_high,
+        "or_low": or_low,
+        "vwap": vwap,
+        "pullback_5m_low": pullback_5m_low,
+        "bounce_5m_high": bounce_5m_high,
+        "current_15m_volume": cur_15m_vol,
+        "today_turnover_inr": today_turnover,
+        "bucket_sec_of_day": bucket_sec_of_day,
+    }
+
+
+def collect_live_screener_inputs(
+    target_day: Optional[date] = None,
+    cutoff_time: Optional[time] = None,
+    provider: Optional[MarketDataProvider] = None,
+    universe_mode: str = "NSE Movers & Volume Shockers",
+    custom_tickers: Optional[Sequence[str]] = None,
+    manual_catalysts: Optional[Dict[str, Dict[str, Any]]] = None,
+    upstox_access_token: str = "",
+    max_candidates: int = 45,
+) -> Dict[str, Any]:
+    """
+    Gather all live/replay inputs required by `run_intraday_screener`:
+    - Candidate pool (NSE Movers/Volume Shockers, F&O universe, or custom list)
+    - Series, ASM/GSM surveillance, Corporate Action Ex-dates, Corporate Announcements
+    - Sector mapping & sectoral index % changes
+    - Pre-market macro + Nifty 50 / India VIX intraday telemetry
+    - 20D daily ATR/ADV/turnover, 20D time-matched 15m volume baseline, 1m/5m intraday bars, L1 depth/circuits
+    """
+    now_ist = datetime.now(IST)
+    holidays_set = get_holidays()
+    if target_day is None:
+        if now_ist.weekday() >= 5 or now_ist.date() in holidays_set or now_ist.time() < time(9, 16):
+            target_day = get_previous_trading_day(now_ist.date())
+            is_replay = True
+        else:
+            target_day = now_ist.date()
+            is_replay = False
+    else:
+        is_replay = target_day < now_ist.date()
+
+    eff_cutoff = cutoff_time or (time(15, 30) if is_replay else now_ist.time())
+    active_provider = provider if provider is not None else YahooProvider()
+    prov_id = getattr(active_provider, "provider_id", "yahoo")
+    # Broker REST adapters (Upstox/5paisa) only serve 1m/5m equity bars, not Yahoo indices/1d/15m history
+    hist_provider: MarketDataProvider = YahooProvider() if prov_id in ("upstox", "fivepaisa") else active_provider
+    feed_warnings: List[str] = []
+
+    # 1. Parallel NSE metadata & index feeds
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_indices = pool.submit(fetch_nse_all_indices)
+        f_series = pool.submit(fetch_nse_equity_series_map, target_day)
+        f_surv = pool.submit(fetch_nse_surveillance_blacklist, target_day)
+        f_corp = pool.submit(fetch_nse_corp_actions_ex_date, target_day)
+        f_ann = pool.submit(fetch_nse_corporate_announcements, now_ist)
+        f_pre = pool.submit(fetch_nse_pre_open_equilibrium)
+
+        all_indices, idx_err = f_indices.result()
+        series_map, ser_err = f_series.result()
+        surveillance, surv_err = f_surv.result()
+        corp_ex_map, corp_err = f_corp.result()
+        ann_map, ann_err = f_ann.result()
+        preopen_map, pre_err = f_pre.result()
+
+    for w in (idx_err, ser_err, surv_err, corp_err, ann_err, pre_err):
+        if w:
+            feed_warnings.append(w)
+
+    sector_map, sector_chg_map, sec_warns = fetch_nse_sector_map(target_day, all_indices=all_indices)
+    feed_warnings.extend(sec_warns)
+
+    # 2. Candidate ticker selection
+    mover_hints: Dict[str, Dict[str, Any]] = {}
+    if custom_tickers:
+        tickers = [_strip_ns(s) for s in custom_tickers if _strip_ns(s)][:max_candidates]
+    elif universe_mode == "NSE F&O Universe":
+        fno_syms, _ = universe_mod.get_fno_universe(force_refresh=False)
+        tickers = [_strip_ns(s) for s in fno_syms[:max_candidates]]
+    else:
+        tickers, mover_hints, mover_warns = fetch_nse_movers_pool(max_symbols=max_candidates)
+        feed_warnings.extend(mover_warns)
+
+    fno_syms_all, _ = universe_mod.get_fno_universe(force_refresh=False)
+    fno_set = {_strip_ns(s) for s in fno_syms_all}
+
+    # 3. Macro + Nifty 50 + India VIX
+    macro = fetch_macro_snapshot(
+        target_day=target_day,
+        cutoff_time=eff_cutoff,
+        provider=hist_provider,
+        all_indices=all_indices,
+    )
+
+    # 4. Fetch 60d daily bars (for Wilder ATR_14 & ADV_20D), 30d 15m bars (Avg_15m_Vol_20D), and 1m intraday bars
+    syms_ns = [_to_ns(t) for t in tickers]
+    intra_interval = "1m" if (now_ist.date() - target_day).days <= 6 else "5m"
+    intra_period = "7d" if intra_interval == "1m" else "30d"
+    intra_start = target_day.isoformat() if (prov_id in ("upstox", "fivepaisa") and is_replay) else None
+    intra_end = (target_day + timedelta(days=1)).isoformat() if intra_start else None
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_daily = pool.submit(
+            hist_provider.fetch_bars,
+            [(s, "60d") for s in syms_ns],
+            "1d",
+            8,
+        )
+        f_15m = pool.submit(
+            hist_provider.fetch_bars,
+            [(s, "30d") for s in syms_ns],
+            "15m",
+            8,
+        )
+        f_intra = pool.submit(
+            active_provider.fetch_bars,
+            [(s, intra_period) for s in syms_ns],
+            intra_interval,
+            8,
+            intra_start,
+            intra_end,
+        )
+        daily_bundles, _ = f_daily.result()
+        bundles_15m, _ = f_15m.result()
+        intra_bundles, intra_failed = f_intra.result()
+
+    if intra_failed and prov_id in ("upstox", "fivepaisa"):
+        fb_bundles, _ = hist_provider.fetch_bars(
+            [(s, intra_period) for s in sorted(intra_failed)],
+            interval=intra_interval,
+            max_workers=6,
+        )
+        intra_bundles.update(fb_bundles)
+        prov_err = active_provider.get_last_error()
+        if prov_err:
+            feed_warnings.append(prov_err)
+
+    # 5. L1 Bid-Ask Depth & Circuit Limits (Upstox batch quote if token present, else NSE quote fallback)
+    depth_map: Dict[str, Dict[str, Optional[float]]] = {}
+    if (upstox_access_token or "").strip():
+        depth_map = _fetch_upstox_depth_and_circuits(syms_ns, upstox_access_token)
+    if not depth_map and not is_replay:
+        depth_map = _fetch_nse_quote_depth_fallback(tickers, max_calls=12)
+
+    manual_cat_norm = {
+        _strip_ns(k): v for k, v in (manual_catalysts or {}).items() if isinstance(v, dict)
+    }
+
+    candidates: List[StockCandidate] = []
+    for tkr in tickers:
+        ns_sym = _to_ns(tkr)
+        hint = mover_hints.get(tkr, {})
+        d_stats = _compute_daily_baseline_stats(daily_bundles.get(ns_sym), target_day)
+        intra_stats = _extract_intraday_technicals(intra_bundles.get(ns_sym), target_day, eff_cutoff)
+        bucket_sec = int(intra_stats["bucket_sec_of_day"] or (9 * 3600 + 15 * 60))
+        avg_15m_20d = _compute_avg_15m_vol_20d(bundles_15m.get(ns_sym), target_day, bucket_sec)
+
+        ltp = float(intra_stats["ltp"] or hint.get("ltp") or 0.0)
+        prev_close = float(d_stats["prev_close"] or hint.get("prev_close") or 0.0)
+        stock_chg_pct = (
+            ((ltp - prev_close) / prev_close) * 100.0
+            if ltp > 0.0 and prev_close > 0.0
+            else hint.get("nse_pct_chg")
+        )
+
+        q_info = depth_map.get(tkr, {})
+        sector = sector_map.get(tkr, "UNKNOWN")
+        sec_chg = sector_chg_map.get(sector)
+        pre_info = preopen_map.get(tkr, {})
+
+        # Merge automatic NSE announcements + manual catalyst overrides
+        ann = ann_map.get(tkr, {})
+        man = manual_cat_norm.get(tkr, {})
+        cat_type = str(man.get("catalyst_type") or ann.get("catalyst_type") or CATALYST_NONE)
+        earnings_surp = _safe_float(man.get("earnings_surprise_pct"))
+        cat_age = _safe_float(man.get("age_hours")) if "age_hours" in man else _safe_float(ann.get("age_hours"))
+        cat_summary = str(man.get("summary") or ann.get("summary") or "")
+        has_order_reg = bool(
+            man.get("has_material_order_or_reg_catalyst")
+            or cat_type == CATALYST_ORDER_WIN_REGULATORY
+        )
+
+        ser = str(q_info.get("series") or hint.get("series") or series_map.get(tkr) or "EQ").upper()
+        is_fno = bool(q_info["is_fno"]) if q_info.get("is_fno") is not None else (tkr in fno_set)
+        today_to = float(intra_stats["today_turnover_inr"] or hint.get("today_turnover_inr") or 0.0)
+
+        candidates.append(
+            StockCandidate(
+                ticker=tkr,
+                sector=sector,
+                series=ser,
+                is_fno=is_fno,
+                in_short_term_asm=tkr in surveillance["st_asm"],
+                in_long_term_asm=tkr in surveillance["lt_asm"],
+                in_gsm=tkr in surveillance["gsm"],
+                has_unadjusted_corp_action_ex_date=tkr in corp_ex_map,
+                corp_action_note=corp_ex_map.get(tkr, ""),
+                static_band_pct=_safe_float(q_info.get("static_band_pct")),
+                upper_circuit_limit=_safe_float(q_info.get("upper_circuit")),
+                lower_circuit_limit=_safe_float(q_info.get("lower_circuit")),
+                adv_20d=float(d_stats["adv_20d"] or 0.0),
+                turnover_20d_inr=float(d_stats["turnover_20d_inr"] or 0.0),
+                today_turnover_inr=today_to,
+                ltp=ltp,
+                prev_close=prev_close,
+                day_open=float(intra_stats["day_open"] or ltp),
+                best_bid=_safe_float(q_info.get("best_bid")),
+                best_ask=_safe_float(q_info.get("best_ask")),
+                daily_atr_14=d_stats["atr_14"],
+                or_high=intra_stats["or_high"],
+                or_low=intra_stats["or_low"],
+                vwap=intra_stats["vwap"],
+                pullback_5m_low=intra_stats["pullback_5m_low"],
+                bounce_5m_high=intra_stats["bounce_5m_high"],
+                current_15m_volume=float(intra_stats["current_15m_volume"] or 0.0),
+                avg_15m_vol_20d=avg_15m_20d,
+                stock_chg_pct=round(stock_chg_pct, 3) if stock_chg_pct is not None else None,
+                equilibrium_price=pre_info.get("equilibrium_price"),
+                gap_pct=pre_info.get("gap_pct"),
+                catalyst_type=cat_type,
+                earnings_surprise_pct=earnings_surp,
+                has_material_order_or_reg_catalyst=has_order_reg,
+                catalyst_age_hours=cat_age,
+                catalyst_summary=cat_summary,
+                sector_index_chg_pct=sec_chg,
+            )
+        )
+
+    return {
+        "target_day": target_day,
+        "cutoff_time": eff_cutoff,
+        "is_replay": is_replay,
+        "intra_interval": intra_interval,
+        "macro": macro,
+        "candidates": candidates,
+        "intra_bundles": intra_bundles,
+        "feed_warnings": feed_warnings,
+    }

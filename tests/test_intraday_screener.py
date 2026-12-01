@@ -1,0 +1,567 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+from streamlit.testing.v1 import AppTest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+import core.intraday_screener as isc
+import core.intraday_screener_feeds as isf
+import core.intraday_screener_paper as isp
+from core.utils import IST, ist_epoch_sec
+
+
+def _make_valid_candidate(
+    ticker: str = "TATAMOTORS",
+    sector: str = "AUTO",
+    direction_bias: str = "LONG",
+    **overrides,
+) -> isc.StockCandidate:
+    """Create a baseline valid StockCandidate passing all Stages 1–4 for Long or Short."""
+    if direction_bias == "LONG":
+        defaults = dict(
+            ticker=ticker,
+            sector=sector,
+            series="EQ",
+            is_fno=True,
+            adv_20d=2_500_000.0,
+            turnover_20d_inr=2_500_000_000.0,
+            today_turnover_inr=450_000_000.0,
+            ltp=985.0,
+            prev_close=960.0,  # +2.60%
+            day_open=965.0,
+            best_bid=984.90,
+            best_ask=985.10,  # spread ~0.02% <= 0.10%
+            daily_atr_14=24.0,  # Rel ATR = 2.437% in [1.5%, 3.5%]
+            upper_circuit_limit=1056.0,
+            lower_circuit_limit=864.0,
+            or_high=980.0,
+            or_low=968.0,  # OR% = 1.24% <= 0.75 * 2.437% = 1.827%
+            vwap=975.0,
+            pullback_5m_low=974.0,  # >= 975 * 0.9985 = 973.54
+            bounce_5m_high=985.5,
+            current_15m_volume=600_000.0,
+            avg_15m_vol_20d=300_000.0,  # 2.0x >= 1.5x
+            stock_chg_pct=2.60,
+            catalyst_type=isc.CATALYST_ORDER_WIN_REGULATORY,
+            has_material_order_or_reg_catalyst=True,
+            catalyst_age_hours=3.0,
+            sector_index_chg_pct=0.75,
+        )
+    else:
+        defaults = dict(
+            ticker=ticker,
+            sector=sector,
+            series="EQ",
+            is_fno=True,
+            adv_20d=2_000_000.0,
+            turnover_20d_inr=2_000_000_000.0,
+            today_turnover_inr=350_000_000.0,
+            ltp=940.0,
+            prev_close=965.0,  # -2.59%
+            day_open=960.0,
+            best_bid=939.80,
+            best_ask=940.10,
+            daily_atr_14=22.0,  # Rel ATR = 2.34%
+            upper_circuit_limit=1061.5,
+            lower_circuit_limit=868.5,
+            or_high=954.0,
+            or_low=942.0,  # OR% = 1.27% <= 0.75 * 2.34% = 1.755%
+            vwap=948.0,
+            pullback_5m_low=939.0,
+            bounce_5m_high=949.0,  # <= 948 * 1.0015 = 949.42
+            current_15m_volume=500_000.0,
+            avg_15m_vol_20d=250_000.0,  # 2.0x
+            stock_chg_pct=-2.59,
+            sector_index_chg_pct=-0.65,
+        )
+    defaults.update(overrides)
+    return isc.StockCandidate(**defaults)
+
+
+def _make_macro(**overrides) -> isc.MacroSnapshot:
+    defaults = dict(
+        sp500_chg_pct=0.80,
+        nasdaq_chg_pct=1.10,
+        gift_nifty_chg_pct=0.55,
+        brent_crude_chg_pct=-0.40,
+        usdinr_chg_pct=-0.10,
+        nifty_ltp=24200.0,
+        nifty_prev_close=24100.0,
+        nifty_chg_pct=0.41,
+        nifty_range_pct=0.65,
+        nifty_range_window="09:15-10:00",
+        india_vix=13.5,
+        india_vix_prev_close=13.3,
+        india_vix_chg_pct=1.5,
+    )
+    defaults.update(overrides)
+    return isc.MacroSnapshot(**defaults)
+
+
+class TestIntradayScreenerEngine(unittest.TestCase):
+    def test_session_state_machine_ist_windows(self):
+        holidays = {date(2026, 12, 25)}
+        d = date(2026, 12, 1)  # Tuesday trading day
+
+        cases = [
+            (datetime(2026, 12, 1, 8, 45), isc.SESSION_PRE_MARKET_MACRO, True, False, False),
+            (datetime(2026, 12, 1, 9, 4), isc.SESSION_PRE_OPEN_COLLECTION, True, False, False),
+            (datetime(2026, 12, 1, 9, 10), isc.SESSION_EQUILIBRIUM_PRICE, True, False, False),
+            (datetime(2026, 12, 1, 9, 20), isc.SESSION_OPENING_RANGE, True, False, False),
+            (datetime(2026, 12, 1, 9, 32), isc.SESSION_PRIMARY_SCREENER, False, True, False),
+            (datetime(2026, 12, 1, 11, 0), isc.SESSION_ACTIVE_MONITORING, False, True, False),
+            (datetime(2026, 12, 1, 14, 45), isc.SESSION_MANAGE_ONLY, False, False, False),
+            (datetime(2026, 12, 1, 15, 15), isc.SESSION_MIS_SQUAREOFF, True, False, True),
+            (datetime(2026, 12, 1, 16, 0), isc.SESSION_MARKET_CLOSED, True, False, True),
+            (datetime(2026, 12, 25, 10, 0), isc.SESSION_MARKET_CLOSED, True, False, False),
+            (datetime(2026, 12, 5, 10, 0), isc.SESSION_MARKET_CLOSED, True, False, False),  # Saturday
+        ]
+        for dt_naive, exp_state, exp_freeze, exp_entry, exp_sq in cases:
+            info = isc.resolve_session_state(dt_naive, holidays_set=holidays)
+            self.assertEqual(info.state, exp_state, msg=f"Failed for {dt_naive}")
+            self.assertEqual(info.trading_freeze, exp_freeze)
+            self.assertEqual(info.allow_new_entries, exp_entry)
+            self.assertEqual(info.must_squareoff, exp_sq)
+        self.assertEqual(d.weekday(), 1)
+
+    def test_wilder_atr_14(self):
+        # 15 constant-range bars with TR = 10 -> ATR_14 == 10.0; bar 16 with TR = 24 -> (10*13 + 24)/14 = 11.0
+        closes = [100.0] * 16
+        highs = [105.0] * 15 + [112.0]
+        lows = [95.0] * 15 + [88.0]  # last bar H-L = 24
+        atr = isc.compute_wilder_atr(highs, lows, closes, period=14)
+        self.assertIsNotNone(atr)
+        self.assertAlmostEqual(atr, 11.0, places=6)
+        self.assertIsNone(isc.compute_wilder_atr(highs[:14], lows[:14], closes[:14], period=14))
+
+    def test_stage1_regulatory_exclusions(self):
+        cfg = isc.ScreenerConfig()
+        ok, reasons, _ = isc.evaluate_stage1_regulatory(_make_valid_candidate(), cfg)
+        self.assertTrue(ok)
+        self.assertEqual(reasons, [])
+
+        bad_cases = [
+            ("BE_series", dict(series="BE"), "SERIES_REJECTED:BE"),
+            ("BZ_series", dict(series="BZ"), "SERIES_REJECTED:BZ"),
+            ("ST_series", dict(series="ST"), "SERIES_REJECTED:ST"),
+            ("XT_series", dict(series="XT"), "SERIES_REJECTED:XT"),
+            ("SM_series", dict(series="SM"), "SERIES_REJECTED:SM"),
+            ("st_asm", dict(in_short_term_asm=True), "SURVEILLANCE_ST_ASM"),
+            ("lt_asm", dict(in_long_term_asm=True), "SURVEILLANCE_LT_ASM"),
+            ("gsm", dict(in_gsm=True), "SURVEILLANCE_GSM"),
+            ("cash_5pct_band", dict(is_fno=False, static_band_pct=5.0), "STATIC_BAND_LE_5PCT"),
+            ("near_upper_circuit", dict(ltp=995.0, upper_circuit_limit=1000.0, daily_atr_14=20.0), "CIRCUIT_PROXIMITY_UPPER"),
+            ("near_lower_circuit", dict(ltp=905.0, lower_circuit_limit=900.0, daily_atr_14=20.0), "CIRCUIT_PROXIMITY_LOWER"),
+            ("low_adv", dict(adv_20d=99_999.0), "LIQUIDITY_ADV_20D_LOW"),
+            ("low_turnover", dict(turnover_20d_inr=49_999_999.0, today_turnover_inr=10_000_000.0), "LIQUIDITY_TURNOVER_LOW"),
+            ("ex_date_split", dict(has_unadjusted_corp_action_ex_date=True), "CORP_ACTION_EX_DATE"),
+        ]
+        for label, kw, exp_code in bad_cases:
+            ok, reasons, _ = isc.evaluate_stage1_regulatory(_make_valid_candidate(**kw), cfg)
+            self.assertFalse(ok, msg=label)
+            self.assertIn(exp_code, reasons, msg=label)
+
+    def test_stage2_microstructure_and_statutory_edge(self):
+        cfg = isc.ScreenerConfig()
+        ok, reasons, m = isc.evaluate_stage2_microstructure(_make_valid_candidate(), cfg)
+        self.assertTrue(ok)
+        self.assertEqual(reasons, [])
+        self.assertGreater(m["statutory_edge_ratio"], 15.0)
+
+        # Wide bid-ask spread > 0.10%
+        ok_sp, r_sp, _ = isc.evaluate_stage2_microstructure(
+            _make_valid_candidate(best_bid=980.0, best_ask=981.50),
+            cfg,
+        )
+        self.assertFalse(ok_sp)
+        self.assertIn("BID_ASK_SPREAD_WIDE", r_sp)
+
+        # Low relative ATR (< 1.50%)
+        ok_lo, r_lo, _ = isc.evaluate_stage2_microstructure(_make_valid_candidate(daily_atr_14=10.0), cfg)
+        self.assertFalse(ok_lo)
+        self.assertIn("REL_ATR_BELOW_MIN", r_lo)
+
+        # High relative ATR (> 3.50%)
+        ok_hi, r_hi, _ = isc.evaluate_stage2_microstructure(_make_valid_candidate(daily_atr_14=40.0), cfg)
+        self.assertFalse(ok_hi)
+        self.assertIn("REL_ATR_ABOVE_MAX", r_hi)
+
+        # Statutory edge ratio < 15.0 when min_rel_atr_pct is lowered
+        relaxed_cfg = isc.ScreenerConfig(min_rel_atr_pct=0.5)
+        ok_edge, r_edge, m_edge = isc.evaluate_stage2_microstructure(
+            _make_valid_candidate(ltp=1000.0, daily_atr_14=6.0),  # 0.6% -> edge ratio = 6 / 0.6 = 10.0 < 15
+            relaxed_cfg,
+        )
+        self.assertFalse(ok_edge)
+        self.assertAlmostEqual(m_edge["statutory_edge_ratio"], 10.0, places=2)
+        self.assertIn("STATUTORY_EDGE_LOW", r_edge)
+
+    def test_stage3_catalyst_freshness_and_sector_cap(self):
+        cfg = isc.ScreenerConfig(max_per_sector=2, max_watchlist_size=5)
+
+        # > 24h old catalyst must score 0 (PRICED_IN)
+        stale_cat = isc.evaluate_stage3_catalyst(
+            _make_valid_candidate(catalyst_age_hours=24.5, earnings_surprise_pct=8.5),
+            direction="LONG",
+            cfg=cfg,
+        )
+        self.assertEqual(stale_cat["catalyst_points"], 0.0)
+        self.assertEqual(stale_cat["catalyst_tag"], "PRICED_IN")
+
+        # Fresh earnings surprise >= ±5% scores 100
+        fresh_earn = isc.evaluate_stage3_catalyst(
+            _make_valid_candidate(catalyst_age_hours=4.0, earnings_surprise_pct=-6.2),
+            direction="SHORT",
+            cfg=cfg,
+        )
+        self.assertEqual(fresh_earn["catalyst_points"], 100.0)
+        self.assertEqual(fresh_earn["catalyst_tag"], isc.CATALYST_EARNINGS_SURPRISE)
+
+        # Sector diversification cap: 3 AUTO stocks + 3 IT stocks -> max 2 AUTO + 2 IT = 4 selected
+        cands = [
+            _make_valid_candidate("MARUTI", sector="AUTO", stock_chg_pct=3.5),
+            _make_valid_candidate("TATAMOTORS", sector="AUTO", stock_chg_pct=3.1),
+            _make_valid_candidate("M&M", sector="AUTO", stock_chg_pct=2.2),  # 3rd AUTO -> capped
+            _make_valid_candidate("INFY", sector="IT", stock_chg_pct=3.0),
+            _make_valid_candidate("TCS", sector="IT", stock_chg_pct=2.8),
+            _make_valid_candidate("WIPRO", sector="IT", stock_chg_pct=2.0),  # 3rd IT -> capped
+        ]
+        out = isc.run_intraday_screener(
+            cands,
+            macro=_make_macro(),
+            config=cfg,
+            now_ist=datetime(2026, 12, 1, 9, 32),
+            holidays_set=set(),
+        )
+        wl = out["payload"]["watchlist"]
+        self.assertEqual(out["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_ACTIVE)
+        self.assertEqual(len(wl), 4)
+        sectors = [item["sector"] for item in wl]
+        self.assertEqual(sectors.count("AUTO"), 2)
+        self.assertEqual(sectors.count("IT"), 2)
+        self.assertNotIn("M&M", [x["ticker"] for x in wl])
+
+    def test_stage4_technicals_long_short_and_exhaustion(self):
+        cfg = isc.ScreenerConfig()
+
+        # Valid Short passes
+        ok_s, d_s, r_s, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate("SHORTY", direction_bias="SHORT"),
+            nifty_chg_pct=0.40,
+            rel_atr_pct=2.34,
+            cfg=cfg,
+        )
+        self.assertTrue(ok_s, msg=r_s)
+        self.assertEqual(d_s, "SHORT")
+
+        # ORB Exhaustion > 0.75 * Rel ATR rejects (OR% = 2.04% > 0.75 * 2.4% = 1.80%)
+        ok_ex, _, r_ex, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate(or_low=980.0, or_high=1000.0),
+            nifty_chg_pct=0.40,
+            rel_atr_pct=2.40,
+            cfg=cfg,
+        )
+        self.assertFalse(ok_ex)
+        self.assertIn("ORB_EXHAUSTION_EXCEEDED", r_ex)
+
+        # 5m pullback below VWAP * 0.9985 rejects Long
+        ok_vw, _, r_vw, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate(vwap=1000.0, ltp=1005.0, pullback_5m_low=997.0),
+            nifty_chg_pct=0.40,
+            rel_atr_pct=2.40,
+            cfg=cfg,
+        )
+        self.assertFalse(ok_vw)
+        self.assertIn("VWAP_PULLBACK_TOO_DEEP", r_vw)
+
+        # Low 15m volume surge (< 1.50x) rejects
+        ok_vol, _, r_vol, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate(current_15m_volume=400_000.0, avg_15m_vol_20d=300_000.0),
+            nifty_chg_pct=0.40,
+            rel_atr_pct=2.40,
+            cfg=cfg,
+        )
+        self.assertFalse(ok_vol)
+        self.assertIn("VOL_SURGE_15M_LOW", r_vol)
+
+    def test_stage5_no_trade_triggers_and_json_contract(self):
+        cfg = isc.ScreenerConfig()
+        cands = [_make_valid_candidate("A", "AUTO"), _make_valid_candidate("B", "IT")]
+
+        # 1. Fewer than 2 passing candidates
+        out_one = isc.run_intraday_screener(cands[:1], macro=_make_macro(), config=cfg)
+        self.assertEqual(out_one["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+        self.assertEqual(out_one["payload"]["watchlist"], [])
+
+        # 2. Nifty range <= 0.30%
+        out_rng = isc.run_intraday_screener(cands, macro=_make_macro(nifty_range_pct=0.28), config=cfg)
+        self.assertEqual(out_rng["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+        self.assertEqual(out_rng["payload"]["watchlist"], [])
+
+        # 3. India VIX spike >= +8.0%
+        out_vix = isc.run_intraday_screener(cands, macro=_make_macro(india_vix_chg_pct=8.2), config=cfg)
+        self.assertEqual(out_vix["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+        self.assertEqual(out_vix["payload"]["watchlist"], [])
+
+        # 4. Active regime JSON contract validation
+        out_ok = isc.run_intraday_screener(
+            cands,
+            macro=_make_macro(),
+            config=cfg,
+            now_ist=datetime(2026, 12, 1, 9, 32),
+            holidays_set=set(),
+        )
+        payload = out_ok["payload"]
+        self.assertEqual(payload["screener_metadata"]["trade_regime"], isc.REGIME_ACTIVE)
+        self.assertEqual(payload["screener_metadata"]["macro_bias"], isc.BIAS_BULLISH)
+        self.assertEqual(len(payload["watchlist"]), 2)
+        ep = payload["watchlist"][0]["execution_parameters"]
+        self.assertIn("entry_trigger_price", ep)
+        self.assertIn("stop_loss_price", ep)
+        self.assertGreater(ep["calculated_quantity"], 0)
+        self.assertLessEqual(ep["total_risk_inr"], 1000.0)
+
+    def test_sebi_position_sizer_exact_math_and_guards(self):
+        # Exact BRD Section 8 example: entry=980, sl=965, cap=100000 -> qty=51, risk=765
+        res_brd = isc.compute_position_size(Decimal("980.00"), Decimal("965.00"), "LONG", Decimal("100000"))
+        self.assertTrue(res_brd["valid"])
+        self.assertEqual(res_brd["quantity"], 51)
+        self.assertAlmostEqual(res_brd["total_risk_inr"], 765.0)
+
+        # Risk-limited case: entry=200, sl=180 -> max_risk=1000/20=50 < cap_qty=50000/200=250 -> qty=50
+        res_risk = isc.compute_position_size(Decimal("200.00"), Decimal("180.00"), "LONG", Decimal("100000"))
+        self.assertTrue(res_risk["valid"])
+        self.assertEqual(res_risk["quantity"], 50)
+
+        # Short trade valid
+        res_short = isc.compute_position_size(Decimal("500.00"), Decimal("510.00"), "SHORT", Decimal("100000"))
+        self.assertTrue(res_short["valid"])
+        self.assertEqual(res_short["quantity"], 100)  # min(1000//10=100, 50000//500=100)
+
+        # Zero-division & wrong-side guards
+        res_zero = isc.compute_position_size(Decimal("500.00"), Decimal("500.00"), "LONG")
+        self.assertFalse(res_zero["valid"])
+        self.assertEqual(res_zero["quantity"], 0)
+
+        res_bad_side = isc.compute_position_size(Decimal("500.00"), Decimal("510.00"), "LONG")
+        self.assertFalse(res_bad_side["valid"])
+        self.assertEqual(res_bad_side["error"], "LONG_SL_NOT_BELOW_ENTRY")
+
+
+class TestScreenerFeedsAndPaperSimulation(unittest.TestCase):
+    def test_daily_baseline_and_intraday_extraction_no_lookahead(self):
+        target_day = date(2026, 12, 1)
+        # Build 25 daily bars before target_day + 1 bar ON target_day (must be excluded from ATR/ADV)
+        ts_days = []
+        highs = []
+        lows = []
+        closes = []
+        vols = []
+        for idx in range(26):
+            d = date(2026, 11, 1) + timedelta(days=idx)
+            ts_days.append(ist_epoch_sec(d, time(9, 15)))
+            if idx < 25:
+                highs.append(1010.0)
+                lows.append(990.0)
+                closes.append(1000.0)
+                vols.append(200_000.0)
+            else:
+                # Target day spike that MUST NOT leak into prior ATR_14 or ADV_20D
+                ts_days[-1] = ist_epoch_sec(target_day, time(9, 15))
+                highs.append(1500.0)
+                lows.append(800.0)
+                closes.append(1200.0)
+                vols.append(9_999_999.0)
+
+        daily_bundle = {
+            "ts_sec": np.array(ts_days, dtype=np.int64),
+            "high": np.array(highs, dtype=np.float64),
+            "low": np.array(lows, dtype=np.float64),
+            "close": np.array(closes, dtype=np.float64),
+            "volume": np.array(vols, dtype=np.float64),
+        }
+        stats = isf._compute_daily_baseline_stats(daily_bundle, target_day)
+        self.assertAlmostEqual(stats["atr_14"], 20.0, places=5)
+        self.assertAlmostEqual(stats["adv_20d"], 200_000.0, places=2)
+        self.assertAlmostEqual(stats["prev_close"], 1000.0, places=2)
+
+        # Build 1m intraday bars for target_day from 09:15 to 09:35
+        intra_ts = []
+        o_l, h_l, l_l, c_l, v_l = [], [], [], [], []
+        for m in range(21):
+            t = (datetime.combine(target_day, time(9, 15)) + timedelta(minutes=m)).time()
+            intra_ts.append(ist_epoch_sec(target_day, t))
+            if m < 15:
+                o_l.append(1000.0)
+                h_l.append(1015.0 if m == 5 else 1010.0)
+                l_l.append(995.0 if m == 2 else 1000.0)
+                c_l.append(1008.0)
+                v_l.append(20_000.0)
+            else:
+                o_l.append(1008.0)
+                h_l.append(1014.0)
+                l_l.append(1004.0)
+                c_l.append(1012.0)
+                v_l.append(10_000.0)
+
+        intra_bundle = {
+            "ts_sec": np.array(intra_ts, dtype=np.int64),
+            "open": np.array(o_l, dtype=np.float64),
+            "high": np.array(h_l, dtype=np.float64),
+            "low": np.array(l_l, dtype=np.float64),
+            "close": np.array(c_l, dtype=np.float64),
+            "volume": np.array(v_l, dtype=np.float64),
+        }
+        tech = isf._extract_intraday_technicals(intra_bundle, target_day, cutoff_time=time(9, 34))
+        self.assertAlmostEqual(tech["or_high"], 1015.0)
+        self.assertAlmostEqual(tech["or_low"], 995.0)
+        self.assertAlmostEqual(tech["current_15m_volume"], 300_000.0)
+        self.assertAlmostEqual(tech["pullback_5m_low"], 1004.0)
+
+    def test_paper_simulation_entry_sl_mis_squareoff_and_idempotency(self):
+        target_day = date(2026, 12, 1)
+        payload = {
+            "screener_metadata": {"trade_regime": "ACTIVE", "macro_bias": "BULLISH"},
+            "watchlist": [
+                {
+                    "rank": 1,
+                    "ticker": "RELIANCE",
+                    "sector": "ENERGY",
+                    "direction": "LONG",
+                    "execution_parameters": {
+                        "entry_trigger_price": 1000.0,
+                        "stop_loss_price": 985.0,
+                        "calculated_quantity": 50,
+                    },
+                },
+                {
+                    "rank": 2,
+                    "ticker": "INFY",
+                    "sector": "IT",
+                    "direction": "SHORT",
+                    "execution_parameters": {
+                        "entry_trigger_price": 1500.0,
+                        "stop_loss_price": 1515.0,
+                        "calculated_quantity": 30,
+                    },
+                },
+            ],
+        }
+
+        # RELIANCE triggers at 10:00 (1000.0) and closes at 15:10 MIS_SQUAREOFF (1020.0) -> +1000 gross
+        # INFY triggers at 10:05 (1500.0) and hits SL at 10:30 (1515.0) -> -450 gross
+        rel_bars = [
+            (time(9, 40), 995.0, 998.0, 994.0, 996.0),
+            (time(10, 0), 998.0, 1002.0, 997.0, 1001.0),
+            (time(15, 10), 1018.0, 1022.0, 1017.0, 1020.0),
+        ]
+        infy_bars = [
+            (time(10, 5), 1502.0, 1503.0, 1499.0, 1500.0),
+            (time(10, 30), 1512.0, 1517.0, 1511.0, 1516.0),
+            (time(15, 10), 1520.0, 1522.0, 1518.0, 1519.0),
+        ]
+
+        def _to_bundle(bars):
+            return {
+                "ts_sec": np.array([ist_epoch_sec(target_day, t) for t, *_ in bars], dtype=np.int64),
+                "open": np.array([b[1] for b in bars], dtype=np.float64),
+                "high": np.array([b[2] for b in bars], dtype=np.float64),
+                "low": np.array([b[3] for b in bars], dtype=np.float64),
+                "close": np.array([b[4] for b in bars], dtype=np.float64),
+            }
+
+        bundles = {"RELIANCE.NS": _to_bundle(rel_bars), "INFY.NS": _to_bundle(infy_bars)}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            trades_1, events_1 = isp.evaluate_and_record_paper_watchlist(
+                payload, bundles, target_day=target_day, cutoff_time=time(15, 15), log_dir=tmp_dir
+            )
+            self.assertEqual(len(trades_1), 2)
+            rel_row = trades_1[trades_1["Ticker"] == "RELIANCE"].iloc[0]
+            infy_row = trades_1[trades_1["Ticker"] == "INFY"].iloc[0]
+
+            self.assertEqual(rel_row["Status"], "CLOSED")
+            self.assertEqual(rel_row["Exit_Reason"], "MIS_SQUAREOFF")
+            self.assertAlmostEqual(float(rel_row["Gross_PnL_INR"]), 1000.0, places=2)
+            self.assertLess(float(rel_row["Net_PnL_INR"]), 1000.0)
+
+            self.assertEqual(infy_row["Status"], "CLOSED")
+            self.assertEqual(infy_row["Exit_Reason"], "STOP_LOSS")
+            self.assertAlmostEqual(float(infy_row["Gross_PnL_INR"]), -450.0, places=2)
+
+            # Second identical evaluation must be strictly idempotent (same row & event count)
+            trades_2, events_2 = isp.evaluate_and_record_paper_watchlist(
+                payload, bundles, target_day=target_day, cutoff_time=time(15, 15), log_dir=tmp_dir
+            )
+            self.assertEqual(len(trades_2), len(trades_1))
+            self.assertEqual(len(events_2), len(events_1))
+            self.assertTrue((tmp_dir / f"watchlist_{target_day.isoformat()}.json").exists())
+
+
+class TestIntradayScreenerUI(unittest.TestCase):
+    def test_streamlit_page_smoke_and_run(self):
+        page_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "app_pages", "intraday_screener.py")
+        )
+        fake_inputs = {
+            "target_day": date(2026, 12, 1),
+            "cutoff_time": time(10, 15),
+            "is_replay": True,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [
+                _make_valid_candidate("TATAMOTORS", "AUTO"),
+                _make_valid_candidate("INFY", "IT"),
+            ],
+            "intra_bundles": {},
+            "feed_warnings": [],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            at = AppTest.from_file(page_path, default_timeout=15)
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=date(2026, 12, 1)),
+                patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_inputs),
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", Path(tmp)),
+            ):
+                at.run()
+                self.assertEqual(list(at.exception), [])
+                run_btns = [b for b in at.button if b.label == "Run screener"]
+                self.assertEqual(len(run_btns), 1)
+                run_btns[0].click().run()
+                self.assertEqual(list(at.exception), [])
+                self.assertIsNotNone(at.session_state.isv2_result)
+                self.assertEqual(
+                    at.session_state.isv2_result["payload"]["screener_metadata"]["trade_regime"],
+                    isc.REGIME_ACTIVE,
+                )
+                self.assertEqual(len(at.session_state.isv2_result["payload"]["watchlist"]), 2)
+
+    def test_app_navigation_switches_to_new_screener_page(self):
+        app_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app.py"))
+        at = AppTest.from_file(app_path, default_timeout=15)
+        with (
+            patch("core.holidays.get_holidays", return_value=set()),
+            patch("core.holidays.get_previous_trading_day", return_value=date(2026, 12, 1)),
+            patch("core.universe.get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+        ):
+            at.run()
+            self.assertEqual(list(at.exception), [])
+            at.switch_page("app_pages/intraday_screener.py").run()
+            self.assertEqual(list(at.exception), [])
+            self.assertTrue(any("Intraday Stock Screener" in t.value for t in at.title))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
