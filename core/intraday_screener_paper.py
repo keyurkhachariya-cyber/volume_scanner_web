@@ -74,6 +74,65 @@ def _strip_ns(sym: str) -> str:
     return (sym or "").strip().upper().removesuffix(".NS").removesuffix(".BO")
 
 
+def _compute_pnl_components(
+    direction: str,
+    entry_px: float,
+    mark_px: float,
+    qty: int,
+) -> Tuple[float, float, float]:
+    """Return `(gross_inr, round_trip_costs_inr, net_inr)` with exact `gross - costs == net` at 2 decimals."""
+    dir_u = (direction or "").strip().upper()
+    gross_r = round(((mark_px - entry_px) if dir_u == "LONG" else (entry_px - mark_px)) * float(qty), 2)
+    costs_r = round(0.5 * STATUTORY_ROUND_TRIP_FRICTION_RATE * (entry_px + mark_px) * float(qty), 2)
+    net_r = round(gross_r - costs_r, 2)
+    return gross_r, costs_r, net_r
+
+
+def _normalize_paper_trades_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure schema completeness and reconcile legacy `OPEN` rows where `Costs_INR`/`Net_PnL_INR` were left 0."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=PAPER_TRADE_COLUMNS)
+    out = df.copy()
+    for col in PAPER_TRADE_COLUMNS:
+        if col not in out.columns:
+            out[col] = None
+    out = out[PAPER_TRADE_COLUMNS]
+
+    num_cols = ["Gross_PnL_INR", "Costs_INR", "Net_PnL_INR", "Live_MTM_INR", "Entry_Price", "Exit_Price", "Live_LTP", "Quantity"]
+    for col in num_cols:
+        out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0.0)
+
+    for idx in out.index:
+        status = str(out.at[idx, "Status"] or "").strip().upper()
+        if status == "OPEN":
+            costs_val = float(out.at[idx, "Costs_INR"])
+            net_val = float(out.at[idx, "Net_PnL_INR"])
+            entry_px = float(out.at[idx, "Entry_Price"])
+            live_ltp = float(out.at[idx, "Live_LTP"]) or entry_px
+            qty = int(round(float(out.at[idx, "Quantity"])))
+            if costs_val == 0.0 and entry_px > 0.0 and live_ltp > 0.0 and qty > 0:
+                gross_r, costs_r, net_r = _compute_pnl_components(
+                    str(out.at[idx, "Direction"] or ""),
+                    entry_px,
+                    live_ltp,
+                    qty,
+                )
+                out.at[idx, "Gross_PnL_INR"] = gross_r
+                out.at[idx, "Costs_INR"] = costs_r
+                out.at[idx, "Net_PnL_INR"] = net_r
+                out.at[idx, "Live_MTM_INR"] = net_r
+            elif net_val == 0.0 and (float(out.at[idx, "Gross_PnL_INR"]) != 0.0 or costs_val != 0.0):
+                reconciled_net = round(float(out.at[idx, "Gross_PnL_INR"]) - costs_val, 2)
+                out.at[idx, "Net_PnL_INR"] = reconciled_net
+                out.at[idx, "Live_MTM_INR"] = reconciled_net
+        elif status in ("PENDING_TRIGGER", "SKIPPED"):
+            out.at[idx, "Gross_PnL_INR"] = 0.0
+            out.at[idx, "Costs_INR"] = 0.0
+            out.at[idx, "Net_PnL_INR"] = 0.0
+            out.at[idx, "Live_MTM_INR"] = 0.0
+    return out
+
+
 def make_paper_trade_key(target_day: date, ticker: str, direction: str) -> str:
     return f"{target_day.isoformat()}__{_strip_ns(ticker)}__{(direction or '').strip().upper()}"
 
@@ -95,10 +154,7 @@ def load_paper_trades(log_dir: Path = DEFAULT_PAPER_DIR) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame(columns=PAPER_TRADE_COLUMNS)
     df = pd.read_csv(path)
-    for col in PAPER_TRADE_COLUMNS:
-        if col not in df.columns:
-            df[col] = None
-    return df[PAPER_TRADE_COLUMNS]
+    return _normalize_paper_trades_df(df)
 
 
 def load_paper_events(log_dir: Path = DEFAULT_PAPER_DIR) -> pd.DataFrame:
@@ -112,11 +168,29 @@ def load_paper_events(log_dir: Path = DEFAULT_PAPER_DIR) -> pd.DataFrame:
     return df[PAPER_EVENT_COLUMNS]
 
 
-def clear_paper_logs(log_dir: Path = DEFAULT_PAPER_DIR) -> None:
-    for fname in (PAPER_TRADES_FILENAME, PAPER_EVENTS_FILENAME):
+def clear_paper_logs(log_dir: Path = DEFAULT_PAPER_DIR, date_filter: Optional[date] = None) -> None:
+    """Clear all paper trade/event logs, or only entries matching `date_filter` when supplied."""
+    if date_filter is None:
+        for fname in (PAPER_TRADES_FILENAME, PAPER_EVENTS_FILENAME):
+            p = log_dir / fname
+            if p.exists():
+                p.unlink()
+        return
+
+    day_str = date_filter.isoformat()
+    for fname, loader, cols in (
+        (PAPER_TRADES_FILENAME, load_paper_trades, PAPER_TRADE_COLUMNS),
+        (PAPER_EVENTS_FILENAME, load_paper_events, PAPER_EVENT_COLUMNS),
+    ):
         p = log_dir / fname
-        if p.exists():
+        if not p.exists():
+            continue
+        df = loader(log_dir=log_dir)
+        kept = df[df["Date"].astype(str) != day_str][cols] if not df.empty else pd.DataFrame(columns=cols)
+        if kept.empty:
             p.unlink()
+        else:
+            kept.to_csv(p, index=False)
 
 
 def _simulate_single_watchlist_item(
@@ -287,17 +361,15 @@ def _simulate_single_watchlist_item(
             else:
                 continue
 
-            gross = ((exit_px - entry_px) if direction == "LONG" else (entry_px - exit_px)) * float(qty)
-            costs = 0.5 * STATUTORY_ROUND_TRIP_FRICTION_RATE * (entry_px + exit_px) * float(qty)
-            net = gross - costs
+            gross_r, costs_r, net_r = _compute_pnl_components(direction, entry_px, exit_px, qty)
             row["Status"] = "CLOSED"
             row["Exit_Time"] = bar_label
             row["Exit_Price"] = round(exit_px, 2)
             row["Exit_Reason"] = exit_reason
-            row["Gross_PnL_INR"] = round(gross, 2)
-            row["Costs_INR"] = round(costs, 2)
-            row["Net_PnL_INR"] = round(net, 2)
-            row["Live_MTM_INR"] = round(net, 2)
+            row["Gross_PnL_INR"] = gross_r
+            row["Costs_INR"] = costs_r
+            row["Net_PnL_INR"] = net_r
+            row["Live_MTM_INR"] = net_r
             events.append(
                 {
                     "Event_At": now_str,
@@ -310,7 +382,7 @@ def _simulate_single_watchlist_item(
                     "Price": round(exit_px, 2),
                     "Quantity": qty,
                     "Reason": exit_reason,
-                    "Net_PnL_INR": round(net, 2),
+                    "Net_PnL_INR": net_r,
                 }
             )
             closed = True
@@ -318,10 +390,11 @@ def _simulate_single_watchlist_item(
 
     if entered and not closed:
         ltp = float(row["Live_LTP"] or entry_px)
-        gross_mtm = ((ltp - entry_px) if direction == "LONG" else (entry_px - ltp)) * float(qty)
-        est_cost = STATUTORY_ROUND_TRIP_FRICTION_RATE * ltp * float(qty)
-        row["Live_MTM_INR"] = round(gross_mtm - est_cost, 2)
-        row["Gross_PnL_INR"] = round(gross_mtm, 2)
+        gross_mtm, est_cost, net_mtm = _compute_pnl_components(direction, entry_px, ltp, qty)
+        row["Gross_PnL_INR"] = gross_mtm
+        row["Costs_INR"] = est_cost
+        row["Net_PnL_INR"] = net_mtm
+        row["Live_MTM_INR"] = net_mtm
     elif not entered and not closed and cutoff_time >= _ACTIVE_ENTRY_CUTOFF:
         row["Status"] = "SKIPPED"
         row["Exit_Reason"] = "NO_TRIGGER_BEFORE_1430"
@@ -335,16 +408,26 @@ def evaluate_and_record_paper_watchlist(
     target_day: date,
     cutoff_time: time,
     log_dir: Path = DEFAULT_PAPER_DIR,
+    replace_date: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Evaluate all watchlist items against intraday bars and persist idempotently to CSV/JSON logs.
-    Already CLOSED/SKIPPED trades from prior ticks on the same `Trade_Key` are preserved unchanged.
+    - When `replace_date=True` (fresh screener run), prior trades/events for `target_day` are replaced
+      while all other logged dates remain intact.
+    - When `replace_date=False` (live monitor refresh), CLOSED/SKIPPED rows are preserved unchanged.
     """
     log_dir.mkdir(parents=True, exist_ok=True)
     save_watchlist_json_snapshot(payload, target_day=target_day, log_dir=log_dir)
 
     existing_trades = load_paper_trades(log_dir=log_dir)
     existing_events = load_paper_events(log_dir=log_dir)
+
+    day_str = target_day.isoformat()
+    if replace_date:
+        if not existing_trades.empty:
+            existing_trades = existing_trades[existing_trades["Date"].astype(str) != day_str]
+        if not existing_events.empty:
+            existing_events = existing_events[existing_events["Date"].astype(str) != day_str]
 
     trades_by_key: Dict[str, Dict[str, Any]] = {}
     for rec in existing_trades.to_dict("records"):
@@ -385,6 +468,7 @@ def evaluate_and_record_paper_watchlist(
     trades_df = pd.DataFrame(list(trades_by_key.values()), columns=PAPER_TRADE_COLUMNS)
     if not trades_df.empty:
         trades_df = trades_df.sort_values(["Date", "Rank", "Ticker"], ascending=[False, True, True]).reset_index(drop=True)
+    trades_df = _normalize_paper_trades_df(trades_df)
     trades_df.to_csv(log_dir / PAPER_TRADES_FILENAME, index=False)
 
     if new_events:
@@ -396,3 +480,120 @@ def evaluate_and_record_paper_watchlist(
     events_df.to_csv(log_dir / PAPER_EVENTS_FILENAME, index=False)
 
     return trades_df, events_df
+
+
+def summarize_paper_pnl(
+    trades_df: Optional[pd.DataFrame],
+    date_filter: Optional[date] = None,
+) -> Dict[str, Any]:
+    """
+    Compute realized (CLOSED), unrealized MTM (OPEN), and combined Net P&L metrics.
+    Guarantees `total_gross_inr - total_costs_inr == total_net_inr` across active/closed positions.
+    """
+    norm = _normalize_paper_trades_df(trades_df) if trades_df is not None else pd.DataFrame(columns=PAPER_TRADE_COLUMNS)
+    if date_filter is not None and not norm.empty:
+        norm = norm[norm["Date"].astype(str) == date_filter.isoformat()].copy()
+
+    if norm.empty:
+        return {
+            "total_trades": 0,
+            "closed_count": 0,
+            "open_count": 0,
+            "pending_count": 0,
+            "skipped_count": 0,
+            "wins": 0,
+            "losses": 0,
+            "breakeven": 0,
+            "win_rate_pct": 0.0,
+            "realized_gross_inr": 0.0,
+            "realized_costs_inr": 0.0,
+            "realized_net_inr": 0.0,
+            "unrealized_gross_inr": 0.0,
+            "unrealized_costs_inr": 0.0,
+            "unrealized_net_inr": 0.0,
+            "total_gross_inr": 0.0,
+            "total_costs_inr": 0.0,
+            "total_net_inr": 0.0,
+        }
+
+    status_u = norm["Status"].astype(str).str.strip().str.upper()
+    closed_df = norm[status_u == "CLOSED"]
+    open_df = norm[status_u == "OPEN"]
+    pending_df = norm[status_u == "PENDING_TRIGGER"]
+    skipped_df = norm[status_u == "SKIPPED"]
+
+    realized_gross = round(float(closed_df["Gross_PnL_INR"].sum()), 2)
+    realized_costs = round(float(closed_df["Costs_INR"].sum()), 2)
+    realized_net = round(float(closed_df["Net_PnL_INR"].sum()), 2)
+
+    unrealized_gross = round(float(open_df["Gross_PnL_INR"].sum()), 2)
+    unrealized_costs = round(float(open_df["Costs_INR"].sum()), 2)
+    unrealized_net = round(float(open_df["Net_PnL_INR"].sum()), 2)
+
+    closed_count = int(len(closed_df))
+    wins = int((closed_df["Net_PnL_INR"] > 0).sum()) if closed_count else 0
+    losses = int((closed_df["Net_PnL_INR"] < 0).sum()) if closed_count else 0
+    breakeven = closed_count - wins - losses
+
+    return {
+        "total_trades": int(len(norm)),
+        "closed_count": closed_count,
+        "open_count": int(len(open_df)),
+        "pending_count": int(len(pending_df)),
+        "skipped_count": int(len(skipped_df)),
+        "wins": wins,
+        "losses": losses,
+        "breakeven": breakeven,
+        "win_rate_pct": round((wins / closed_count) * 100.0, 1) if closed_count else 0.0,
+        "realized_gross_inr": realized_gross,
+        "realized_costs_inr": realized_costs,
+        "realized_net_inr": realized_net,
+        "unrealized_gross_inr": unrealized_gross,
+        "unrealized_costs_inr": unrealized_costs,
+        "unrealized_net_inr": unrealized_net,
+        "total_gross_inr": round(realized_gross + unrealized_gross, 2),
+        "total_costs_inr": round(realized_costs + unrealized_costs, 2),
+        "total_net_inr": round(realized_net + unrealized_net, 2),
+    }
+
+
+def summarize_paper_by_date(trades_df: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """Return per-session daily breakdown sorted descending by `Date`."""
+    cols = [
+        "Date",
+        "Trades",
+        "Closed",
+        "Open",
+        "Pending",
+        "Skipped",
+        "Wins",
+        "Realized_Net_INR",
+        "Open_MTM_INR",
+        "Costs_INR",
+        "Combined_Net_INR",
+    ]
+    norm = _normalize_paper_trades_df(trades_df) if trades_df is not None else pd.DataFrame(columns=PAPER_TRADE_COLUMNS)
+    if norm.empty:
+        return pd.DataFrame(columns=cols)
+
+    rows: List[Dict[str, Any]] = []
+    unique_days = sorted({str(d) for d in norm["Date"].tolist() if str(d).strip()}, reverse=True)
+    for d_str in unique_days:
+        sub = norm[norm["Date"].astype(str) == d_str]
+        s = summarize_paper_pnl(sub)
+        rows.append(
+            {
+                "Date": d_str,
+                "Trades": s["total_trades"],
+                "Closed": s["closed_count"],
+                "Open": s["open_count"],
+                "Pending": s["pending_count"],
+                "Skipped": s["skipped_count"],
+                "Wins": s["wins"],
+                "Realized_Net_INR": s["realized_net_inr"],
+                "Open_MTM_INR": s["unrealized_net_inr"],
+                "Costs_INR": s["total_costs_inr"],
+                "Combined_Net_INR": s["total_net_inr"],
+            }
+        )
+    return pd.DataFrame(rows, columns=cols)

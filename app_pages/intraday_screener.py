@@ -96,6 +96,70 @@ def _get_active_ws_status(source_label: str, use_live_ws: bool) -> Optional[Dict
     return None
 
 
+def _resolve_paper_sim_cutoff(
+    target_day: date,
+    selection_cutoff: time,
+    is_replay: bool,
+    now_ist_dt: datetime,
+) -> time:
+    """
+    Resolve paper trade simulation end cutoff.
+    In Historical Replay mode, candidate selection respects `selection_cutoff` (zero lookahead),
+    while the paper simulator advances forward through the full session (up to 15:20 IST, or
+    current IST time if replaying earlier today).
+    """
+    if not is_replay:
+        return selection_cutoff
+    eod_sim = time(15, 20)
+    if target_day < now_ist_dt.date() or now_ist_dt.time() >= eod_sim:
+        return eod_sim
+    return max(selection_cutoff, min(now_ist_dt.time(), eod_sim))
+
+
+def _format_signed_inr(val: float) -> str:
+    """Format INR currency with leading +/- sign before the rupee symbol."""
+    v = round(float(val or 0.0), 2)
+    if v > 0:
+        return f"+₹{v:,.2f}"
+    if v < 0:
+        return f"-₹{abs(v):,.2f}"
+    return "₹0.00"
+
+
+def _prepare_paper_positions_display(df: pd.DataFrame, include_date: bool) -> pd.DataFrame:
+    """Format paper positions DataFrame with left-to-right trade flow and clean blank markers."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    ordered_cols = (["Date"] if include_date else []) + [
+        "Ticker",
+        "Direction",
+        "Status",
+        "Quantity",
+        "Entry_Time",
+        "Entry_Price",
+        "Stop_Loss",
+        "Exit_Time",
+        "Exit_Price",
+        "Live_LTP",
+        "Exit_Reason",
+        "Gross_PnL_INR",
+        "Costs_INR",
+        "Net_PnL_INR",
+        "Sector",
+        "Rank",
+        "Entry_Trigger",
+    ]
+    available = [c for c in ordered_cols if c in df.columns]
+    disp = df[available].copy()
+    for txt_col in ("Entry_Time", "Exit_Time", "Exit_Reason"):
+        if txt_col in disp.columns:
+            disp[txt_col] = disp[txt_col].fillna("—").replace({"": "—", "nan": "—", "None": "—"})
+    for px_col in ("Entry_Price", "Exit_Price", "Live_LTP"):
+        if px_col in disp.columns:
+            disp[px_col] = disp[px_col].where(pd.to_numeric(disp[px_col], errors="coerce").fillna(0.0) > 0.0, None)
+    return disp
+
+
 def _parse_manual_catalysts(df: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     if df is None or df.empty:
@@ -408,17 +472,25 @@ if run_clicked:
             now_ist=eval_dt,
             holidays_set=holidays_set,
         )
+        paper_sim_cutoff = _resolve_paper_sim_cutoff(
+            target_day=bundle_inputs["target_day"],
+            selection_cutoff=bundle_inputs["cutoff_time"],
+            is_replay=bool(bundle_inputs["is_replay"]),
+            now_ist_dt=now_ist,
+        )
         trades_df, events_df = screener_paper.evaluate_and_record_paper_watchlist(
             payload=screener_out["payload"],
             intra_bundles=bundle_inputs["intra_bundles"],
             target_day=bundle_inputs["target_day"],
-            cutoff_time=bundle_inputs["cutoff_time"],
+            cutoff_time=paper_sim_cutoff,
             log_dir=screener_paper.DEFAULT_PAPER_DIR,
+            replace_date=True,
         )
         st.session_state.isv2_result = screener_out
         st.session_state.isv2_feed_meta = {
             "target_day": bundle_inputs["target_day"].isoformat(),
             "cutoff_time": bundle_inputs["cutoff_time"].strftime("%H:%M"),
+            "paper_cutoff_time": paper_sim_cutoff.strftime("%H:%M"),
             "is_replay": bundle_inputs["is_replay"],
             "intra_interval": bundle_inputs["intra_interval"],
             "feed_warnings": bundle_inputs["feed_warnings"],
@@ -636,7 +708,13 @@ else:
 
             mon_col1, mon_col2 = st.columns([3, 1], vertical_alignment="center")
             with mon_col1:
-                if live_ws_stat and live_ws_stat.get("ws_connected"):
+                if is_replay_flag and meta_info:
+                    sim_to = meta_info.get("paper_cutoff_time") or "15:20"
+                    st.caption(
+                        f":material/history: Historical replay ({mon_day.isoformat()}) · "
+                        f"Selected @ {meta_info.get('cutoff_time')} -> Simulated through {sim_to} IST"
+                    )
+                elif live_ws_stat and live_ws_stat.get("ws_connected"):
                     st.caption(
                         f":material/bolt: Live WSS active ({data_source}) · {live_ws_stat.get('ticks', 0):,} ticks · "
                         f"Last checked {mon_now.strftime('%H:%M:%S IST')}"
@@ -677,12 +755,23 @@ else:
                     provider=mon_provider,
                     is_replay=is_replay_flag,
                 )
+                poll_cutoff = (
+                    _resolve_paper_sim_cutoff(
+                        mon_day,
+                        time.fromisoformat(meta_info["cutoff_time"]),
+                        True,
+                        mon_now,
+                    )
+                    if is_replay_flag and meta_info
+                    else mon_now.time()
+                )
                 trades_new, events_new = screener_paper.evaluate_and_record_paper_watchlist(
                     payload=payload,
                     intra_bundles=mon_bundles,
                     target_day=mon_day,
-                    cutoff_time=mon_now.time() if not is_replay_flag else time.fromisoformat(meta_info["cutoff_time"]),
+                    cutoff_time=poll_cutoff,
                     log_dir=screener_paper.DEFAULT_PAPER_DIR,
+                    replace_date=False,
                 )
                 st.session_state.isv2_paper_trades = trades_new
                 st.session_state.isv2_paper_events = events_new
@@ -702,24 +791,164 @@ else:
             if events_df is None:
                 events_df = screener_paper.load_paper_events(screener_paper.DEFAULT_PAPER_DIR)
 
-            p_col1, p_col2, p_col3, p_col4 = st.columns(4)
-            total_net = float(pd.to_numeric(trades_df["Net_PnL_INR"], errors="coerce").fillna(0).sum()) if not trades_df.empty else 0.0
-            open_cnt = int((trades_df["Status"] == "OPEN").sum()) if not trades_df.empty else 0
-            closed_cnt = int((trades_df["Status"] == "CLOSED").sum()) if not trades_df.empty else 0
-            p_col1.metric("Paper net P&L", f"₹{total_net:,.2f}", border=True)
-            p_col2.metric("Open positions", open_cnt, border=True)
-            p_col3.metric("Closed positions", closed_cnt, border=True)
-            with p_col4:
-                if st.button("Clear paper logs", icon=":material/delete:", width="stretch", key="isv2_clear_paper"):
+            active_session_day = mon_day
+            if not meta_info and not trades_df.empty:
+                latest_str = sorted({str(d) for d in trades_df["Date"].tolist() if str(d).strip()}, reverse=True)
+                if latest_str:
+                    active_session_day = date.fromisoformat(latest_str[0])
+
+            ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([2.6, 1.1, 1.1], vertical_alignment="center")
+            with ctrl_col1:
+                scope_choice = st.segmented_control(
+                    "Paper P&L scope",
+                    options=["session", "all"],
+                    default="session",
+                    required=True,
+                    format_func=lambda opt: (
+                        f"This session ({active_session_day.isoformat()})" if opt == "session" else "All logged dates"
+                    ),
+                    label_visibility="collapsed",
+                    key="isv2_paper_scope",
+                ) or "session"
+            with ctrl_col2:
+                if st.button(
+                    f"Clear {active_session_day.strftime('%d %b')}",
+                    icon=":material/backspace:",
+                    width="stretch",
+                    key="isv2_clear_paper_session",
+                ):
+                    screener_paper.clear_paper_logs(screener_paper.DEFAULT_PAPER_DIR, date_filter=active_session_day)
+                    st.session_state.isv2_paper_trades = screener_paper.load_paper_trades(screener_paper.DEFAULT_PAPER_DIR)
+                    st.session_state.isv2_paper_events = screener_paper.load_paper_events(screener_paper.DEFAULT_PAPER_DIR)
+                    st.rerun()
+            with ctrl_col3:
+                if st.button(
+                    "Clear all logs",
+                    icon=":material/delete:",
+                    width="stretch",
+                    key="isv2_clear_paper",
+                ):
                     screener_paper.clear_paper_logs(screener_paper.DEFAULT_PAPER_DIR)
                     st.session_state.isv2_paper_trades = screener_paper.load_paper_trades(screener_paper.DEFAULT_PAPER_DIR)
                     st.session_state.isv2_paper_events = screener_paper.load_paper_events(screener_paper.DEFAULT_PAPER_DIR)
                     st.rerun()
 
+            date_scope = active_session_day if scope_choice == "session" else None
+            pnl_summary = screener_paper.summarize_paper_pnl(trades_df, date_filter=date_scope)
+            scoped_trades = (
+                trades_df[trades_df["Date"].astype(str) == active_session_day.isoformat()].reset_index(drop=True)
+                if (date_scope is not None and not trades_df.empty)
+                else trades_df
+            )
+            scoped_events = (
+                events_df[events_df["Date"].astype(str) == active_session_day.isoformat()].reset_index(drop=True)
+                if (date_scope is not None and not events_df.empty)
+                else events_df
+            )
+
+            with st.container(horizontal=True):
+                st.metric(
+                    "Realized net (Closed)",
+                    _format_signed_inr(pnl_summary["realized_net_inr"]),
+                    delta=f"Gross {_format_signed_inr(pnl_summary['realized_gross_inr'])} · Costs ₹{pnl_summary['realized_costs_inr']:,.2f}",
+                    delta_color="green" if pnl_summary["realized_net_inr"] > 0 else ("red" if pnl_summary["realized_net_inr"] < 0 else "off"),
+                    delta_arrow="off",
+                    border=True,
+                    help="Net realized P&L across CLOSED positions after 6 bps round-trip statutory friction.",
+                )
+                st.metric(
+                    "Unrealized MTM (Open)",
+                    _format_signed_inr(pnl_summary["unrealized_net_inr"]),
+                    delta=f"{pnl_summary['open_count']} open · Est. costs ₹{pnl_summary['unrealized_costs_inr']:,.2f}",
+                    delta_color="green" if pnl_summary["unrealized_net_inr"] > 0 else ("red" if pnl_summary["unrealized_net_inr"] < 0 else "off"),
+                    delta_arrow="off",
+                    border=True,
+                    help="Mark-to-market Net P&L on OPEN positions at Live LTP, net of estimated 6 bps exit friction.",
+                )
+                st.metric(
+                    "Combined net P&L",
+                    _format_signed_inr(pnl_summary["total_net_inr"]),
+                    delta=f"Gross {_format_signed_inr(pnl_summary['total_gross_inr'])} · Costs ₹{pnl_summary['total_costs_inr']:,.2f}",
+                    delta_color="green" if pnl_summary["total_net_inr"] > 0 else ("red" if pnl_summary["total_net_inr"] < 0 else "off"),
+                    delta_arrow="off",
+                    border=True,
+                    help="Realized closed P&L + Unrealized open MTM. Matches the exact sum of the Net P&L column below.",
+                )
+                st.metric(
+                    "Book breakdown",
+                    f"{pnl_summary['closed_count']}C · {pnl_summary['open_count']}O · {pnl_summary['pending_count']}P · {pnl_summary['skipped_count']}S",
+                    delta=(
+                        f"Win rate {pnl_summary['win_rate_pct']:.1f}% ({pnl_summary['wins']}W / {pnl_summary['losses']}L)"
+                        if pnl_summary["closed_count"] > 0
+                        else "No closed exits yet"
+                    ),
+                    delta_color="off",
+                    delta_arrow="off",
+                    border=True,
+                    help="C = Closed, O = Open, P = Pending trigger, S = Skipped after 14:30 IST.",
+                )
+
+            if scope_choice == "all" and not trades_df.empty:
+                daily_summary = screener_paper.summarize_paper_by_date(trades_df)
+                if len(daily_summary) > 1 or not daily_summary.empty:
+                    st.subheader("Daily paper P&L summary")
+                    st.dataframe(
+                        daily_summary,
+                        hide_index=True,
+                        column_config={
+                            "Realized_Net_INR": st.column_config.NumberColumn("Realized net", format="₹%.2f"),
+                            "Open_MTM_INR": st.column_config.NumberColumn("Open MTM", format="₹%.2f"),
+                            "Costs_INR": st.column_config.NumberColumn("Costs", format="₹%.2f"),
+                            "Combined_Net_INR": st.column_config.NumberColumn("Combined net", format="₹%.2f"),
+                        },
+                    )
+
             st.subheader("Simulated MIS positions (09:35–15:20 IST)")
-            st.dataframe(trades_df, hide_index=True)
+            if scoped_trades.empty:
+                st.info(
+                    f"No simulated positions recorded for {active_session_day.isoformat()}."
+                    if scope_choice == "session"
+                    else "No simulated paper positions recorded yet."
+                )
+            else:
+                disp_trades = _prepare_paper_positions_display(scoped_trades, include_date=(scope_choice == "all"))
+                st.dataframe(
+                    disp_trades,
+                    hide_index=True,
+                    column_config={
+                        "Date": st.column_config.TextColumn("Date"),
+                        "Ticker": st.column_config.TextColumn("Ticker"),
+                        "Direction": st.column_config.TextColumn("Side"),
+                        "Status": st.column_config.TextColumn("Status"),
+                        "Quantity": st.column_config.NumberColumn("Qty", format="%d"),
+                        "Entry_Time": st.column_config.TextColumn("Entry"),
+                        "Entry_Price": st.column_config.NumberColumn("Entry ₹", format="₹%.2f"),
+                        "Stop_Loss": st.column_config.NumberColumn("SL ₹", format="₹%.2f"),
+                        "Exit_Time": st.column_config.TextColumn("Exit"),
+                        "Exit_Price": st.column_config.NumberColumn("Exit ₹", format="₹%.2f"),
+                        "Live_LTP": st.column_config.NumberColumn("LTP ₹", format="₹%.2f"),
+                        "Exit_Reason": st.column_config.TextColumn("Reason"),
+                        "Gross_PnL_INR": st.column_config.NumberColumn("Gross P&L", format="₹%.2f"),
+                        "Costs_INR": st.column_config.NumberColumn("Costs (6 bps)", format="₹%.2f"),
+                        "Net_PnL_INR": st.column_config.NumberColumn("Net P&L", format="₹%.2f"),
+                        "Sector": st.column_config.TextColumn("Sector"),
+                        "Rank": st.column_config.NumberColumn("Rank", format="#%d"),
+                        "Entry_Trigger": st.column_config.NumberColumn("Trigger ₹", format="₹%.2f"),
+                    },
+                )
+
             with st.expander("Paper execution event log", expanded=False):
-                st.dataframe(events_df, hide_index=True)
+                if scoped_events.empty:
+                    st.caption("No entry/exit execution events in this view.")
+                else:
+                    st.dataframe(
+                        scoped_events,
+                        hide_index=True,
+                        column_config={
+                            "Price": st.column_config.NumberColumn("Price ₹", format="₹%.2f"),
+                            "Net_PnL_INR": st.column_config.NumberColumn("Net P&L", format="₹%.2f"),
+                        },
+                    )
 
         _render_live_paper_monitor()
 

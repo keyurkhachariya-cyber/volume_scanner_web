@@ -962,6 +962,279 @@ class TestIntradayScreenerUI(unittest.TestCase):
                 self.assertIsNotNone(trades)
                 self.assertTrue((trades["Status"] == "OPEN").any())
 
+    def test_paper_open_pnl_reconciliation_and_summary(self):
+        target_day = date(2026, 12, 1)
+        payload = {
+            "screener_metadata": {"trade_regime": "ACTIVE", "macro_bias": "BULLISH"},
+            "watchlist": [
+                {
+                    "rank": 1,
+                    "ticker": "RELIANCE",
+                    "sector": "ENERGY",
+                    "direction": "LONG",
+                    "execution_parameters": {
+                        "entry_trigger_price": 1000.0,
+                        "stop_loss_price": 980.0,
+                        "calculated_quantity": 20,
+                    },
+                },
+                {
+                    "rank": 2,
+                    "ticker": "TCS",
+                    "sector": "IT",
+                    "direction": "SHORT",
+                    "execution_parameters": {
+                        "entry_trigger_price": 2000.0,
+                        "stop_loss_price": 2030.0,
+                        "calculated_quantity": 10,
+                    },
+                },
+                {
+                    "rank": 3,
+                    "ticker": "HDFCBANK",
+                    "sector": "FINANCIALS",
+                    "direction": "LONG",
+                    "execution_parameters": {
+                        "entry_trigger_price": 1700.0,
+                        "stop_loss_price": 1680.0,
+                        "calculated_quantity": 15,
+                    },
+                },
+            ],
+        }
+
+        def _bars(rows):
+            return {
+                "ts_sec": np.array([ist_epoch_sec(target_day, t) for t, *_ in rows], dtype=np.int64),
+                "open": np.array([r[1] for r in rows], dtype=np.float64),
+                "high": np.array([r[2] for r in rows], dtype=np.float64),
+                "low": np.array([r[3] for r in rows], dtype=np.float64),
+                "close": np.array([r[4] for r in rows], dtype=np.float64),
+            }
+
+        # RELIANCE hits SL at 10:15 -> CLOSED; TCS triggers short at 10:00 and stays OPEN at 11:00; HDFCBANK never triggers
+        bundles = {
+            "RELIANCE.NS": _bars([(time(9, 45), 999.0, 1002.0, 998.0, 1001.0), (time(10, 15), 982.0, 983.0, 978.0, 979.0)]),
+            "TCS.NS": _bars([(time(10, 0), 2002.0, 2004.0, 1998.0, 1999.0), (time(11, 0), 1995.0, 1997.0, 1990.0, 1992.0)]),
+            "HDFCBANK.NS": _bars([(time(10, 0), 1690.0, 1695.0, 1688.0, 1691.0)]),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            trades_df, _ = isp.evaluate_and_record_paper_watchlist(
+                payload, bundles, target_day=target_day, cutoff_time=time(11, 5), log_dir=tmp_dir
+            )
+            open_row = trades_df[trades_df["Ticker"] == "TCS"].iloc[0]
+            closed_row = trades_df[trades_df["Ticker"] == "RELIANCE"].iloc[0]
+            pend_row = trades_df[trades_df["Ticker"] == "HDFCBANK"].iloc[0]
+
+            self.assertEqual(open_row["Status"], "OPEN")
+            self.assertGreater(float(open_row["Costs_INR"]), 0.0)
+            self.assertAlmostEqual(
+                float(open_row["Gross_PnL_INR"]) - float(open_row["Costs_INR"]),
+                float(open_row["Net_PnL_INR"]),
+                places=2,
+            )
+            self.assertAlmostEqual(float(open_row["Net_PnL_INR"]), float(open_row["Live_MTM_INR"]), places=2)
+
+            self.assertEqual(closed_row["Status"], "CLOSED")
+            self.assertEqual(pend_row["Status"], "PENDING_TRIGGER")
+            self.assertAlmostEqual(float(pend_row["Net_PnL_INR"]), 0.0, places=2)
+
+            summary = isp.summarize_paper_pnl(trades_df, date_filter=target_day)
+            self.assertEqual(summary["closed_count"], 1)
+            self.assertEqual(summary["open_count"], 1)
+            self.assertEqual(summary["pending_count"], 1)
+            self.assertAlmostEqual(summary["realized_net_inr"], float(closed_row["Net_PnL_INR"]), places=2)
+            self.assertAlmostEqual(summary["unrealized_net_inr"], float(open_row["Net_PnL_INR"]), places=2)
+            self.assertAlmostEqual(
+                summary["total_net_inr"],
+                round(summary["realized_net_inr"] + summary["unrealized_net_inr"], 2),
+                places=2,
+            )
+            self.assertAlmostEqual(
+                summary["total_gross_inr"] - summary["total_costs_inr"],
+                summary["total_net_inr"],
+                places=2,
+            )
+
+            # Verify legacy CSV with OPEN row missing Costs_INR/Net_PnL_INR auto-reconciles on load
+            legacy_df = trades_df.copy()
+            legacy_df.loc[legacy_df["Ticker"] == "TCS", "Costs_INR"] = 0.0
+            legacy_df.loc[legacy_df["Ticker"] == "TCS", "Net_PnL_INR"] = 0.0
+            legacy_df.to_csv(tmp_dir / isp.PAPER_TRADES_FILENAME, index=False)
+            reloaded = isp.load_paper_trades(tmp_dir)
+            reloaded_open = reloaded[reloaded["Ticker"] == "TCS"].iloc[0]
+            self.assertGreater(float(reloaded_open["Costs_INR"]), 0.0)
+            self.assertAlmostEqual(float(reloaded_open["Net_PnL_INR"]), float(open_row["Net_PnL_INR"]), places=2)
+
+    def test_paper_replace_date_preserves_other_dates_and_daily_summary(self):
+        day1 = date(2026, 11, 28)
+        day2 = date(2026, 12, 1)
+
+        def _payload(ticker):
+            return {
+                "screener_metadata": {"trade_regime": "ACTIVE", "macro_bias": "BULLISH"},
+                "watchlist": [
+                    {
+                        "rank": 1,
+                        "ticker": ticker,
+                        "sector": "AUTO",
+                        "direction": "LONG",
+                        "execution_parameters": {
+                            "entry_trigger_price": 500.0,
+                            "stop_loss_price": 490.0,
+                            "calculated_quantity": 20,
+                        },
+                    }
+                ],
+            }
+
+        def _bundles(day_d, ticker):
+            return {
+                f"{ticker}.NS": {
+                    "ts_sec": np.array(
+                        [ist_epoch_sec(day_d, time(9, 45)), ist_epoch_sec(day_d, time(15, 10))],
+                        dtype=np.int64,
+                    ),
+                    "open": np.array([499.0, 512.0]),
+                    "high": np.array([502.0, 515.0]),
+                    "low": np.array([498.0, 510.0]),
+                    "close": np.array([501.0, 514.0]),
+                }
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            isp.evaluate_and_record_paper_watchlist(
+                _payload("STOCKA"), _bundles(day1, "STOCKA"), target_day=day1, cutoff_time=time(15, 20), log_dir=tmp_dir
+            )
+            isp.evaluate_and_record_paper_watchlist(
+                _payload("STOCKB"), _bundles(day2, "STOCKB"), target_day=day2, cutoff_time=time(15, 20), log_dir=tmp_dir
+            )
+            # Re-run day2 with replace_date=True -> STOCKB replaced by STOCKC, day1 STOCKA intact
+            trades_after, _ = isp.evaluate_and_record_paper_watchlist(
+                _payload("STOCKC"),
+                _bundles(day2, "STOCKC"),
+                target_day=day2,
+                cutoff_time=time(15, 20),
+                log_dir=tmp_dir,
+                replace_date=True,
+            )
+            self.assertEqual(set(trades_after["Ticker"]), {"STOCKA", "STOCKC"})
+
+            daily = isp.summarize_paper_by_date(trades_after)
+            self.assertEqual(list(daily["Date"]), [day2.isoformat(), day1.isoformat()])
+
+            # Scoped clear removes only day2 logs and preserves day1
+            isp.clear_paper_logs(tmp_dir, date_filter=day2)
+            remaining = isp.load_paper_trades(tmp_dir)
+            self.assertEqual(set(remaining["Date"].astype(str)), {day1.isoformat()})
+
+    def test_ui_replay_at_0935_simulates_full_session_and_scoping(self):
+        page_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "app_pages", "intraday_screener.py")
+        )
+        prev_day = date(2026, 11, 28)
+        replay_day = date(2026, 11, 30)
+
+        def _mk_bars(day_d, exit_close):
+            return {
+                "ts_sec": np.array(
+                    [
+                        ist_epoch_sec(day_d, time(9, 20)),
+                        ist_epoch_sec(day_d, time(9, 45)),
+                        ist_epoch_sec(day_d, time(15, 10)),
+                    ],
+                    dtype=np.int64,
+                ),
+                "open": np.array([972.0, 979.0, 995.0]),
+                "high": np.array([978.0, 983.0, exit_close + 2.0]),
+                "low": np.array([970.0, 978.0, exit_close - 2.0]),
+                "close": np.array([976.0, 982.0, exit_close]),
+                "volume": np.array([10000.0, 15000.0, 20000.0]),
+            }
+
+        fake_replay_inputs = {
+            "target_day": replay_day,
+            "cutoff_time": time(9, 35),
+            "is_replay": True,
+            "intra_interval": "5m",
+            "macro": _make_macro(),
+            "candidates": [
+                _make_valid_candidate("TATAMOTORS", "AUTO"),
+                _make_valid_candidate("INFY", "IT"),
+            ],
+            "intra_bundles": {
+                "TATAMOTORS.NS": _mk_bars(replay_day, 1002.0),
+                "INFY.NS": _mk_bars(replay_day, 996.0),
+            },
+            "feed_warnings": [],
+            "ws_status": {},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Pre-seed an earlier trading date so both "session" and "all" scopes have data
+            isp.evaluate_and_record_paper_watchlist(
+                {
+                    "screener_metadata": {"trade_regime": "ACTIVE", "macro_bias": "BULLISH"},
+                    "watchlist": [
+                        {
+                            "rank": 1,
+                            "ticker": "OLDSTOCK",
+                            "sector": "AUTO",
+                            "direction": "LONG",
+                            "execution_parameters": {
+                                "entry_trigger_price": 980.0,
+                                "stop_loss_price": 965.0,
+                                "calculated_quantity": 10,
+                            },
+                        }
+                    ],
+                },
+                {"OLDSTOCK.NS": _mk_bars(prev_day, 990.0)},
+                target_day=prev_day,
+                cutoff_time=time(15, 20),
+                log_dir=tmp_dir,
+            )
+
+            at = AppTest.from_file(page_path, default_timeout=15)
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=replay_day),
+                patch("core.holidays.is_wss_active_window", return_value=False),
+                patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_replay_inputs),
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", tmp_dir),
+            ):
+                at.run()
+                [c for c in at.segmented_control if c.label == "Session mode"][0].set_value("Historical Replay").run()
+                self.assertEqual(list(at.exception), [])
+
+                [b for b in at.button if b.label == "Run screener"][0].click().run()
+                self.assertEqual(list(at.exception), [])
+
+                meta = at.session_state.isv2_feed_meta
+                self.assertEqual(meta["cutoff_time"], "09:35")
+                self.assertEqual(meta["paper_cutoff_time"], "15:20")
+
+                trades = at.session_state.isv2_paper_trades
+                replay_rows = trades[trades["Date"] == replay_day.isoformat()]
+                self.assertEqual(len(replay_rows), 2)
+                self.assertTrue((replay_rows["Status"] == "CLOSED").all())
+                self.assertTrue((replay_rows["Exit_Reason"] == "MIS_SQUAREOFF").all())
+
+                metric_labels = {m.label for m in at.metric}
+                self.assertIn("Realized net (Closed)", metric_labels)
+                self.assertIn("Unrealized MTM (Open)", metric_labels)
+                self.assertIn("Combined net P&L", metric_labels)
+                self.assertIn("Book breakdown", metric_labels)
+
+                # Switch Paper P&L scope from "session" to "all"
+                [c for c in at.segmented_control if c.label == "Paper P&L scope"][0].set_value("all").run()
+                self.assertEqual(list(at.exception), [])
+                self.assertTrue(any("Daily paper P&L summary" in sh.value for sh in at.subheader))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
