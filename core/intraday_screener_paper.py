@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import date, datetime, time
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -34,6 +34,9 @@ PAPER_TRADE_COLUMNS: List[str] = [
     "Sector",
     "Rank",
     "Direction",
+    "Source",
+    "Radar_Time",
+    "Active_From",
     "Quantity",
     "Status",
     "Entry_Trigger",
@@ -88,6 +91,22 @@ def _compute_pnl_components(
     return gross_r, costs_r, net_r
 
 
+def _parse_active_from(val: Any) -> time:
+    """Parse `Active_From` ('HH:MM' or `time`), clamped to >= 09:35 IST."""
+    if isinstance(val, time):
+        t_val = val
+    else:
+        raw = str(val or "").strip()
+        t_val = _ACTIVE_ENTRY_START
+        if raw and raw.lower() not in ("nan", "none"):
+            try:
+                parts = raw.split(":")
+                t_val = time(int(parts[0]), int(parts[1]))
+            except Exception:
+                t_val = _ACTIVE_ENTRY_START
+    return t_val if t_val >= _ACTIVE_ENTRY_START else _ACTIVE_ENTRY_START
+
+
 def _normalize_paper_trades_df(df: pd.DataFrame) -> pd.DataFrame:
     """Ensure schema completeness and reconcile legacy `OPEN` rows where `Costs_INR`/`Net_PnL_INR` were left 0."""
     if df is None or df.empty:
@@ -97,6 +116,19 @@ def _normalize_paper_trades_df(df: pd.DataFrame) -> pd.DataFrame:
         if col not in out.columns:
             out[col] = None
     out = out[PAPER_TRADE_COLUMNS]
+
+    out["Source"] = out["Source"].fillna("PRIMARY_0935").replace({"": "PRIMARY_0935", "nan": "PRIMARY_0935", "None": "PRIMARY_0935"})
+    out["Active_From"] = (
+        out["Active_From"]
+        .fillna("09:35")
+        .replace({"": "09:35", "nan": "09:35", "None": "09:35"})
+    )
+    out["Radar_Time"] = (
+        out["Radar_Time"]
+        .fillna(out["Active_From"])
+        .replace({"": None, "nan": None, "None": None})
+        .fillna(out["Active_From"])
+    )
 
     num_cols = ["Gross_PnL_INR", "Costs_INR", "Net_PnL_INR", "Live_MTM_INR", "Entry_Price", "Exit_Price", "Live_LTP", "Quantity"]
     for col in num_cols:
@@ -145,8 +177,206 @@ def save_watchlist_json_snapshot(
     """Persist the daily Section 8 JSON contract artifact under `intraday_screener_logs/`."""
     log_dir.mkdir(parents=True, exist_ok=True)
     out_path = log_dir / f"watchlist_{target_day.isoformat()}.json"
-    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     return out_path
+
+
+def save_primary_session_lock(
+    target_day: date,
+    screener_out: Dict[str, Any],
+    feed_meta: Dict[str, Any],
+    log_dir: Path = DEFAULT_PAPER_DIR,
+) -> Path:
+    """Persist the locked daily primary screener output & metadata (`session_lock_YYYY-MM-DD.json`)."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = log_dir / f"session_lock_{target_day.isoformat()}.json"
+    record = {
+        "target_day": target_day.isoformat(),
+        "locked_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+        "screener_out": screener_out,
+        "feed_meta": feed_meta,
+    }
+    lock_path.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+    return lock_path
+
+
+def load_primary_session_lock(
+    target_day: date,
+    log_dir: Path = DEFAULT_PAPER_DIR,
+) -> Optional[Dict[str, Any]]:
+    """Load the locked daily primary screener output if it exists and is valid."""
+    lock_path = log_dir / f"session_lock_{target_day.isoformat()}.json"
+    if not lock_path.exists():
+        return None
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("screener_out"), dict) and isinstance(data.get("feed_meta"), dict):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def clear_primary_session_lock(target_day: date, log_dir: Path = DEFAULT_PAPER_DIR) -> None:
+    """Remove the locked daily session state so the primary 09:35 watchlist can be regenerated."""
+    for fname in (f"session_lock_{target_day.isoformat()}.json", f"watchlist_{target_day.isoformat()}.json"):
+        p = log_dir / fname
+        if p.exists():
+            p.unlink()
+
+
+def load_radar_history(
+    target_day: date,
+    log_dir: Path = DEFAULT_PAPER_DIR,
+) -> Dict[str, Dict[str, Any]]:
+    """Load persisted daily mid-day radar sighting timestamps (`radar_history_YYYY-MM-DD.json`)."""
+    p = log_dir / f"radar_history_{target_day.isoformat()}.json"
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def clear_radar_history(target_day: date, log_dir: Path = DEFAULT_PAPER_DIR) -> None:
+    """Clear the persisted daily mid-day radar timeline for `target_day`."""
+    p = log_dir / f"radar_history_{target_day.isoformat()}.json"
+    if p.exists():
+        p.unlink()
+
+
+def record_radar_sightings(
+    target_day: date,
+    watchlist: List[Dict[str, Any]],
+    seen_at: datetime,
+    log_dir: Path = DEFAULT_PAPER_DIR,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Record/update first-seen & active-streak IST timestamps for mid-day radar picks.
+    Preserves `first_seen_at` & `first_seen_ltp` from the earliest time a stock qualified
+    on `target_day`, tracks continuous streaks if a symbol drops & re-enters, and updates
+    `radar_history_YYYY-MM-DD.json`.
+    """
+    log_dir.mkdir(parents=True, exist_ok=True)
+    history = load_radar_history(target_day=target_day, log_dir=log_dir)
+
+    seen_ist = seen_at.astimezone(IST) if seen_at.tzinfo is not None else seen_at
+    time_full = f"{seen_ist.strftime('%H:%M:%S')} IST"
+    time_hhmm = seen_ist.strftime("%H:%M")
+
+    seen_keys: Set[str] = set()
+    for item in (watchlist or []):
+        tkr = _strip_ns(str(item.get("ticker") or ""))
+        direction = str(item.get("direction") or "").strip().upper()
+        if not tkr or not direction:
+            continue
+        k = f"{tkr}__{direction}"
+        seen_keys.add(k)
+
+        dg = item.get("diagnostics") or {}
+        ep = item.get("execution_parameters") or {}
+        ltp_now = float(dg.get("ltp") or 0.0)
+        trig = float(ep.get("entry_trigger_price") or 0.0)
+
+        prev = history.get(k)
+        if not isinstance(prev, dict):
+            history[k] = {
+                "ticker": tkr,
+                "direction": direction,
+                "sector": str(item.get("sector") or "UNKNOWN"),
+                "first_seen_at": time_full,
+                "first_seen_hhmm": time_hhmm,
+                "first_seen_ltp": round(ltp_now, 2) if ltp_now > 0 else None,
+                "streak_start_at": time_full,
+                "streak_start_hhmm": time_hhmm,
+                "last_seen_at": time_full,
+                "last_seen_hhmm": time_hhmm,
+                "last_ltp": round(ltp_now, 2) if ltp_now > 0 else None,
+                "entry_trigger": round(trig, 2) if trig > 0 else None,
+                "score": round(float(item.get("composite_score") or 0.0), 2),
+                "active_now": True,
+                "seen_scans": 1,
+            }
+        else:
+            if not prev.get("active_now"):
+                prev["streak_start_at"] = time_full
+                prev["streak_start_hhmm"] = time_hhmm
+            prev["last_seen_at"] = time_full
+            prev["last_seen_hhmm"] = time_hhmm
+            if ltp_now > 0:
+                prev["last_ltp"] = round(ltp_now, 2)
+            if trig > 0:
+                prev["entry_trigger"] = round(trig, 2)
+            prev["score"] = round(float(item.get("composite_score") or prev.get("score") or 0.0), 2)
+            prev["active_now"] = True
+            prev["seen_scans"] = int(prev.get("seen_scans") or 0) + 1
+
+    for k, rec in history.items():
+        if k not in seen_keys and isinstance(rec, dict):
+            rec["active_now"] = False
+
+    out_path = log_dir / f"radar_history_{target_day.isoformat()}.json"
+    out_path.write_text(json.dumps(history, indent=2, default=str), encoding="utf-8")
+    return history
+
+
+def radar_history_to_df(
+    history: Optional[Dict[str, Any]],
+    locked_tickers: Optional[Set[str]] = None,
+    book_tickers: Optional[Set[str]] = None,
+) -> pd.DataFrame:
+    """Format daily mid-day radar sighting history ordered by newest `First Seen` first."""
+    cols = [
+        "Ticker",
+        "Direction",
+        "Sector",
+        "First Seen",
+        "Streak Since",
+        "Last Seen",
+        "First LTP",
+        "Last LTP",
+        "Entry Trigger",
+        "Scans",
+        "Active Now",
+        "Status",
+    ]
+    if not history:
+        return pd.DataFrame(columns=cols)
+    rows: List[Dict[str, Any]] = []
+    for rec in history.values():
+        if not isinstance(rec, dict):
+            continue
+        tkr = str(rec.get("ticker") or "").upper()
+        if book_tickers and tkr in book_tickers:
+            stat = "In Paper Book"
+        elif locked_tickers and tkr in locked_tickers:
+            stat = "In 09:35 Lock"
+        elif rec.get("active_now"):
+            stat = "Passing Now"
+        else:
+            stat = "Cooled Off"
+        rows.append(
+            {
+                "Ticker": tkr,
+                "Direction": str(rec.get("direction") or ""),
+                "Sector": str(rec.get("sector") or "UNKNOWN"),
+                "First Seen": str(rec.get("first_seen_at") or "—"),
+                "Streak Since": str(rec.get("streak_start_at") or rec.get("first_seen_at") or "—"),
+                "Last Seen": str(rec.get("last_seen_at") or "—"),
+                "First LTP": rec.get("first_seen_ltp"),
+                "Last LTP": rec.get("last_ltp"),
+                "Entry Trigger": rec.get("entry_trigger"),
+                "Scans": int(rec.get("seen_scans") or 1),
+                "Active Now": bool(rec.get("active_now")),
+                "Status": stat,
+            }
+        )
+    df = pd.DataFrame(rows, columns=cols)
+    if not df.empty:
+        df = df.sort_values(["Active Now", "First Seen", "Ticker"], ascending=[False, False, True]).reset_index(drop=True)
+    return df
 
 
 def load_paper_trades(log_dir: Path = DEFAULT_PAPER_DIR) -> pd.DataFrame:
@@ -198,9 +428,13 @@ def _simulate_single_watchlist_item(
     bundle: Optional[ArrayBundle],
     target_day: date,
     cutoff_time: time,
+    active_from: Optional[time] = None,
+    source: Optional[str] = None,
+    radar_time: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
-    Simulate one watchlist pick chronologically across completed bars on `target_day`.
+    Simulate one watchlist pick chronologically across completed bars on `target_day`,
+    honoring `active_from` (>= 09:35 IST) so mid-day picks never trigger on earlier bars.
     """
     ticker = _strip_ns(str(item.get("ticker") or ""))
     direction = str(item.get("direction") or "").strip().upper()
@@ -210,6 +444,9 @@ def _simulate_single_watchlist_item(
     qty = int(exec_p.get("calculated_quantity") or 0)
     rank = int(item.get("rank") or 0)
     sector = str(item.get("sector") or "UNKNOWN")
+    eff_source = str(source or item.get("source") or "PRIMARY_0935").strip() or "PRIMARY_0935"
+    eff_start = _parse_active_from(active_from if active_from is not None else item.get("active_from"))
+    eff_radar_time = str(radar_time or item.get("radar_time") or eff_start.strftime("%H:%M")).strip()
 
     tkey = make_paper_trade_key(target_day, ticker, direction)
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
@@ -221,6 +458,9 @@ def _simulate_single_watchlist_item(
         "Sector": sector,
         "Rank": rank,
         "Direction": direction,
+        "Source": eff_source,
+        "Radar_Time": eff_radar_time,
+        "Active_From": eff_start.strftime("%H:%M"),
         "Quantity": qty,
         "Status": "PENDING_TRIGGER",
         "Entry_Trigger": entry_trig,
@@ -257,8 +497,13 @@ def _simulate_single_watchlist_item(
     c = bundle["close"]
 
     day_start = ist_epoch_sec(target_day, time(0, 0))
-    start_sec = day_start + 9 * 3600 + 35 * 60
+    start_sec = day_start + eff_start.hour * 3600 + eff_start.minute * 60
     cutoff_sec = day_start + cutoff_time.hour * 3600 + cutoff_time.minute * 60 + cutoff_time.second
+
+    pre_mask = (ts >= day_start) & (ts <= cutoff_sec) & np.isfinite(c) & (c > 0)
+    if pre_mask.any():
+        row["Live_LTP"] = round(float(c[pre_mask][-1]), 2)
+
     mask = (ts >= start_sec) & (ts <= cutoff_sec) & np.isfinite(c) & (c > 0)
     if not mask.any():
         if cutoff_time >= _ACTIVE_ENTRY_CUTOFF:
@@ -307,7 +552,7 @@ def _simulate_single_watchlist_item(
                 closed = True
                 break
 
-            if bar_t < _ACTIVE_ENTRY_START:
+            if bar_t < eff_start:
                 continue
 
             triggered = (
@@ -402,6 +647,24 @@ def _simulate_single_watchlist_item(
     return row, events
 
 
+def _item_from_trade_record(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Reconstruct a watchlist-compatible dict from an existing CSV trade record."""
+    return {
+        "rank": int(float(rec.get("Rank") or 0)),
+        "ticker": _strip_ns(str(rec.get("Ticker") or "")),
+        "sector": str(rec.get("Sector") or "UNKNOWN"),
+        "direction": str(rec.get("Direction") or "").upper(),
+        "source": str(rec.get("Source") or "PRIMARY_0935"),
+        "radar_time": str(rec.get("Radar_Time") or rec.get("Active_From") or "09:35"),
+        "active_from": str(rec.get("Active_From") or "09:35"),
+        "execution_parameters": {
+            "entry_trigger_price": float(rec.get("Entry_Trigger") or 0.0),
+            "stop_loss_price": float(rec.get("Stop_Loss") or 0.0),
+            "calculated_quantity": int(round(float(rec.get("Quantity") or 0))),
+        },
+    }
+
+
 def evaluate_and_record_paper_watchlist(
     payload: Dict[str, Any],
     intra_bundles: Dict[str, ArrayBundle],
@@ -409,15 +672,24 @@ def evaluate_and_record_paper_watchlist(
     cutoff_time: time,
     log_dir: Path = DEFAULT_PAPER_DIR,
     replace_date: bool = False,
+    save_snapshot: bool = True,
+    source_tag: str = "PRIMARY_0935",
+    default_active_from: Optional[time] = None,
+    only_add_new: bool = False,
+    include_existing_active: bool = True,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Evaluate all watchlist items against intraday bars and persist idempotently to CSV/JSON logs.
-    - When `replace_date=True` (fresh screener run), prior trades/events for `target_day` are replaced
-      while all other logged dates remain intact.
-    - When `replace_date=False` (live monitor refresh), CLOSED/SKIPPED rows are preserved unchanged.
+    Evaluate watchlist items against intraday bars and persist idempotently to CSV/JSON logs.
+    - When `replace_date=True` (Replay or explicit Unlock & Relock), prior trades/events for
+      `target_day` are replaced while all other logged dates remain intact.
+    - When `replace_date=False` (default), CLOSED/SKIPPED rows are preserved unchanged, active
+      OPEN/PENDING rows retain their original `Source` & `Active_From`, and any active trades
+      already on disk for `target_day` (e.g. promoted from Live Radar) continue updating when their
+      bars are supplied in `intra_bundles`.
     """
     log_dir.mkdir(parents=True, exist_ok=True)
-    save_watchlist_json_snapshot(payload, target_day=target_day, log_dir=log_dir)
+    if save_snapshot:
+        save_watchlist_json_snapshot(payload, target_day=target_day, log_dir=log_dir)
 
     existing_trades = load_paper_trades(log_dir=log_dir)
     existing_events = load_paper_events(log_dir=log_dir)
@@ -440,16 +712,36 @@ def evaluate_and_record_paper_watchlist(
         for e in existing_events.to_dict("records")
     }
     new_events: List[Dict[str, Any]] = []
+    processed_keys: Set[str] = set()
 
     watchlist = payload.get("watchlist") or []
     for item in watchlist:
         ticker = _strip_ns(str(item.get("ticker") or ""))
         direction = str(item.get("direction") or "").upper()
         tkey = make_paper_trade_key(target_day, ticker, direction)
+        processed_keys.add(tkey)
 
         prev_rec = trades_by_key.get(tkey)
-        if prev_rec is not None and str(prev_rec.get("Status") or "") in ("CLOSED", "SKIPPED"):
-            continue
+        if prev_rec is not None:
+            prev_status = str(prev_rec.get("Status") or "")
+            if prev_status in ("CLOSED", "SKIPPED") or only_add_new:
+                continue
+
+        eff_source = (
+            str(prev_rec.get("Source") or source_tag or item.get("source") or "PRIMARY_0935")
+            if prev_rec is not None
+            else str(item.get("source") or source_tag or "PRIMARY_0935")
+        )
+        eff_active_from = (
+            _parse_active_from(prev_rec.get("Active_From"))
+            if (prev_rec is not None and str(prev_rec.get("Active_From") or "").strip())
+            else _parse_active_from(default_active_from if default_active_from is not None else item.get("active_from"))
+        )
+        eff_radar_time = (
+            str(prev_rec.get("Radar_Time") or "").strip()
+            if (prev_rec is not None and str(prev_rec.get("Radar_Time") or "").strip())
+            else str(item.get("radar_time") or eff_active_from.strftime("%H:%M")).strip()
+        )
 
         bundle = intra_bundles.get(f"{ticker}.NS") or intra_bundles.get(ticker)
         sim_row, sim_events = _simulate_single_watchlist_item(
@@ -457,6 +749,9 @@ def evaluate_and_record_paper_watchlist(
             bundle=bundle,
             target_day=target_day,
             cutoff_time=cutoff_time,
+            active_from=eff_active_from,
+            source=eff_source,
+            radar_time=eff_radar_time,
         )
         trades_by_key[tkey] = sim_row
         for ev in sim_events:
@@ -464,6 +759,33 @@ def evaluate_and_record_paper_watchlist(
             if sig not in seen_event_sigs:
                 seen_event_sigs.add(sig)
                 new_events.append(ev)
+
+    if include_existing_active and not replace_date:
+        for tkey, prev_rec in list(trades_by_key.items()):
+            if tkey in processed_keys or str(prev_rec.get("Date") or "") != day_str:
+                continue
+            if str(prev_rec.get("Status") or "") not in ("OPEN", "PENDING_TRIGGER"):
+                continue
+            ticker = _strip_ns(str(prev_rec.get("Ticker") or ""))
+            bundle = intra_bundles.get(f"{ticker}.NS") or intra_bundles.get(ticker)
+            if bundle is None:
+                continue
+            syn_item = _item_from_trade_record(prev_rec)
+            sim_row, sim_events = _simulate_single_watchlist_item(
+                item=syn_item,
+                bundle=bundle,
+                target_day=target_day,
+                cutoff_time=cutoff_time,
+                active_from=_parse_active_from(prev_rec.get("Active_From")),
+                source=str(prev_rec.get("Source") or "PRIMARY_0935"),
+                radar_time=str(prev_rec.get("Radar_Time") or prev_rec.get("Active_From") or "09:35"),
+            )
+            trades_by_key[tkey] = sim_row
+            for ev in sim_events:
+                sig = (str(ev["Trade_Key"]), str(ev["Event_Type"]), str(ev["Bar_Time"]))
+                if sig not in seen_event_sigs:
+                    seen_event_sigs.add(sig)
+                    new_events.append(ev)
 
     trades_df = pd.DataFrame(list(trades_by_key.values()), columns=PAPER_TRADE_COLUMNS)
     if not trades_df.empty:
@@ -480,6 +802,75 @@ def evaluate_and_record_paper_watchlist(
     events_df.to_csv(log_dir / PAPER_EVENTS_FILENAME, index=False)
 
     return trades_df, events_df
+
+
+def append_radar_picks_to_paper(
+    radar_items: List[Dict[str, Any]],
+    intra_bundles: Dict[str, ArrayBundle],
+    target_day: date,
+    discovery_time: time,
+    eval_cutoff: Optional[time] = None,
+    log_dir: Path = DEFAULT_PAPER_DIR,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Non-destructively promote selected mid-day radar candidates into the paper book.
+    - Existing `OPEN`, `CLOSED`, `SKIPPED`, or `PENDING_TRIGGER` positions for `target_day` are preserved untouched.
+    - Newly added picks set `Source="LIVE_RADAR"` and `Active_From` >= `discovery_time` (zero 09:35 backfilling).
+    - Leaves the daily primary `watchlist_YYYY-MM-DD.json` snapshot untouched.
+    """
+    hist = load_radar_history(target_day=target_day, log_dir=log_dir)
+    enriched: List[Dict[str, Any]] = []
+    for raw_it in (radar_items or []):
+        it = dict(raw_it)
+        if not it.get("radar_time"):
+            tkr = _strip_ns(str(it.get("ticker") or ""))
+            dir_u = str(it.get("direction") or "").strip().upper()
+            h_rec = hist.get(f"{tkr}__{dir_u}")
+            if isinstance(h_rec, dict) and h_rec.get("first_seen_hhmm"):
+                it["radar_time"] = str(h_rec["first_seen_hhmm"])
+        enriched.append(it)
+
+    mini_payload = {"screener_metadata": {}, "watchlist": enriched}
+    return evaluate_and_record_paper_watchlist(
+        payload=mini_payload,
+        intra_bundles=intra_bundles,
+        target_day=target_day,
+        cutoff_time=eval_cutoff or discovery_time,
+        log_dir=log_dir,
+        replace_date=False,
+        save_snapshot=False,
+        source_tag="LIVE_RADAR",
+        default_active_from=_parse_active_from(discovery_time),
+        only_add_new=True,
+        include_existing_active=True,
+    )
+
+
+def get_monitor_tickers_for_day(
+    payload: Optional[Dict[str, Any]],
+    trades_df: Optional[pd.DataFrame],
+    target_day: date,
+) -> List[str]:
+    """Return deduplicated tickers across `payload['watchlist']` and active paper rows for `target_day`."""
+    seen: Set[str] = set()
+    out: List[str] = []
+    for w in ((payload or {}).get("watchlist") or []):
+        tkr = _strip_ns(str(w.get("ticker") or ""))
+        if tkr and tkr not in seen:
+            seen.add(tkr)
+            out.append(tkr)
+    if trades_df is not None and not trades_df.empty:
+        day_str = target_day.isoformat()
+        sub = trades_df[
+            (trades_df["Date"].astype(str) == day_str)
+            & (trades_df["Status"].astype(str).isin(["OPEN", "PENDING_TRIGGER"]))
+        ]
+        for t in sub["Ticker"].tolist():
+            tkr = _strip_ns(str(t or ""))
+            if tkr and tkr not in seen:
+                seen.add(tkr)
+                out.append(tkr)
+    return out
 
 
 def summarize_paper_pnl(

@@ -63,6 +63,8 @@ _NSE_SESSION_CREATED_MONO: float = 0.0
 _NSE_COOLDOWN_UNTIL_MONO: float = 0.0
 _NSE_SESSION_TTL_SEC = 1500.0
 _NSE_BACKOFF_SEC = 120.0
+_NSE_RESP_CACHE: Dict[str, Tuple[float, Any]] = {}
+_NSE_RESP_CACHE_TTL_SEC = 30.0
 
 _SECTOR_INDEX_MAP: Tuple[Tuple[str, str], ...] = (
     ("NIFTY BANK", "BANKING"),
@@ -205,11 +207,16 @@ def _fetch_nse_endpoint(
     api_url: str,
     referer: str = "https://www.nseindia.com/",
     timeout: int = 8,
+    cache_ttl_sec: float = _NSE_RESP_CACHE_TTL_SEC,
 ) -> Any:
-    """Fetch JSON/text from an NSE endpoint with Akamai cooldown protection."""
+    """Fetch JSON/text from an NSE endpoint with short response caching & Akamai cooldown protection."""
     global _NSE_COOLDOWN_UNTIL_MONO, _NSE_SESSION
     now_mono = pytime.monotonic()
     with _NSE_LOCK:
+        if cache_ttl_sec > 0.0:
+            cached_entry = _NSE_RESP_CACHE.get(api_url)
+            if cached_entry is not None and (now_mono - cached_entry[0]) < cache_ttl_sec:
+                return cached_entry[1]
         if now_mono < _NSE_COOLDOWN_UNTIL_MONO:
             raise RuntimeError("NSE feed in cooldown backoff after rate limit.")
 
@@ -232,7 +239,16 @@ def _fetch_nse_endpoint(
             _NSE_SESSION = None
         raise RuntimeError(f"NSE returned HTTP {resp.status_code} for {api_url}")
     resp.raise_for_status()
-    return decode_json_response(resp)
+    decoded = decode_json_response(resp)
+    if cache_ttl_sec > 0.0 and decoded is not None:
+        with _NSE_LOCK:
+            now_store = pytime.monotonic()
+            if len(_NSE_RESP_CACHE) > 64:
+                expired = [k for k, (ts_k, _) in _NSE_RESP_CACHE.items() if (now_store - ts_k) >= cache_ttl_sec]
+                for k in expired:
+                    _NSE_RESP_CACHE.pop(k, None)
+            _NSE_RESP_CACHE[api_url] = (now_store, decoded)
+    return decoded
 
 
 def _read_daily_json_cache(name: str, today: date) -> Optional[Any]:
@@ -609,15 +625,23 @@ def fetch_nse_pre_open_equilibrium() -> Tuple[Dict[str, Dict[str, float]], Optio
         return {}, f"NSE pre-open unavailable ({exc})"
 
 
-def fetch_nse_movers_pool(max_symbols: int = 50) -> Tuple[List[str], Dict[str, Dict[str, Any]], List[str]]:
+def fetch_nse_movers_pool(
+    max_symbols: int = 50,
+    fallback_to_fno: bool = True,
+) -> Tuple[List[str], Dict[str, Dict[str, Any]], List[str]]:
     """
-    Fetch initial screening candidates from NSE Top Gainers, Top Losers, and Volume Shockers.
-    Falls back cleanly to cached F&O universe if NSE endpoints are unreachable.
+    Build a balanced intraday candidate pool from live NSE gainers, losers, and volume shockers,
+    prioritizing liquid F&O names and interleaving round-robin so gainers never crowd out losers
+    or volume shockers. Falls back to static F&O list only when `fallback_to_fno=True`.
     """
     hints: Dict[str, Dict[str, Any]] = {}
-    ordered_syms: List[str] = []
-    seen: Set[str] = set()
     warnings: List[str] = []
+
+    try:
+        fno_syms, fno_src = universe_mod.get_fno_universe(force_refresh=False)
+    except Exception:
+        fno_syms, fno_src = [], "unavailable"
+    fno_set = {_strip_ns(s) for s in fno_syms}
 
     endpoints = (
         (
@@ -637,7 +661,12 @@ def fetch_nse_movers_pool(max_symbols: int = 50) -> Tuple[List[str], Dict[str, D
         ),
     )
 
+    feed_fno: Dict[str, List[str]] = {}
+    feed_other: Dict[str, List[str]] = {}
     for feed_name, url, ref in endpoints:
+        fno_list: List[str] = []
+        other_list: List[str] = []
+        seen_feed: Set[str] = set()
         try:
             payload = _fetch_nse_endpoint(url, referer=ref, timeout=7)
             rows: List[Any] = []
@@ -645,7 +674,7 @@ def fetch_nse_movers_pool(max_symbols: int = 50) -> Tuple[List[str], Dict[str, D
                 if isinstance(payload.get("data"), list):
                     rows = payload["data"]
                 else:
-                    for key in ("NIFTY", "BANKNIFTY", "FOSec", "allSec", "legends"):
+                    for key in ("FOSec", "NIFTY", "BANKNIFTY", "allSec", "legends"):
                         bucket = payload.get(key)
                         if isinstance(bucket, dict) and isinstance(bucket.get("data"), list):
                             rows.extend(bucket["data"])
@@ -658,9 +687,12 @@ def fetch_nse_movers_pool(max_symbols: int = 50) -> Tuple[List[str], Dict[str, D
                 sym = str(row.get("symbol") or "").strip().upper()
                 if not sym or "NIFTY" in sym or "&" == sym:
                     continue
-                if sym not in seen:
-                    seen.add(sym)
-                    ordered_syms.append(sym)
+                if sym not in seen_feed:
+                    seen_feed.add(sym)
+                    if sym in fno_set:
+                        fno_list.append(sym)
+                    else:
+                        other_list.append(sym)
                 hint = hints.setdefault(sym, {})
                 for src_k, dst_k in (
                     ("ltp", "ltp"),
@@ -681,9 +713,30 @@ def fetch_nse_movers_pool(max_symbols: int = 50) -> Tuple[List[str], Dict[str, D
                 hint.setdefault("mover_sources", []).append(feed_name)
         except Exception as exc:
             warnings.append(f"NSE {feed_name}: {exc}")
+        feed_fno[feed_name] = fno_list
+        feed_other[feed_name] = other_list
 
-    if not ordered_syms:
-        fno_syms, fno_src = universe_mod.get_fno_universe(force_refresh=False)
+    ordered_syms: List[str] = []
+    seen_global: Set[str] = set()
+    feed_names = [name for name, _, _ in endpoints]
+    for tier_buckets in (feed_fno, feed_other):
+        max_len = max((len(tier_buckets[n]) for n in feed_names), default=0)
+        for idx in range(max_len):
+            for n in feed_names:
+                bucket = tier_buckets[n]
+                if idx < len(bucket):
+                    sym = bucket[idx]
+                    if sym not in seen_global:
+                        seen_global.add(sym)
+                        ordered_syms.append(sym)
+                        if len(ordered_syms) >= max_symbols:
+                            break
+            if len(ordered_syms) >= max_symbols:
+                break
+        if len(ordered_syms) >= max_symbols:
+            break
+
+    if not ordered_syms and fallback_to_fno and fno_syms:
         ordered_syms = [_strip_ns(s) for s in fno_syms[:max_symbols]]
         warnings.append(f"Using fallback universe ({fno_src}) because live NSE movers feed returned no symbols.")
 
@@ -793,6 +846,7 @@ def _fetch_upstox_depth_and_circuits(
 def fetch_upstox_smartlist_movers(
     access_token: str,
     max_symbols: int = 50,
+    fallback_to_fno: bool = True,
 ) -> Tuple[List[str], Dict[str, Dict[str, Any]], List[str]]:
     """
     Fetch live F&O movers from Upstox `/v2/market/smartlist/futures`
@@ -800,14 +854,14 @@ def fetch_upstox_smartlist_movers(
     """
     tok = (access_token or "").strip()
     if not tok:
-        syms, hints, warns = fetch_nse_movers_pool(max_symbols=max_symbols)
+        syms, hints, warns = fetch_nse_movers_pool(max_symbols=max_symbols, fallback_to_fno=fallback_to_fno)
         warns.insert(0, "Upstox token missing — fell back to NSE movers pool.")
         return syms, hints, warns
 
     try:
         fut_map = get_upstox_nse_fut_map()
     except Exception as exc:
-        syms, hints, warns = fetch_nse_movers_pool(max_symbols=max_symbols)
+        syms, hints, warns = fetch_nse_movers_pool(max_symbols=max_symbols, fallback_to_fno=fallback_to_fno)
         warns.insert(0, f"Upstox F&O master unavailable ({exc}) — fell back to NSE movers pool.")
         return syms, hints, warns
 
@@ -865,7 +919,10 @@ def fetch_upstox_smartlist_movers(
                 hint["nse_pct_chg"] = pct
 
     if not ordered_syms:
-        fb_syms, fb_hints, fb_warns = fetch_nse_movers_pool(max_symbols=max_symbols)
+        fb_syms, fb_hints, fb_warns = fetch_nse_movers_pool(
+            max_symbols=max_symbols,
+            fallback_to_fno=fallback_to_fno,
+        )
         return fb_syms, fb_hints, warnings + fb_warns
 
     return ordered_syms[:max_symbols], hints, warnings
@@ -875,6 +932,7 @@ def fetch_upstox_fno_batch_ranked_pool(
     fno_syms: Sequence[str],
     access_token: str,
     max_symbols: int = 50,
+    fallback_to_fno: bool = True,
 ) -> Tuple[List[str], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Optional[float]]], List[str]]:
     """
     Rank all ~218 NSE F&O cash equities in 1 single Upstox `/v2/market-quote/quotes` GET call
@@ -882,7 +940,10 @@ def fetch_upstox_fno_batch_ranked_pool(
     """
     records, err = _fetch_upstox_batch_quote_records(fno_syms, access_token)
     if not records:
-        fb_syms, fb_hints, fb_warns = fetch_nse_movers_pool(max_symbols=max_symbols)
+        fb_syms, fb_hints, fb_warns = fetch_nse_movers_pool(
+            max_symbols=max_symbols,
+            fallback_to_fno=fallback_to_fno,
+        )
         warns = ([err] if err else []) + fb_warns
         return fb_syms, fb_hints, {}, warns
 
@@ -893,6 +954,8 @@ def fetch_upstox_fno_batch_ranked_pool(
         pct_abs = abs(float(rec["pct_chg"] or 0.0))
         to_cr = max(0.0, float(rec["today_turnover_inr"] or 0.0) / 1e7)
         score = pct_abs * max(0.5, math.log10(max(10.0, to_cr)))
+        if not math.isfinite(score):
+            continue
         scored.append((score, tkr))
         hints[tkr] = {
             "ltp": rec["ltp"],
@@ -982,6 +1045,25 @@ def _fetch_nse_quote_depth_fallback(tickers: List[str], max_calls: int = 12) -> 
     return out
 
 
+def _intraday_slice_mask_no_future(
+    ts_arr: np.ndarray,
+    open_sec: int,
+    upper_sec: int,
+) -> np.ndarray:
+    """Select bars in `[open_sec, upper_sec]`, excluding incomplete future >=5m buckets when prior bars exist."""
+    base_mask = (ts_arr >= open_sec) & (ts_arr <= upper_sec)
+    in_day = ts_arr[ts_arr >= open_sec]
+    if len(in_day) >= 2:
+        diffs = np.diff(np.sort(in_day))
+        pos = diffs[diffs > 0]
+        step = int(np.min(pos)) if len(pos) > 0 else 60
+        if step >= 240:
+            completed = (ts_arr >= open_sec) & (ts_arr + step <= upper_sec)
+            if completed.any():
+                return completed
+    return base_mask
+
+
 def fetch_macro_snapshot(
     target_day: date,
     cutoff_time: time,
@@ -1043,10 +1125,13 @@ def fetch_macro_snapshot(
             vix_prev = _safe_float(all_indices["INDIA VIX"].get("previousClose"))
             vix_daily_chg = _safe_float(all_indices["INDIA VIX"].get("percentChange"))
 
-    # Intraday 1m/5m Nifty 50 & India VIX up to cutoff_time
+    # Intraday Nifty 50 & India VIX synced to equity bar resolution (1m within 6d, else 5m)
+    use_1m_macro = (datetime.now(IST).date() - target_day).days <= 6
+    macro_interval = "1m" if use_1m_macro else "5m"
+    macro_period = "7d" if macro_interval == "1m" else "30d"
     intraday_bundles, _ = active_provider.fetch_bars(
-        [("^NSEI", "7d"), ("^INDIAVIX", "7d")],
-        interval="5m",
+        [("^NSEI", macro_period), ("^INDIAVIX", macro_period)],
+        interval=macro_interval,
         max_workers=2,
     )
     day_start = ist_epoch_sec(target_day, time(0, 0))
@@ -1055,12 +1140,28 @@ def fetch_macro_snapshot(
     range_cap_sec = min(cutoff_sec, day_start + 10 * 3600)
     range_window_label = "09:15-10:00" if cutoff_time >= time(10, 0) else f"09:15-{cutoff_time.strftime('%H:%M')}"
 
+    if macro_interval == "1m":
+        nb_chk = intraday_bundles.get("^NSEI")
+        vb_chk = intraday_bundles.get("^INDIAVIX")
+        has_n = bool(nb_chk and nb_chk.get("ts_sec") is not None and ((nb_chk["ts_sec"] >= open_sec) & (nb_chk["ts_sec"] <= cutoff_sec)).any())
+        has_v = bool(vb_chk and vb_chk.get("ts_sec") is not None and ((vb_chk["ts_sec"] >= open_sec) & (vb_chk["ts_sec"] <= cutoff_sec)).any())
+        missing_sym_tasks = [
+            (sym, "30d")
+            for sym, ok in (("^NSEI", has_n), ("^INDIAVIX", has_v))
+            if not ok
+        ]
+        if missing_sym_tasks:
+            fb_macro, _ = active_provider.fetch_bars(missing_sym_tasks, interval="5m", max_workers=2)
+            for sym, _ in missing_sym_tasks:
+                if fb_macro.get(sym):
+                    intraday_bundles[sym] = fb_macro[sym]
+
     nifty_range_pct: Optional[float] = None
     nifty_intraday_chg: Optional[float] = nifty_daily_chg
     nb = intraday_bundles.get("^NSEI")
     if nb and nb.get("ts_sec") is not None and nb.get("close") is not None:
         ts_n = nb["ts_sec"]
-        mask_cur = (ts_n >= open_sec) & (ts_n <= cutoff_sec)
+        mask_cur = _intraday_slice_mask_no_future(ts_n, open_sec, cutoff_sec)
         if mask_cur.any():
             c_cur = nb["close"][mask_cur]
             valid_c = c_cur[np.isfinite(c_cur) & (c_cur > 0)]
@@ -1068,7 +1169,7 @@ def fetch_macro_snapshot(
                 nifty_last = float(valid_c[-1])
                 if nifty_prev and nifty_prev > 0:
                     nifty_intraday_chg = ((nifty_last - nifty_prev) / nifty_prev) * 100.0
-        mask_rng = (ts_n >= open_sec) & (ts_n <= range_cap_sec)
+        mask_rng = _intraday_slice_mask_no_future(ts_n, open_sec, range_cap_sec)
         if mask_rng.any() and nb.get("high") is not None and nb.get("low") is not None:
             hi_arr = nb["high"][mask_rng]
             lo_arr = nb["low"][mask_rng]
@@ -1084,7 +1185,7 @@ def fetch_macro_snapshot(
     vb = intraday_bundles.get("^INDIAVIX")
     if vb and vb.get("ts_sec") is not None and vb.get("close") is not None:
         ts_v = vb["ts_sec"]
-        mask_v = (ts_v >= open_sec) & (ts_v <= cutoff_sec)
+        mask_v = _intraday_slice_mask_no_future(ts_v, open_sec, cutoff_sec)
         if mask_v.any():
             cv = vb["close"][mask_v]
             valid_cv = cv[np.isfinite(cv) & (cv > 0)]
@@ -1261,23 +1362,38 @@ def _extract_intraday_technicals(
     vwap = float(np.sum(tp[valid_v] * v_s[valid_v]) / np.sum(v_s[valid_v])) if valid_v.any() else None
     today_turnover = float(np.sum(tp[valid_v] * v_s[valid_v])) if valid_v.any() else 0.0
 
-    # Latest completed 5m pullback/bounce low/high (anchored to post-09:25 5m buckets)
-    buckets_5m: Dict[int, Tuple[float, float]] = {}
+    diffs = np.diff(t_s)
+    pos_diffs = diffs[diffs > 0]
+    step_sec = int(np.min(pos_diffs)) if len(pos_diffs) > 0 else 60
+
+    # Latest valid 5m pullback/bounce low/high (skip 1–2m boundary stubs when prior completed 5m bucket exists)
+    buckets_5m: Dict[int, Tuple[float, float, int, int]] = {}
     for ts_val, hi_val, lo_val in zip(t_s, h_s, l_s):
-        b_id = int((int(ts_val) - open_sec) // 300)
+        ts_int = int(ts_val)
+        b_id = (ts_int - open_sec) // 300
         if not np.isfinite(hi_val) or not np.isfinite(lo_val):
             continue
         prev = buckets_5m.get(b_id)
         if prev is None:
-            buckets_5m[b_id] = (float(hi_val), float(lo_val))
+            buckets_5m[b_id] = (float(hi_val), float(lo_val), ts_int, ts_int)
         else:
-            buckets_5m[b_id] = (max(prev[0], float(hi_val)), min(prev[1], float(lo_val)))
+            buckets_5m[b_id] = (
+                max(prev[0], float(hi_val)),
+                min(prev[1], float(lo_val)),
+                min(prev[2], ts_int),
+                max(prev[3], ts_int),
+            )
 
     pullback_5m_low: Optional[float] = None
     bounce_5m_high: Optional[float] = None
     if buckets_5m:
-        latest_b = max(buckets_5m.keys())
-        bounce_5m_high, pullback_5m_low = buckets_5m[latest_b]
+        sorted_b = sorted(buckets_5m.keys())
+        latest_b = sorted_b[-1]
+        if len(sorted_b) >= 2 and step_sec < 300:
+            _, _, b_min_ts, b_max_ts = buckets_5m[latest_b]
+            if (b_max_ts - b_min_ts) < 120:
+                latest_b = sorted_b[-2]
+        bounce_5m_high, pullback_5m_low, _, _ = buckets_5m[latest_b]
 
     # Current 15m volume: opening 09:15-09:30 during 09:30-09:44, else latest COMPLETED 15m bucket
     # (prevents comparing a 1-minute stub bar at e.g. 10:15 against a full 15-minute 20D baseline)
@@ -1289,9 +1405,6 @@ def _extract_intraday_technicals(
         cur_start = open_sec + cur_15m_idx * 900
         # Consider the current 15m bucket complete only when it spans a full 15m bar
         # (~14m for 1m bars, ~10m for 5m bars); otherwise use the prior completed 15m bucket.
-        diffs = np.diff(t_s)
-        pos_diffs = diffs[diffs > 0]
-        step_sec = int(np.min(pos_diffs)) if len(pos_diffs) > 0 else 60
         min_complete_span = max(600, 900 - step_sec - 60) if step_sec < 300 else 600
         cur_mask = (t_s >= cur_start) & (t_s < cur_start + 900)
         cur_span_sec = (int(t_s[cur_mask][-1]) - cur_start) if cur_mask.any() else 0
@@ -1457,6 +1570,159 @@ def fetch_watchlist_intraday_bars(
     return bundles, {"mode": "replay" if is_replay else "rest", "ws_connected": False}
 
 
+def _rank_fno_universe_at_cutoff(
+    fno_syms: Sequence[str],
+    target_day: date,
+    cutoff_time: time,
+    hist_provider: MarketDataProvider,
+    now_ist: datetime,
+    max_symbols: int = 45,
+    session_cache: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[str], Dict[str, Dict[str, Any]], Dict[str, ArrayBundle], Dict[str, ArrayBundle], str]:
+    """
+    Deterministically rank the full ~218 F&O universe strictly from bars `<= cutoff_time` on `target_day`:
+    - Uses prior completed daily bars (< target_day) for `prev_close` & `adv_20d`.
+    - Uses point-in-time intraday (`1m` within 6d, else `5m` within 29d) strictly up to `cutoff_sec`,
+      excluding uncompleted future >=5m buckets, pacing cumulative volume to full-day pace.
+    - Falls back to same-day `1d` bars only when `target_day` has no intraday retention (`>29d` old).
+    - Filters `np.isfinite` so `NaN` values can never corrupt Timsort priority.
+    Returns `(top_tickers, mover_hints, daily_bundles, intra_bundles, ranking_mode)`.
+    """
+    if not fno_syms:
+        return [], {}, {}, {}, "empty"
+
+    use_cache = isinstance(session_cache, dict)
+    cached_daily = session_cache.setdefault("daily_bundles", {}) if use_cache else {}
+    missing_daily = [s for s in fno_syms if s not in cached_daily]
+    daily_map: Dict[str, ArrayBundle] = {s: cached_daily[s] for s in fno_syms if s in cached_daily}
+    if missing_daily:
+        fetched_d, _ = hist_provider.fetch_bars([(s, "60d") for s in missing_daily], "1d", 8)
+        for k_sym, b_val in fetched_d.items():
+            if b_val and b_val.get("ts_sec") is not None and len(b_val["ts_sec"]) > 0:
+                daily_map[k_sym] = b_val
+                if use_cache:
+                    cached_daily[k_sym] = b_val
+
+    days_ago = (now_ist.date() - target_day).days
+    intra_interval = "1m" if days_ago <= 6 else "5m"
+    intra_period = "7d" if intra_interval == "1m" else "30d"
+
+    day_start_sec = ist_epoch_sec(target_day, time(0, 0))
+    day_end_sec = day_start_sec + 86400
+    open_sec = day_start_sec + 9 * 3600 + 15 * 60
+    cutoff_sec = min(day_end_sec - 1, ist_epoch_sec(target_day, cutoff_time))
+    elapsed_min = max(15.0, min(375.0, (cutoff_sec - open_sec) / 60.0))
+
+    intra_map: Dict[str, ArrayBundle] = {}
+    cached_rank_intra = session_cache.get("fno_rank_intra") if use_cache else None
+    can_reuse_rank_intra = bool(
+        isinstance(cached_rank_intra, dict)
+        and cached_rank_intra.get("interval") == intra_interval
+        and isinstance(cached_rank_intra.get("bundles"), dict)
+        and (target_day < now_ist.date() or cutoff_sec <= int(cached_rank_intra.get("captured_sec") or 0))
+    )
+    if can_reuse_rank_intra:
+        intra_map = dict(cached_rank_intra["bundles"])
+    elif days_ago <= 29:
+        intra_map, _ = hist_provider.fetch_bars([(s, intra_period) for s in fno_syms], intra_interval, 8)
+        if use_cache and intra_map:
+            max_seen = 0
+            for b_val in intra_map.values():
+                if b_val and b_val.get("ts_sec") is not None and len(b_val["ts_sec"]) > 0:
+                    ts_cand = int(b_val["ts_sec"][-1])
+                    if ts_cand > max_seen:
+                        max_seen = ts_cand
+            session_cache["fno_rank_intra"] = {
+                "interval": intra_interval,
+                "captured_sec": max_seen,
+                "bundles": intra_map,
+            }
+
+    # Check whether market-wide intraday bars exist on target_day; only allow 1d EOD fallback when
+    # the entire session falls outside intraday retention (>29d old or no intraday bars returned).
+    has_any_intra_on_day = False
+    for b_val in intra_map.values():
+        if b_val and b_val.get("ts_sec") is not None and b_val.get("close") is not None:
+            ts_chk = b_val["ts_sec"]
+            c_chk = b_val["close"]
+            if ((ts_chk >= open_sec) & (ts_chk <= cutoff_sec) & np.isfinite(c_chk) & (c_chk > 0)).any():
+                has_any_intra_on_day = True
+                break
+
+    scored_fno: List[Tuple[float, str]] = []
+    hints: Dict[str, Dict[str, Any]] = {}
+    ranking_mode = "intraday_cutoff" if has_any_intra_on_day else "daily_eod_fallback"
+
+    for ns_s in fno_syms:
+        tkr = _strip_ns(ns_s)
+        d_b = daily_map.get(ns_s)
+        if not d_b or d_b.get("ts_sec") is None or d_b.get("close") is None:
+            continue
+        ts_d = d_b["ts_sec"]
+        c_d = d_b["close"]
+        v_d = d_b.get("volume")
+        prior_d = (ts_d < day_start_sec) & np.isfinite(c_d) & (c_d > 0)
+        if not prior_d.any():
+            continue
+        prev_c = float(c_d[prior_d][-1])
+        if not math.isfinite(prev_c) or prev_c <= 0.0:
+            continue
+        adv_20d = 0.0
+        if v_d is not None:
+            vp = np.nan_to_num(v_d[prior_d], nan=0.0)
+            if len(vp) > 0:
+                adv_20d = float(np.mean(vp[-20:]))
+
+        last_c: Optional[float] = None
+        vol_ratio = 1.0
+        if has_any_intra_on_day:
+            ib = intra_map.get(ns_s)
+            if ib and ib.get("ts_sec") is not None and ib.get("close") is not None:
+                ts_i = ib["ts_sec"]
+                c_i = ib["close"]
+                v_i = ib.get("volume")
+                win_mask = _intraday_slice_mask_no_future(ts_i, open_sec, cutoff_sec)
+                valid_i = win_mask & np.isfinite(c_i) & (c_i > 0)
+                if valid_i.any():
+                    ts_valid = ts_i[valid_i]
+                    c_valid = c_i[valid_i]
+                    order_last = int(np.argmax(ts_valid))
+                    last_c = float(c_valid[order_last])
+                    if v_i is not None and adv_20d > 0.0:
+                        cum_vol = float(np.sum(np.nan_to_num(v_i[valid_i], nan=0.0)))
+                        if cum_vol > 0.0:
+                            paced_vol = cum_vol * (375.0 / elapsed_min)
+                            vol_ratio = paced_vol / adv_20d
+        else:
+            on_day_d = (ts_d >= day_start_sec) & (ts_d < day_end_sec) & np.isfinite(c_d) & (c_d > 0)
+            if on_day_d.any():
+                last_c = float(c_d[on_day_d][-1])
+                if v_d is not None and adv_20d > 0.0:
+                    vd_day = float(np.nan_to_num(v_d[on_day_d][-1], nan=0.0))
+                    if vd_day > 0.0:
+                        vol_ratio = vd_day / adv_20d
+
+        if last_c is None or not math.isfinite(last_c) or last_c <= 0.0:
+            continue
+        pct_chg = ((last_c - prev_c) / prev_c) * 100.0
+        if not math.isfinite(pct_chg) or not math.isfinite(vol_ratio):
+            continue
+        score = abs(pct_chg) * min(5.0, max(0.5, vol_ratio))
+        if not math.isfinite(score):
+            continue
+        scored_fno.append((score, tkr))
+        hints[tkr] = {
+            "ltp": last_c,
+            "prev_close": prev_c,
+            "nse_pct_chg": round(pct_chg, 3),
+            "mover_sources": [f"fno_{ranking_mode}"],
+        }
+
+    scored_fno.sort(key=lambda x: (-x[0], x[1]))
+    top_tickers = [t for _, t in scored_fno[:max_symbols]]
+    return top_tickers, {t: hints[t] for t in top_tickers if t in hints}, daily_map, intra_map, ranking_mode
+
+
 def collect_live_screener_inputs(
     target_day: Optional[date] = None,
     cutoff_time: Optional[time] = None,
@@ -1467,6 +1733,7 @@ def collect_live_screener_inputs(
     upstox_access_token: str = "",
     max_candidates: int = 45,
     is_replay_mode: Optional[bool] = None,
+    session_cache: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Gather all live/replay inputs required by `run_intraday_screener`:
@@ -1475,6 +1742,10 @@ def collect_live_screener_inputs(
     - Sector mapping & sectoral index % changes
     - Pre-market macro + Nifty 50 / India VIX intraday telemetry
     - 20D daily ATR/ADV/turnover, 20D time-matched 15m volume baseline, 1m/5m intraday bars, L1 depth/circuits
+
+    When `session_cache` (a caller-owned dict, e.g. in `st.session_state`) is provided, immutable
+    same-date static NSE master files and historical 60d/15m baselines are reused across intra-day
+    rescans so refreshes only fetch live quotes, 1m/WSS bars, and macro indices.
     """
     now_ist = datetime.now(IST)
     holidays_set = get_holidays()
@@ -1495,23 +1766,74 @@ def collect_live_screener_inputs(
     hist_provider: MarketDataProvider = YahooProvider() if prov_id in ("upstox", "fivepaisa") else active_provider
     feed_warnings: List[str] = []
 
-    # 1. Parallel NSE metadata & index feeds
+    use_cache = isinstance(session_cache, dict)
+    if use_cache and session_cache.get("date") != target_day.isoformat():
+        session_cache.clear()
+        session_cache.update(
+            {
+                "date": target_day.isoformat(),
+                "nse_static": None,
+                "preopen_map": None,
+                "daily_bundles": {},
+                "bundles_15m": {},
+            }
+        )
+    cached_static = session_cache.get("nse_static") if use_cache else None
+    if not isinstance(cached_static, dict):
+        cached_static = {}
+    cached_preopen = session_cache.get("preopen_map") if use_cache else None
+
+    # 1. Parallel NSE metadata & index feeds (reusing same-date static tables only when previously fetched error-free)
     with ThreadPoolExecutor(max_workers=7) as pool:
         f_indices = pool.submit(fetch_nse_all_indices)
-        f_series = pool.submit(fetch_nse_equity_series_map, target_day)
-        f_seclist = pool.submit(fetch_nse_sec_list_bands, target_day)
-        f_surv = pool.submit(fetch_nse_surveillance_blacklist, target_day)
-        f_corp = pool.submit(fetch_nse_corp_actions_ex_date, target_day)
         f_ann = pool.submit(fetch_nse_corporate_announcements, now_ist)
-        f_pre = pool.submit(fetch_nse_pre_open_equilibrium)
+        f_series = pool.submit(fetch_nse_equity_series_map, target_day) if "series_map" not in cached_static else None
+        f_seclist = pool.submit(fetch_nse_sec_list_bands, target_day) if "sec_list_map" not in cached_static else None
+        f_surv = pool.submit(fetch_nse_surveillance_blacklist, target_day) if "surveillance" not in cached_static else None
+        f_corp = pool.submit(fetch_nse_corp_actions_ex_date, target_day) if "corp_ex_map" not in cached_static else None
+        f_pre = pool.submit(fetch_nse_pre_open_equilibrium) if cached_preopen is None else None
 
         all_indices, idx_err = f_indices.result()
-        series_map, ser_err = f_series.result()
-        sec_list_map, sec_list_err = f_seclist.result()
-        surveillance, surv_err = f_surv.result()
-        corp_ex_map, corp_err = f_corp.result()
         ann_map, ann_err = f_ann.result()
-        preopen_map, pre_err = f_pre.result()
+
+        if f_series is not None:
+            series_map, ser_err = f_series.result()
+        else:
+            series_map, ser_err = cached_static["series_map"], None
+
+        if f_seclist is not None:
+            sec_list_map, sec_list_err = f_seclist.result()
+        else:
+            sec_list_map, sec_list_err = cached_static["sec_list_map"], None
+
+        if f_surv is not None:
+            surveillance, surv_err = f_surv.result()
+        else:
+            surveillance, surv_err = cached_static["surveillance"], None
+
+        if f_corp is not None:
+            corp_ex_map, corp_err = f_corp.result()
+        else:
+            corp_ex_map, corp_err = cached_static["corp_ex_map"], None
+
+        if use_cache:
+            updated_static = dict(cached_static)
+            if ser_err is None:
+                updated_static["series_map"] = series_map
+            if sec_list_err is None:
+                updated_static["sec_list_map"] = sec_list_map
+            if surv_err is None:
+                updated_static["surveillance"] = surveillance
+            if corp_err is None:
+                updated_static["corp_ex_map"] = corp_ex_map
+            session_cache["nse_static"] = updated_static or None
+
+        if cached_preopen is not None:
+            preopen_map, pre_err = cached_preopen, None
+        else:
+            preopen_map, pre_err = f_pre.result()
+            if use_cache and preopen_map and (target_day < now_ist.date() or now_ist.time() >= time(9, 10)):
+                session_cache["preopen_map"] = preopen_map
 
     for w in (idx_err, ser_err, sec_list_err, surv_err, corp_err, ann_err, pre_err):
         if w:
@@ -1520,75 +1842,77 @@ def collect_live_screener_inputs(
     sector_map, sector_chg_map, sec_warns = fetch_nse_sector_map(target_day, all_indices=all_indices)
     feed_warnings.extend(sec_warns)
 
-    # 2. Candidate ticker selection + historical daily pre-ranking when replaying past dates
+    # 2. Candidate ticker selection + deterministic point-in-time F&O ranking at cutoff_time
     fno_syms_all, _ = universe_mod.get_fno_universe(force_refresh=False)
     fno_set = {_strip_ns(s) for s in fno_syms_all}
     mover_hints: Dict[str, Dict[str, Any]] = {}
     pre_daily_bundles: Dict[str, ArrayBundle] = {}
+    pre_intra_bundles: Dict[str, ArrayBundle] = {}
 
+    cutoff_dt_naive = datetime.combine(target_day, eff_cutoff)
+    now_naive = now_ist.replace(tzinfo=None)
     is_past_calendar_day = target_day < now_ist.date()
+    is_historical_cutoff = is_past_calendar_day or (
+        cutoff_time is not None and cutoff_dt_naive < (now_naive - timedelta(minutes=2))
+    )
+    is_explicit_nse_cutoff = (
+        cutoff_time is not None
+        and universe_mode in ("NSE Movers & Volume Shockers", "NSE F&O Universe")
+    )
     pre_depth_map: Dict[str, Dict[str, Optional[float]]] = {}
+    tickers: List[str] = []
+    need_fno_point_in_time_rank = False
+
     if custom_tickers:
         tickers = [_strip_ns(s) for s in custom_tickers if _strip_ns(s)][:max_candidates]
-    elif universe_mode == "Upstox F&O Smartlist (Live)" and not is_past_calendar_day:
+    elif is_historical_cutoff or universe_mode == "NSE F&O Universe" or is_explicit_nse_cutoff:
+        need_fno_point_in_time_rank = True
+    elif universe_mode == "Upstox F&O Smartlist (Live)":
         tickers, mover_hints, up_warns = fetch_upstox_smartlist_movers(
             access_token=upstox_access_token,
             max_symbols=max_candidates,
+            fallback_to_fno=False,
         )
         feed_warnings.extend(up_warns)
-    elif universe_mode == "Upstox F&O Batch Rank (All ~218)" and not is_past_calendar_day:
+        if not tickers:
+            need_fno_point_in_time_rank = True
+    elif universe_mode == "Upstox F&O Batch Rank (All ~218)":
         tickers, mover_hints, pre_depth_map, up_warns = fetch_upstox_fno_batch_ranked_pool(
             fno_syms=fno_syms_all,
             access_token=upstox_access_token,
             max_symbols=max_candidates,
+            fallback_to_fno=False,
         )
         feed_warnings.extend(up_warns)
-    elif universe_mode == "NSE F&O Universe" or is_past_calendar_day:
-        # Rank full F&O universe by target_day move & relative daily volume instead of alphabetical A–L slice
-        # or stale today-only live movers when replaying an earlier trading session.
-        pre_daily_bundles, _ = hist_provider.fetch_bars(
-            [(s, "60d") for s in fno_syms_all],
-            "1d",
-            8,
+        if not tickers:
+            need_fno_point_in_time_rank = True
+    else:
+        tickers, mover_hints, mover_warns = fetch_nse_movers_pool(
+            max_symbols=max_candidates,
+            fallback_to_fno=False,
         )
-        scored_fno: List[Tuple[float, str]] = []
-        day_start_sec = ist_epoch_sec(target_day, time(0, 0))
-        day_end_sec = day_start_sec + 86400
-        for ns_s in fno_syms_all:
-            tkr = _strip_ns(ns_s)
-            b = pre_daily_bundles.get(ns_s)
-            if not b or b.get("ts_sec") is None or b.get("close") is None:
-                continue
-            ts = b["ts_sec"]
-            c = b["close"]
-            v = b.get("volume")
-            prior = (ts < day_start_sec) & np.isfinite(c) & (c > 0)
-            on_day = (ts >= day_start_sec) & (ts < day_end_sec) & np.isfinite(c) & (c > 0)
-            if not prior.any() or not on_day.any():
-                continue
-            prev_c = float(c[prior][-1])
-            day_c = float(c[on_day][-1])
-            pct_abs = abs((day_c - prev_c) / prev_c) * 100.0 if prev_c > 0 else 0.0
-            vol_ratio = 1.0
-            if v is not None:
-                vp = np.nan_to_num(v[prior], nan=0.0)
-                vd = float(np.nan_to_num(v[on_day][-1], nan=0.0))
-                adv = float(np.mean(vp[-20:])) if len(vp) > 0 else 0.0
-                if adv > 0:
-                    vol_ratio = vd / adv
-            scored_fno.append((pct_abs * max(0.5, vol_ratio), tkr))
-        if scored_fno:
-            scored_fno.sort(key=lambda x: (-x[0], x[1]))
-            tickers = [t for _, t in scored_fno[:max_candidates]]
-            if is_past_calendar_day and universe_mode != "NSE F&O Universe":
+        feed_warnings.extend(mover_warns)
+        if not tickers:
+            need_fno_point_in_time_rank = True
+
+    if need_fno_point_in_time_rank:
+        tickers, mover_hints, pre_daily_bundles, pre_intra_bundles, rank_mode_used = _rank_fno_universe_at_cutoff(
+            fno_syms=fno_syms_all,
+            target_day=target_day,
+            cutoff_time=eff_cutoff,
+            hist_provider=hist_provider,
+            now_ist=now_ist,
+            max_symbols=max_candidates,
+            session_cache=session_cache if use_cache else None,
+        )
+        if tickers:
+            if is_historical_cutoff and universe_mode != "NSE F&O Universe":
                 feed_warnings.append(
-                    f"Historical date {target_day.isoformat()}: ranked top {len(tickers)} F&O movers/volume shockers for that date (live mover APIs only cover today)."
+                    f"Point-in-time F&O ranking @ {target_day.isoformat()} {eff_cutoff.strftime('%H:%M')} IST: "
+                    f"ranked top {len(tickers)} F&O movers/volume shockers via `{rank_mode_used}` (no live/future lookahead)."
                 )
         else:
             tickers = [_strip_ns(s) for s in fno_syms_all[:max_candidates]]
-    else:
-        tickers, mover_hints, mover_warns = fetch_nse_movers_pool(max_symbols=max_candidates)
-        feed_warnings.extend(mover_warns)
 
     # 3. Macro + Nifty 50 + India VIX
     macro = fetch_macro_snapshot(
@@ -1622,19 +1946,29 @@ def collect_live_screener_inputs(
         if ws_err:
             feed_warnings.append(ws_err)
 
-    missing_daily_syms = [s for s in syms_ns if s not in pre_daily_bundles]
-    missing_intra_syms = [s for s in syms_ns if s not in ws_bundles]
+    cached_daily = session_cache.get("daily_bundles", {}) if use_cache else {}
+    cached_15m = session_cache.get("bundles_15m", {}) if use_cache else {}
+    if use_cache and pre_daily_bundles:
+        for k_sym, b_val in pre_daily_bundles.items():
+            if b_val and b_val.get("ts_sec") is not None and len(b_val["ts_sec"]) > 0:
+                cached_daily[k_sym] = b_val
+
+    reuse_pre_intra = (not use_live_ws) and (prov_id not in ("upstox", "fivepaisa")) and bool(pre_intra_bundles)
+    pre_intra_seed = {s: pre_intra_bundles[s] for s in syms_ns if reuse_pre_intra and s in pre_intra_bundles}
+
+    missing_daily_syms = [s for s in syms_ns if s not in pre_daily_bundles and s not in cached_daily]
+    missing_15m_syms = [s for s in syms_ns if s not in cached_15m]
+    missing_intra_syms = [s for s in syms_ns if s not in ws_bundles and s not in pre_intra_seed]
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_daily = (
             pool.submit(hist_provider.fetch_bars, [(s, "60d") for s in missing_daily_syms], "1d", 8)
             if missing_daily_syms
             else None
         )
-        f_15m = pool.submit(
-            hist_provider.fetch_bars,
-            [(s, "30d") for s in syms_ns],
-            "15m",
-            8,
+        f_15m = (
+            pool.submit(hist_provider.fetch_bars, [(s, "30d") for s in missing_15m_syms], "15m", 8)
+            if missing_15m_syms
+            else None
         )
         f_intra = (
             pool.submit(
@@ -1649,11 +1983,28 @@ def collect_live_screener_inputs(
             else None
         )
         daily_bundles = dict(pre_daily_bundles)
+        for s in syms_ns:
+            if s in cached_daily and s not in daily_bundles:
+                daily_bundles[s] = cached_daily[s]
         if f_daily is not None:
             fetched_d, _ = f_daily.result()
             daily_bundles.update(fetched_d)
-        bundles_15m, _ = f_15m.result()
-        intra_bundles = dict(ws_bundles)
+            if use_cache:
+                for k_sym, b_val in fetched_d.items():
+                    if b_val and b_val.get("ts_sec") is not None and len(b_val["ts_sec"]) > 0:
+                        cached_daily[k_sym] = b_val
+
+        bundles_15m = {s: cached_15m[s] for s in syms_ns if s in cached_15m}
+        if f_15m is not None:
+            fetched_15m, _ = f_15m.result()
+            bundles_15m.update(fetched_15m)
+            if use_cache:
+                for k_sym, b_val in fetched_15m.items():
+                    if b_val and b_val.get("ts_sec") is not None and len(b_val["ts_sec"]) > 0:
+                        cached_15m[k_sym] = b_val
+
+        intra_bundles = dict(pre_intra_seed)
+        intra_bundles.update(ws_bundles)
         intra_failed: Set[str] = set()
         if f_intra is not None:
             fetched_intra, intra_failed = f_intra.result()

@@ -842,6 +842,187 @@ class TestScreenerFeedsAndPaperSimulation(unittest.TestCase):
             self.assertAlmostEqual(b_depth["RELIANCE"]["best_bid"], 1379.9)
             self.assertGreater(b_hints["RELIANCE"]["today_turnover_inr"], 6_000_000_000.0)
 
+    def test_session_cache_reuses_immutable_daily_and_15m_baselines(self):
+        target_day = date(2026, 12, 2)
+        bar_calls = {"1d": [], "15m": [], "1m": []}
+
+        class _FakeHistProvider:
+            provider_id = "yahoo"
+            use_live_ws = False
+
+            def get_last_error(self):
+                return None
+
+            def fetch_bars(self, tasks, interval, max_workers=8, start=None, end=None):
+                syms = [s for s, _ in tasks]
+                bar_calls.setdefault(interval, []).append(syms)
+                out = {}
+                for s in syms:
+                    out[s] = {
+                        "ts_sec": np.array([ist_epoch_sec(target_day - timedelta(days=1), time(15, 0))], dtype=np.int64),
+                        "open": np.array([1000.0]),
+                        "high": np.array([1010.0]),
+                        "low": np.array([990.0]),
+                        "close": np.array([1005.0]),
+                        "volume": np.array([100_000.0]),
+                    }
+                return out, set()
+
+        sess_cache = {}
+        with (
+            patch("core.holidays.get_holidays", return_value=set()),
+            patch("core.universe.get_fno_universe", return_value=(["RELIANCE.NS", "INFY.NS"], "Mock")),
+            patch("core.intraday_screener_feeds.fetch_nse_all_indices", return_value=({}, None)) as m_idx,
+            patch("core.intraday_screener_feeds.fetch_nse_equity_series_map", return_value=({"RELIANCE": "EQ", "INFY": "EQ"}, None)) as m_ser,
+            patch("core.intraday_screener_feeds.fetch_nse_sec_list_bands", return_value=({}, None)) as m_sec,
+            patch("core.intraday_screener_feeds.fetch_nse_surveillance_blacklist", return_value=({"st_asm": set(), "lt_asm": set(), "gsm": set()}, None)) as m_surv,
+            patch("core.intraday_screener_feeds.fetch_nse_corp_actions_ex_date", return_value=({}, None)) as m_corp,
+            patch("core.intraday_screener_feeds.fetch_nse_corporate_announcements", return_value=({}, None)) as m_ann,
+            patch("core.intraday_screener_feeds.fetch_nse_pre_open_equilibrium", return_value=({}, None)),
+            patch("core.intraday_screener_feeds.fetch_nse_sector_map", return_value=({"RELIANCE": "ENERGY", "INFY": "IT"}, {}, [])),
+            patch("core.intraday_screener_feeds._fetch_nse_quote_depth_fallback", return_value={}),
+            patch("core.intraday_screener_feeds.fetch_macro_snapshot", return_value=_make_macro()),
+        ):
+            fake_prov = _FakeHistProvider()
+            isf.collect_live_screener_inputs(
+                target_day=target_day,
+                cutoff_time=time(9, 35),
+                provider=fake_prov,
+                custom_tickers=["RELIANCE", "INFY"],
+                is_replay_mode=False,
+                session_cache=sess_cache,
+            )
+            isf.collect_live_screener_inputs(
+                target_day=target_day,
+                cutoff_time=time(11, 5),
+                provider=fake_prov,
+                custom_tickers=["RELIANCE", "INFY"],
+                is_replay_mode=False,
+                session_cache=sess_cache,
+            )
+
+        # Static NSE archives & 60d/15m history must only run once; live indices & announcements refresh each time
+        self.assertEqual(m_ser.call_count, 1)
+        self.assertEqual(m_sec.call_count, 1)
+        self.assertEqual(m_surv.call_count, 1)
+        self.assertEqual(m_corp.call_count, 1)
+        self.assertEqual(m_idx.call_count, 2)
+        self.assertEqual(m_ann.call_count, 2)
+        self.assertEqual(len(bar_calls["1d"]), 1)
+        self.assertEqual(len(bar_calls["15m"]), 1)
+        self.assertEqual(len(bar_calls["1m"]), 2)
+
+    def test_paper_session_lock_and_non_destructive_radar_promotion(self):
+        target_day = date(2026, 12, 2)
+        primary_payload = {
+            "screener_metadata": {"trade_regime": "ACTIVE", "macro_bias": "BULLISH", "trading_freeze": False},
+            "watchlist": [
+                {
+                    "rank": 1,
+                    "ticker": "RELIANCE",
+                    "sector": "ENERGY",
+                    "direction": "LONG",
+                    "execution_parameters": {
+                        "entry_trigger_price": 1000.0,
+                        "stop_loss_price": 985.0,
+                        "calculated_quantity": 20,
+                    },
+                }
+            ],
+        }
+        radar_hdfc = {
+            "rank": 1,
+            "ticker": "HDFCBANK",
+            "sector": "FINANCIALS",
+            "direction": "LONG",
+            "execution_parameters": {
+                "entry_trigger_price": 1700.0,
+                "stop_loss_price": 1685.0,
+                "calculated_quantity": 15,
+            },
+        }
+        radar_rel_dup = {
+            "rank": 2,
+            "ticker": "RELIANCE",
+            "sector": "ENERGY",
+            "direction": "LONG",
+            "execution_parameters": {
+                "entry_trigger_price": 1005.0,
+                "stop_loss_price": 990.0,
+                "calculated_quantity": 18,
+            },
+        }
+
+        def _bars(rows):
+            return {
+                "ts_sec": np.array([ist_epoch_sec(target_day, t) for t, *_ in rows], dtype=np.int64),
+                "open": np.array([r[1] for r in rows], dtype=np.float64),
+                "high": np.array([r[2] for r in rows], dtype=np.float64),
+                "low": np.array([r[3] for r in rows], dtype=np.float64),
+                "close": np.array([r[4] for r in rows], dtype=np.float64),
+            }
+
+        # HDFCBANK spiked above 1700 at 09:40 (BEFORE radar discovery @ 11:05) -> MUST NOT backfill 09:40!
+        # It crosses 1700 legitimately again at 11:15 and exits at 15:10 MIS_SQUAREOFF.
+        bundles = {
+            "RELIANCE.NS": _bars([(time(9, 45), 999.0, 1002.0, 998.0, 1001.0), (time(11, 10), 1003.0, 1006.0, 1002.0, 1004.0), (time(15, 10), 1012.0, 1014.0, 1011.0, 1013.0)]),
+            "HDFCBANK.NS": _bars([(time(9, 40), 1698.0, 1705.0, 1697.0, 1699.0), (time(11, 6), 1695.0, 1698.0, 1694.0, 1696.0), (time(11, 15), 1699.0, 1703.0, 1698.0, 1702.0), (time(15, 10), 1710.0, 1715.0, 1708.0, 1712.0)]),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            screener_out = {"payload": primary_payload, "audit_rows": [], "macro": {}, "session_info": {}}
+            meta = {"target_day": target_day.isoformat(), "cutoff_time": "09:35"}
+            isp.save_primary_session_lock(target_day, screener_out, meta, log_dir=tmp_dir)
+            loaded_lock = isp.load_primary_session_lock(target_day, log_dir=tmp_dir)
+            self.assertIsNotNone(loaded_lock)
+            self.assertEqual(loaded_lock["feed_meta"]["cutoff_time"], "09:35")
+
+            # Record primary 09:35 trade up to 11:05 -> RELIANCE opens at 09:45
+            isp.evaluate_and_record_paper_watchlist(
+                primary_payload,
+                bundles,
+                target_day=target_day,
+                cutoff_time=time(11, 5),
+                log_dir=tmp_dir,
+                source_tag="PRIMARY_0935",
+                default_active_from=time(9, 35),
+            )
+
+            # Promote Live Radar picks at 11:05 -> RELIANCE duplicate must NOT overwrite 09:45 entry; HDFCBANK Active_From=11:05
+            trades_after_promo, _ = isp.append_radar_picks_to_paper(
+                radar_items=[radar_rel_dup, radar_hdfc],
+                intra_bundles=bundles,
+                target_day=target_day,
+                discovery_time=time(11, 5),
+                eval_cutoff=time(11, 20),
+                log_dir=tmp_dir,
+            )
+            rel_row = trades_after_promo[trades_after_promo["Ticker"] == "RELIANCE"].iloc[0]
+            hdfc_row = trades_after_promo[trades_after_promo["Ticker"] == "HDFCBANK"].iloc[0]
+            self.assertEqual(rel_row["Source"], "PRIMARY_0935")
+            self.assertEqual(rel_row["Entry_Time"], "09:45")
+            self.assertEqual(hdfc_row["Source"], "LIVE_RADAR")
+            self.assertEqual(hdfc_row["Active_From"], "11:05")
+            self.assertEqual(hdfc_row["Entry_Time"], "11:15")
+
+            # Monitor refresh passing only primary_payload still updates active LIVE_RADAR HDFCBANK through 15:10 MIS_SQUAREOFF
+            self.assertEqual(isp.get_monitor_tickers_for_day(primary_payload, trades_after_promo, target_day), ["RELIANCE", "HDFCBANK"])
+            trades_eod, _ = isp.evaluate_and_record_paper_watchlist(
+                primary_payload,
+                bundles,
+                target_day=target_day,
+                cutoff_time=time(15, 20),
+                log_dir=tmp_dir,
+                replace_date=False,
+                save_snapshot=False,
+                include_existing_active=True,
+            )
+            hdfc_eod = trades_eod[trades_eod["Ticker"] == "HDFCBANK"].iloc[0]
+            self.assertEqual(hdfc_eod["Status"], "CLOSED")
+            self.assertEqual(hdfc_eod["Exit_Reason"], "MIS_SQUAREOFF")
+            self.assertEqual(hdfc_eod["Entry_Time"], "11:15")
+
 
 class TestIntradayScreenerUI(unittest.TestCase):
     def test_streamlit_page_smoke_and_run(self):
@@ -1234,6 +1415,481 @@ class TestIntradayScreenerUI(unittest.TestCase):
                 [c for c in at.segmented_control if c.label == "Paper P&L scope"][0].set_value("all").run()
                 self.assertEqual(list(at.exception), [])
                 self.assertTrue(any("Daily paper P&L summary" in sh.value for sh in at.subheader))
+
+    def test_ui_wss_auto_locks_0935_and_radar_keeps_lock_intact(self):
+        page_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "app_pages", "intraday_screener.py")
+        )
+        live_day = date(2026, 12, 2)
+        fixed_now = IST.localize(datetime(2026, 12, 2, 11, 5))
+
+        class _FixedDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        def _bars_for(entry_t):
+            return {
+                "ts_sec": np.array([ist_epoch_sec(live_day, entry_t)], dtype=np.int64),
+                "open": np.array([981.0]),
+                "high": np.array([985.0]),
+                "low": np.array([980.0]),
+                "close": np.array([983.0]),
+                "volume": np.array([15000.0]),
+            }
+
+        primary_inputs = {
+            "target_day": live_day,
+            "cutoff_time": time(9, 35),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [
+                _make_valid_candidate("TATAMOTORS", "AUTO"),
+                _make_valid_candidate("INFY", "IT"),
+            ],
+            "intra_bundles": {
+                "TATAMOTORS.NS": _bars_for(time(9, 45)),
+                "INFY.NS": _bars_for(time(9, 50)),
+            },
+            "feed_warnings": [],
+            "ws_status": {"ws_connected": True, "ws_started": True, "ticks": 50, "mode": "wss"},
+        }
+        radar_inputs = {
+            "target_day": live_day,
+            "cutoff_time": time(11, 5),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [
+                _make_valid_candidate("HDFCBANK", "FINANCIALS"),
+                _make_valid_candidate("TATAMOTORS", "AUTO"),
+            ],
+            "intra_bundles": {
+                "HDFCBANK.NS": _bars_for(time(11, 5)),
+                "TATAMOTORS.NS": _bars_for(time(9, 45)),
+            },
+            "feed_warnings": [],
+            "ws_status": {"ws_connected": True, "ws_started": True, "ticks": 75, "mode": "wss"},
+        }
+
+        ws_state = {"ws_connected": True, "ws_started": True, "ticks": 50, "symbols_with_ticks": 3}
+
+        def _collect_side_effect(*args, **kwargs):
+            if kwargs.get("cutoff_time") == time(9, 35):
+                return primary_inputs
+            return radar_inputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            with (
+                patch("datetime.datetime", _FixedDT),
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=live_day),
+                patch("core.holidays.is_wss_active_window", return_value=True),
+                patch("providers.get_upstox_stream_status", side_effect=lambda tok: dict(ws_state) if tok else None),
+                patch("core.intraday_screener_feeds.collect_live_screener_inputs", side_effect=_collect_side_effect) as m_col,
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", tmp_dir),
+            ):
+                # 1. Selecting Upstox v3 with connected WSS auto-locks 09:35 with ZERO click on Run screener
+                at = AppTest.from_file(page_path, default_timeout=15)
+                at.session_state.upstox_access_token = "TOK_AUTOLOCK"
+                at.run()
+                self.assertEqual(m_col.call_count, 0)
+
+                [c for c in at.segmented_control if c.label == "Market data feed"][0].set_value("Upstox v3").run()
+                self.assertEqual(list(at.exception), [])
+                self.assertEqual(m_col.call_count, 1)
+                self.assertTrue(at.session_state.isv2_feed_meta["locked"])
+                self.assertEqual(at.session_state.isv2_feed_meta["cutoff_time"], "09:35")
+                self.assertTrue((tmp_dir / f"session_lock_{live_day.isoformat()}.json").exists())
+
+                trades_init = at.session_state.isv2_paper_trades
+                self.assertEqual(set(trades_init["Ticker"]), {"TATAMOTORS", "INFY"})
+                self.assertTrue((trades_init["Source"] == "PRIMARY_0935").all())
+
+                # 2. Scan live radar non-destructively -> discovers HDFCBANK; 09:35 lock & Paper Book preserved
+                [b for b in at.button if b.label == "Scan live radar now"][0].click().run()
+                self.assertEqual(list(at.exception), [])
+                radar_tkrs = {w["ticker"] for w in at.session_state.isv2_radar_result["payload"]["watchlist"]}
+                self.assertIn("HDFCBANK", radar_tkrs)
+
+                # Promote HDFCBANK from Live Radar into Paper Book (Active_From = 11:05, preserves 09:35 trades)
+                ms = [m for m in at.multiselect if m.key == "isv2_radar_promote_select"][0]
+                hdfc_opt = [o for o in ms.options if o.startswith("HDFCBANK")][0]
+                ms.set_value([hdfc_opt]).run()
+                [b for b in at.button if b.label == "Add to Paper Book"][0].click().run()
+                self.assertEqual(list(at.exception), [])
+
+                trades_after = at.session_state.isv2_paper_trades
+                self.assertEqual(set(trades_after["Ticker"]), {"HDFCBANK", "INFY", "TATAMOTORS"})
+                hdfc_row = trades_after[trades_after["Ticker"] == "HDFCBANK"].iloc[0]
+                self.assertEqual(hdfc_row["Source"], "LIVE_RADAR")
+                self.assertEqual(hdfc_row["Radar_Time"], "11:05")
+                self.assertEqual(hdfc_row["Active_From"], "11:05")
+
+                # Verify mid-day radar discovery timestamps appear in Watchlist & Radar timeline
+                r_hist = at.session_state.isv2_radar_history
+                self.assertIn("HDFCBANK__LONG", r_hist)
+                self.assertEqual(r_hist["HDFCBANK__LONG"]["first_seen_hhmm"], "11:05")
+                self.assertTrue(any("Mid-day radar watchlist & discovery times" in sh.value for sh in at.subheader))
+                self.assertTrue(any("Today's mid-day radar discovery timeline" in sh.value for sh in at.subheader))
+
+                # 3. Fresh browser session auto-restores 09:35 lock + radar history from disk without extra fetch
+                before_reload_calls = m_col.call_count
+                at2 = AppTest.from_file(page_path, default_timeout=15)
+                at2.run()
+                self.assertEqual(list(at2.exception), [])
+                self.assertEqual(m_col.call_count, before_reload_calls)
+                self.assertTrue(at2.session_state.isv2_feed_meta["locked"])
+                self.assertIn("HDFCBANK__LONG", at2.session_state.isv2_radar_history)
+
+                # 4. Unlock & relock 09:35 regenerates cleanly
+                [b for b in at2.button if b.label == "Unlock & relock 09:35"][0].click().run()
+                self.assertEqual(list(at2.exception), [])
+                self.assertEqual(m_col.call_count, before_reload_calls + 1)
+
+    def test_radar_first_seen_timeline_and_promotion_provenance(self):
+        target_day = date(2026, 12, 2)
+        item_hdfc_1 = {
+            "rank": 1,
+            "ticker": "HDFCBANK",
+            "sector": "FINANCIALS",
+            "direction": "LONG",
+            "composite_score": 82.0,
+            "execution_parameters": {"entry_trigger_price": 1700.0, "stop_loss_price": 1685.0, "calculated_quantity": 10},
+            "diagnostics": {"ltp": 1701.5},
+        }
+        item_hdfc_2 = {
+            **item_hdfc_1,
+            "diagnostics": {"ltp": 1712.0},
+        }
+        item_icici = {
+            "rank": 2,
+            "ticker": "ICICIBANK",
+            "sector": "FINANCIALS",
+            "direction": "LONG",
+            "composite_score": 78.0,
+            "execution_parameters": {"entry_trigger_price": 1300.0, "stop_loss_price": 1288.0, "calculated_quantity": 15},
+            "diagnostics": {"ltp": 1302.0},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Scan 1 at 11:05:10 -> HDFCBANK first seen @ 11:05:10 IST, LTP 1701.5
+            h1 = isp.record_radar_sightings(
+                target_day, [item_hdfc_1], seen_at=IST.localize(datetime(2026, 12, 2, 11, 5, 10)), log_dir=tmp_dir
+            )
+            self.assertEqual(h1["HDFCBANK__LONG"]["first_seen_at"], "11:05:10 IST")
+            self.assertAlmostEqual(h1["HDFCBANK__LONG"]["first_seen_ltp"], 1701.5)
+            self.assertEqual(h1["HDFCBANK__LONG"]["seen_scans"], 1)
+
+            # Scan 2 at 11:15:00 -> HDFCBANK drops out, ICICIBANK enters
+            h2 = isp.record_radar_sightings(
+                target_day, [item_icici], seen_at=IST.localize(datetime(2026, 12, 2, 11, 15, 0)), log_dir=tmp_dir
+            )
+            self.assertFalse(h2["HDFCBANK__LONG"]["active_now"])
+            self.assertTrue(h2["ICICIBANK__LONG"]["active_now"])
+
+            # Scan 3 at 11:25:30 -> HDFCBANK re-enters: first_seen_at stays 11:05:10, streak_start updates to 11:25:30
+            h3 = isp.record_radar_sightings(
+                target_day, [item_hdfc_2, item_icici], seen_at=IST.localize(datetime(2026, 12, 2, 11, 25, 30)), log_dir=tmp_dir
+            )
+            rec_h = h3["HDFCBANK__LONG"]
+            self.assertEqual(rec_h["first_seen_at"], "11:05:10 IST")
+            self.assertEqual(rec_h["streak_start_at"], "11:25:30 IST")
+            self.assertEqual(rec_h["last_seen_at"], "11:25:30 IST")
+            self.assertAlmostEqual(rec_h["first_seen_ltp"], 1701.5)
+            self.assertAlmostEqual(rec_h["last_ltp"], 1712.0)
+            self.assertEqual(rec_h["seen_scans"], 2)
+
+            tl_df = isp.radar_history_to_df(h3)
+            self.assertEqual(set(tl_df["Ticker"]), {"HDFCBANK", "ICICIBANK"})
+
+            # Promoting HDFCBANK at 11:26 preserves Radar_Time=11:05 while setting Active_From=11:26 (no lookahead)
+            trades_df, _ = isp.append_radar_picks_to_paper(
+                radar_items=[item_hdfc_2],
+                intra_bundles={
+                    "HDFCBANK.NS": {
+                        "ts_sec": np.array([ist_epoch_sec(target_day, time(11, 27))], dtype=np.int64),
+                        "open": np.array([1710.0]),
+                        "high": np.array([1715.0]),
+                        "low": np.array([1708.0]),
+                        "close": np.array([1712.0]),
+                    }
+                },
+                target_day=target_day,
+                discovery_time=time(11, 26),
+                eval_cutoff=time(11, 30),
+                log_dir=tmp_dir,
+            )
+            row = trades_df[trades_df["Ticker"] == "HDFCBANK"].iloc[0]
+            self.assertEqual(row["Radar_Time"], "11:05")
+            self.assertEqual(row["Active_From"], "11:26")
+            self.assertEqual(row["Entry_Time"], "11:27")
+
+    def test_point_in_time_0935_ranking_deterministic_across_cutoffs_and_no_nan_sort(self):
+        target_day = date(2026, 12, 2)
+        prev_day = date(2026, 12, 1)
+        fno_list = ["ALPHAFALL.NS", "NANSTOCK.NS", "EARLYBIRD.NS", "STEADY.NS", "MIDDAYLATE.NS"]
+
+        # Build 60d daily bars (prev_day close = 100.0, adv_20d = 1_000_000) and 1m bars on target_day (09:15..12:00)
+        ts_daily = np.array([ist_epoch_sec(prev_day - timedelta(days=d), time(15, 30)) for d in range(19, -1, -1)], dtype=np.int64)
+        daily_bundles = {}
+        intra_bundles = {}
+        mins = [9 * 60 + 15 + i for i in range(166)]  # 09:15 through 12:00
+        ts_1m = np.array([ist_epoch_sec(target_day, time(m // 60, m % 60)) for m in mins], dtype=np.int64)
+
+        for sym in fno_list:
+            daily_bundles[sym] = {
+                "ts_sec": ts_daily,
+                "open": np.full(20, 100.0),
+                "high": np.full(20, 101.0),
+                "low": np.full(20, 99.0),
+                "close": np.full(20, 100.0),
+                "volume": np.full(20, 1_000_000.0),
+            }
+            c_arr = np.full(len(mins), 100.1, dtype=np.float64)
+            v_arr = np.full(len(mins), 1_000.0, dtype=np.float64)
+            if sym == "EARLYBIRD.NS":
+                # Strong 09:15-09:35 surge (+4.5%, high vol), then fades flat by 11:00
+                c_arr[:21] = 104.5
+                v_arr[:21] = 25_000.0
+                c_arr[21:] = 100.2
+            elif sym == "STEADY.NS":
+                # -2.2% early and -3.0% by 11:00
+                c_arr[:21] = 97.8
+                v_arr[:21] = 10_000.0
+                c_arr[21:] = 97.0
+            elif sym == "MIDDAYLATE.NS":
+                # Flat +0.1% at 09:35, explodes +8.0% after 10:30
+                c_arr[:75] = 100.1
+                c_arr[75:] = 108.0
+                v_arr[75:] = 40_000.0
+            elif sym == "NANSTOCK.NS":
+                # Contains NaN close values that must never corrupt Python sort order
+                c_arr[:] = np.nan
+            elif sym == "ALPHAFALL.NS":
+                c_arr[:] = 100.05
+            intra_bundles[sym] = {
+                "ts_sec": ts_1m,
+                "open": c_arr.copy(),
+                "high": c_arr * 1.001,
+                "low": c_arr * 0.999,
+                "close": c_arr,
+                "volume": v_arr,
+            }
+
+        class _FakePointInTimeProvider:
+            provider_id = "yahoo"
+            use_live_ws = False
+
+            def get_last_error(self):
+                return None
+
+            def fetch_bars(self, tasks, interval, max_workers=8, start=None, end=None):
+                out = {}
+                for sym, _ in tasks:
+                    if interval == "1d" and sym in daily_bundles:
+                        out[sym] = daily_bundles[sym]
+                    elif interval == "1m" and sym in intra_bundles:
+                        out[sym] = intra_bundles[sym]
+                    elif interval == "15m":
+                        out[sym] = {
+                            "ts_sec": np.array([ist_epoch_sec(prev_day, time(9, 15))], dtype=np.int64),
+                            "open": np.array([100.0]),
+                            "high": np.array([100.5]),
+                            "low": np.array([99.5]),
+                            "close": np.array([100.0]),
+                            "volume": np.array([50_000.0]),
+                        }
+                return out, set()
+
+        def _make_fixed_dt_cls(fixed_dt):
+            class _FixedDT(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return fixed_dt if tz is None else fixed_dt.astimezone(tz)
+            return _FixedDT
+
+        ser_calls = {"n": 0}
+
+        def _flaky_series(_day):
+            ser_calls["n"] += 1
+            if ser_calls["n"] == 1:
+                return {}, "NSE equity master timeout"
+            return {s.removesuffix(".NS"): "EQ" for s in fno_list}, None
+
+        sess_cache = {}
+        common_patches = [
+            patch("core.holidays.get_holidays", return_value=set()),
+            patch("core.universe.get_fno_universe", return_value=(fno_list, "MockFnO")),
+            patch("core.intraday_screener_feeds.fetch_nse_all_indices", return_value=({}, None)),
+            patch("core.intraday_screener_feeds.fetch_nse_equity_series_map", side_effect=_flaky_series),
+            patch("core.intraday_screener_feeds.fetch_nse_sec_list_bands", return_value=({}, None)),
+            patch("core.intraday_screener_feeds.fetch_nse_surveillance_blacklist", return_value=({"st_asm": set(), "lt_asm": set(), "gsm": set()}, None)),
+            patch("core.intraday_screener_feeds.fetch_nse_corp_actions_ex_date", return_value=({}, None)),
+            patch("core.intraday_screener_feeds.fetch_nse_corporate_announcements", return_value=({}, None)),
+            patch("core.intraday_screener_feeds.fetch_nse_pre_open_equilibrium", return_value=({}, None)),
+            patch("core.intraday_screener_feeds.fetch_nse_sector_map", return_value=({}, {}, [])),
+            patch("core.intraday_screener_feeds._fetch_nse_quote_depth_fallback", return_value={}),
+            patch("core.intraday_screener_feeds.fetch_macro_snapshot", return_value=_make_macro()),
+            patch("core.intraday_screener_feeds._fetch_nse_endpoint", side_effect=RuntimeError("NSE cooldown 403")),
+        ]
+
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for p in common_patches:
+                stack.enter_context(p)
+            prov = _FakePointInTimeProvider()
+
+            # 1. At live 09:35:05 IST -> deterministic point-in-time F&O rank @ 09:35 (EARLYBIRD #1, STEADY #2; NANSTOCK dropped)
+            with patch("core.intraday_screener_feeds.datetime", _make_fixed_dt_cls(IST.localize(datetime(2026, 12, 2, 9, 35, 5)))):
+                out_live_0935 = isf.collect_live_screener_inputs(
+                    target_day=target_day,
+                    cutoff_time=time(9, 35),
+                    provider=prov,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    max_candidates=2,
+                    is_replay_mode=False,
+                    session_cache=sess_cache,
+                )
+            tkrs_0935_live = [c.ticker for c in out_live_0935["candidates"]]
+            self.assertEqual(tkrs_0935_live, ["EARLYBIRD", "STEADY"])
+            self.assertEqual(ser_calls["n"], 1)  # failed series_map must NOT poison nse_static cache
+
+            # 2. At 12:05:00 IST with cutoff=09:35 -> must reproduce EXACT same 09:35 selection, ignoring MIDDAYLATE
+            with patch("core.intraday_screener_feeds.datetime", _make_fixed_dt_cls(IST.localize(datetime(2026, 12, 2, 12, 5, 0)))):
+                out_late_0935 = isf.collect_live_screener_inputs(
+                    target_day=target_day,
+                    cutoff_time=time(9, 35),
+                    provider=prov,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    max_candidates=2,
+                    is_replay_mode=True,
+                    session_cache=sess_cache,
+                )
+                tkrs_0935_late = [c.ticker for c in out_late_0935["candidates"]]
+                self.assertEqual(tkrs_0935_late, tkrs_0935_live)
+                self.assertEqual(ser_calls["n"], 2)  # retried failed series_map cleanly and succeeded
+
+                # 3. Replay @ 11:00 -> now MIDDAYLATE shoots to #1 accurately
+                out_1100 = isf.collect_live_screener_inputs(
+                    target_day=target_day,
+                    cutoff_time=time(11, 0),
+                    provider=prov,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    max_candidates=2,
+                    is_replay_mode=True,
+                    session_cache=sess_cache,
+                )
+                self.assertEqual([c.ticker for c in out_1100["candidates"]], ["MIDDAYLATE", "STEADY"])
+                self.assertEqual(ser_calls["n"], 2)  # now error-free series_map stayed cached
+
+                # 4. Live mid-day NSE cooldown (cutoff=None) falls back to ranked F&O movers, NOT alphabetical ALPHAFALL/NANSTOCK
+                out_midday_cooldown = isf.collect_live_screener_inputs(
+                    target_day=target_day,
+                    cutoff_time=None,
+                    provider=prov,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    max_candidates=2,
+                    is_replay_mode=False,
+                    session_cache=sess_cache,
+                )
+                self.assertEqual([c.ticker for c in out_midday_cooldown["candidates"]], ["MIDDAYLATE", "STEADY"])
+
+    def test_nse_movers_balanced_gainers_losers_and_completed_5m_and_macro_1m_sync(self):
+        # 1. Gainers returning 10 symbols must NOT starve losers or volume_shockers in top-6 pool
+        fno_universe = [f"{p}{i}.NS" for p in ("G", "L", "V") for i in range(1, 6)]
+        payloads = {
+            "gainers": {"FOSec": {"data": [{"symbol": f"G{i}", "pChange": 5.0 - i * 0.2} for i in range(1, 10)]}},
+            "losers": {"FOSec": {"data": [{"symbol": f"L{i}", "pChange": -5.0 + i * 0.2} for i in range(1, 10)]}},
+            "volume_shockers": {"data": [{"symbol": f"V{i}", "pChange": 3.0} for i in range(1, 10)]},
+        }
+
+        def _mock_nse(url, **_kwargs):
+            if "index=gainers" in url:
+                return payloads["gainers"]
+            if "index=losers" in url:
+                return payloads["losers"]
+            return payloads["volume_shockers"]
+
+        with (
+            patch("core.universe.get_fno_universe", return_value=(fno_universe, "MockFnO")),
+            patch("core.intraday_screener_feeds._fetch_nse_endpoint", side_effect=_mock_nse),
+        ):
+            pool_syms, hints, warns = isf.fetch_nse_movers_pool(max_symbols=6, fallback_to_fno=False)
+        self.assertEqual(warns, [])
+        self.assertEqual(pool_syms, ["G1", "L1", "V1", "G2", "L2", "V2"])
+        self.assertIn("losers", hints["L1"]["mover_sources"])
+
+        # 2. _extract_intraday_technicals must ignore 1m boundary stub at 09:35 and keep completed 09:30-09:34 low
+        target_day = date(2026, 12, 2)
+        ts_1m, o_l, h_l, l_l, c_l, v_l = [], [], [], [], [], []
+        for m in range(21):  # 09:15..09:35
+            t = (datetime.combine(target_day, time(9, 15)) + timedelta(minutes=m)).time()
+            ts_1m.append(ist_epoch_sec(target_day, t))
+            if m == 20:
+                # 09:35 single-minute boundary spike down to 980 must be skipped in favor of 09:30-09:34 (low=1004)
+                o_l.append(1010.0)
+                h_l.append(1012.0)
+                l_l.append(980.0)
+                c_l.append(1009.0)
+            else:
+                o_l.append(1005.0)
+                h_l.append(1014.0)
+                l_l.append(1004.0)
+                c_l.append(1010.0)
+            v_l.append(10_000.0)
+        tech_0935 = isf._extract_intraday_technicals(
+            {
+                "ts_sec": np.array(ts_1m, dtype=np.int64),
+                "open": np.array(o_l, dtype=np.float64),
+                "high": np.array(h_l, dtype=np.float64),
+                "low": np.array(l_l, dtype=np.float64),
+                "close": np.array(c_l, dtype=np.float64),
+                "volume": np.array(v_l, dtype=np.float64),
+            },
+            target_day=target_day,
+            cutoff_time=time(9, 35),
+        )
+        self.assertAlmostEqual(tech_0935["pullback_5m_low"], 1004.0)
+
+        # 3. fetch_macro_snapshot syncs to 1m on recent days and excludes future 09:35 5m candle on older dates
+        old_day = date.today() - timedelta(days=10)
+        prev_old = old_day - timedelta(days=1)
+
+        class _MacroProv:
+            def fetch_bars(self, tasks, interval, max_workers=6):
+                out = {}
+                for sym, _ in tasks:
+                    if interval == "1d":
+                        out[sym] = {
+                            "ts_sec": np.array([ist_epoch_sec(prev_old, time(15, 30)), ist_epoch_sec(old_day, time(15, 30))], dtype=np.int64),
+                            "open": np.array([25000.0, 25000.0]) if sym == "^NSEI" else np.array([15.0, 15.0]),
+                            "high": np.array([25050.0, 25500.0]) if sym == "^NSEI" else np.array([15.2, 16.0]),
+                            "low": np.array([24950.0, 24800.0]) if sym == "^NSEI" else np.array([14.8, 14.5]),
+                            "close": np.array([25000.0, 25400.0]) if sym == "^NSEI" else np.array([15.0, 15.5]),
+                            "volume": np.array([0.0, 0.0]),
+                        }
+                    elif interval == "5m" and sym == "^NSEI":
+                        # 09:30 bar closes at 25100; future [09:35-09:40) bar drops to 24900 — cutoff 09:35 must exclude 09:35 5m stub!
+                        out[sym] = {
+                            "ts_sec": np.array([
+                                ist_epoch_sec(old_day, time(9, 15)),
+                                ist_epoch_sec(old_day, time(9, 30)),
+                                ist_epoch_sec(old_day, time(9, 35)),
+                            ], dtype=np.int64),
+                            "open": np.array([25000.0, 25050.0, 25100.0]),
+                            "high": np.array([25080.0, 25120.0, 25150.0]),
+                            "low": np.array([24990.0, 25040.0, 24850.0]),
+                            "close": np.array([25050.0, 25100.0, 24900.0]),
+                            "volume": np.array([0.0, 0.0, 0.0]),
+                        }
+                return out, set()
+
+        snap = isf.fetch_macro_snapshot(target_day=old_day, cutoff_time=time(9, 35), provider=_MacroProv())
+        self.assertAlmostEqual(snap.nifty_ltp, 25100.0)
 
 
 if __name__ == "__main__":
