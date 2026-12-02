@@ -99,9 +99,11 @@ class ScreenerConfig:
     min_statutory_edge_ratio: float = 15.0
     friction_rate: float = STATUTORY_ROUND_TRIP_FRICTION_RATE
 
-    # Stage 3: Catalysts
+    # Stage 3: Catalysts & Sector Alignment
     earnings_surprise_min_pct: float = 5.0
     sector_tailwind_min_pct: float = 0.40
+    block_sector_headwind: bool = True
+    sector_headwind_max_pct: float = 0.40
     catalyst_freshness_hours: float = 24.0
 
     # Stage 4: Technicals
@@ -109,12 +111,23 @@ class ScreenerConfig:
     max_or_atr_exhaustion_ratio: float = 0.75
     min_vol_surge_15m: float = 1.50
     min_excess_rs_pct: float = 1.00
+    min_open_body_pct: float = 0.25
+    min_abs_stock_chg_pct: float = 0.50
+    gap_counter_min_pct: float = 0.50
+    min_gap_reversal_open_chg_pct: float = 1.00
+    require_active_or_after: Optional[time] = time(10, 0)
+    max_vwap_stretch_atr_mult: float = 0.70
+    max_vwap_stretch_pct: float = 2.00
+    min_live_vol_pace_ratio: float = 0.80
 
-    # Stage 5: Regime & Entry/SL defaults
+    # Stage 5: Regime & Entry/SL/Target defaults
     min_nifty_range_pct: float = 0.30
     max_vix_spike_pct: float = 8.0
+    block_new_entries_in_manage_only: bool = True
     min_atr_sl_mult: float = 0.35
     max_atr_sl_mult: float = 1.00
+    max_entry_chase_pct: float = 0.15
+    take_profit_r_mult: Optional[float] = 2.0
     enforce_portfolio_mis_cap: bool = True
 
     # Composite Ranking Weights (sum to 1.0)
@@ -164,6 +177,7 @@ class StockCandidate:
     bounce_5m_high: Optional[float] = None
     current_15m_volume: float = 0.0
     avg_15m_vol_20d: float = 0.0
+    live_vol_pace_ratio: Optional[float] = None
     stock_chg_pct: Optional[float] = None
 
     # Pre-open & Catalysts
@@ -215,17 +229,20 @@ def round_to_tick(
     return (steps * tick_size).quantize(tick_size)
 
 
+def _to_ist_datetime(now_ist: Optional[datetime]) -> datetime:
+    if now_ist is None:
+        return datetime.now(IST)
+    if now_ist.tzinfo is None:
+        return localize_ist(now_ist)
+    return now_ist.astimezone(IST)
+
+
 def resolve_session_state(
     now_ist: Optional[datetime] = None,
     holidays_set: Optional[Set[date]] = None,
 ) -> SessionStateInfo:
     """Resolve the current IST market session state from 08:30 to 15:20 IST."""
-    if now_ist is None:
-        now = datetime.now(IST)
-    elif now_ist.tzinfo is None:
-        now = localize_ist(now_ist)
-    else:
-        now = now_ist.astimezone(IST)
+    now = _to_ist_datetime(now_ist)
 
     holidays = get_holidays() if holidays_set is None else holidays_set
     is_trading = now.weekday() < 5 and now.date() not in holidays
@@ -615,20 +632,29 @@ def evaluate_stage3_catalyst(
             tag = CATALYST_ORDER_WIN_REGULATORY
 
     sec_chg = cand.sector_index_chg_pct
+    sector_headwind = False
     if sec_chg is not None:
         tailwind_ok = (
             (direction == "LONG" and sec_chg >= cfg.sector_tailwind_min_pct)
             or (direction == "SHORT" and sec_chg <= -cfg.sector_tailwind_min_pct)
             or (direction is None and abs(sec_chg) >= cfg.sector_tailwind_min_pct)
         )
+        headwind_hit = (
+            (direction == "LONG" and sec_chg <= -cfg.sector_headwind_max_pct)
+            or (direction == "SHORT" and sec_chg >= cfg.sector_headwind_max_pct)
+        )
         if tailwind_ok and 50.0 > pts:
             pts = 50.0
             tag = CATALYST_SECTOR_TAILWIND
+        elif headwind_hit and pts == 0.0:
+            sector_headwind = True
+            tag = "SECTOR_HEADWIND"
 
     return {
         "catalyst_points": pts,
         "catalyst_tag": tag,
         "is_fresh": True,
+        "sector_headwind": sector_headwind,
     }
 
 
@@ -637,18 +663,30 @@ def evaluate_stage4_technicals(
     nifty_chg_pct: Optional[float],
     rel_atr_pct: Optional[float],
     cfg: ScreenerConfig,
+    eval_time: Optional[time] = None,
 ) -> Tuple[bool, Optional[str], List[str], Dict[str, Any]]:
     """
     Stage 4 technical validation (post 09:30 IST):
     - Excess Relative Strength vs Nifty 50 (>= +1.00% Long / <= -1.00% Short)
-    - Cumulative Session VWAP alignment & 5m pullback/bounce tolerance (±0.15%)
+    - Hybrid day_open + absolute stock_chg_pct directional strength (gap-reversal aware)
+    - Cumulative Session VWAP alignment, 5m pullback tolerance, & over-extension ceiling
+    - Post-10:00 active OR breakout confirmation (`LTP >= OR_High` Long / `<= OR_Low` Short)
     - 15m ORB Exhaustion Filter (OR_Range_Pct <= 0.75 * Relative_ATR_Pct)
-    - 15m Volume Surge (>= 1.50 * Avg_15m_Vol_20D)
+    - 15m Volume Surge (>= 1.50x) + real-time partial-bucket follow-through pace guard
     """
     reasons: List[str] = []
     stock_chg = cand.stock_chg_pct
     if stock_chg is None and cand.prev_close > 0.0 and cand.ltp > 0.0:
         stock_chg = ((cand.ltp - cand.prev_close) / cand.prev_close) * 100.0
+
+    open_chg_pct: Optional[float] = (
+        ((cand.ltp - cand.day_open) / cand.day_open) * 100.0
+        if cand.day_open > 0.0 and cand.ltp > 0.0
+        else None
+    )
+    gap_from_open_pct: Optional[float] = cand.gap_pct
+    if gap_from_open_pct is None and cand.day_open > 0.0 and cand.prev_close > 0.0:
+        gap_from_open_pct = ((cand.day_open - cand.prev_close) / cand.prev_close) * 100.0
 
     excess_rs: Optional[float] = None
     direction: Optional[str] = None
@@ -663,8 +701,34 @@ def evaluate_stage4_technicals(
     else:
         reasons.append("RS_DATA_MISSING")
 
-    # VWAP check
+    # Hybrid intraday candle alignment & absolute move floor (prevents 0.00% flat stocks triggering purely on weak Nifty,
+    # while allowing genuine counter-gap reversals with strong >=1.00% recovery/fade from day_open).
+    if direction == "LONG":
+        if open_chg_pct is not None and open_chg_pct < cfg.min_open_body_pct:
+            reasons.append("INTRADAY_BELOW_OPEN_BODY")
+        is_counter_gap_rev = bool(
+            gap_from_open_pct is not None
+            and gap_from_open_pct <= -cfg.gap_counter_min_pct
+            and open_chg_pct is not None
+            and open_chg_pct >= cfg.min_gap_reversal_open_chg_pct
+        )
+        if stock_chg is not None and stock_chg < cfg.min_abs_stock_chg_pct and not is_counter_gap_rev:
+            reasons.append("ABS_STOCK_MOVE_LOW")
+    elif direction == "SHORT":
+        if open_chg_pct is not None and open_chg_pct > -cfg.min_open_body_pct:
+            reasons.append("INTRADAY_ABOVE_OPEN_BODY")
+        is_counter_gap_rev = bool(
+            gap_from_open_pct is not None
+            and gap_from_open_pct >= cfg.gap_counter_min_pct
+            and open_chg_pct is not None
+            and open_chg_pct <= -cfg.min_gap_reversal_open_chg_pct
+        )
+        if stock_chg is not None and stock_chg > -cfg.min_abs_stock_chg_pct and not is_counter_gap_rev:
+            reasons.append("ABS_STOCK_MOVE_LOW")
+
+    # VWAP alignment, pullback tolerance & over-extension ceiling
     vwap_ok = False
+    directional_vwap_dist: Optional[float] = None
     if cand.vwap is None or cand.vwap <= 0.0 or cand.ltp <= 0.0:
         reasons.append("VWAP_MISSING")
     elif direction == "LONG":
@@ -672,6 +736,7 @@ def evaluate_stage4_technicals(
         pullback_low = cand.pullback_5m_low if cand.pullback_5m_low is not None else cand.ltp
         if cand.ltp > cand.vwap and pullback_low >= tol_floor:
             vwap_ok = True
+            directional_vwap_dist = ((cand.ltp - cand.vwap) / cand.vwap) * 100.0
         else:
             if cand.ltp <= cand.vwap:
                 reasons.append("LTP_BELOW_VWAP")
@@ -682,13 +747,22 @@ def evaluate_stage4_technicals(
         bounce_high = cand.bounce_5m_high if cand.bounce_5m_high is not None else cand.ltp
         if cand.ltp < cand.vwap and bounce_high <= tol_ceil:
             vwap_ok = True
+            directional_vwap_dist = ((cand.vwap - cand.ltp) / cand.vwap) * 100.0
         else:
             if cand.ltp >= cand.vwap:
                 reasons.append("LTP_ABOVE_VWAP")
             if bounce_high > tol_ceil:
                 reasons.append("VWAP_BOUNCE_TOO_HIGH")
 
-    # 15-min ORB Exhaustion Filter
+    if vwap_ok and directional_vwap_dist is not None:
+        max_stretch = cfg.max_vwap_stretch_pct
+        if rel_atr_pct is not None and rel_atr_pct > 0.0 and cfg.max_vwap_stretch_atr_mult > 0.0:
+            max_stretch = min(max_stretch, cfg.max_vwap_stretch_atr_mult * rel_atr_pct)
+        if max_stretch > 0.0 and directional_vwap_dist > max_stretch:
+            vwap_ok = False
+            reasons.append("VWAP_OVEREXTENDED")
+
+    # 15-min ORB Exhaustion Filter & Post-10:00 active breakout confirmation
     or_range_pct: Optional[float] = None
     or_headroom = 0.0
     if cand.or_high is None or cand.or_low is None or cand.or_low <= 0.0 or cand.or_high < cand.or_low:
@@ -704,7 +778,18 @@ def evaluate_stage4_technicals(
             elif exhaustion_cap > 0.0:
                 or_headroom = max(0.0, 1.0 - (or_range_pct / exhaustion_cap))
 
-    # 15m Volume Surge
+        if (
+            eval_time is not None
+            and cfg.require_active_or_after is not None
+            and eval_time >= cfg.require_active_or_after
+            and cand.ltp > 0.0
+        ):
+            if direction == "LONG" and cand.ltp < cand.or_high:
+                reasons.append("LTP_BELOW_OR_HIGH")
+            elif direction == "SHORT" and cand.ltp > cand.or_low:
+                reasons.append("LTP_ABOVE_OR_LOW")
+
+    # 15m Volume Surge + real-time follow-through pace guard (catches stale completed spikes that already died)
     vol_surge: Optional[float] = None
     if cand.avg_15m_vol_20d <= 0.0 or cand.current_15m_volume <= 0.0:
         reasons.append("VOL_SURGE_DATA_MISSING")
@@ -712,6 +797,12 @@ def evaluate_stage4_technicals(
         vol_surge = cand.current_15m_volume / cand.avg_15m_vol_20d
         if vol_surge < cfg.min_vol_surge_15m:
             reasons.append("VOL_SURGE_15M_LOW")
+        if (
+            cand.live_vol_pace_ratio is not None
+            and cfg.min_live_vol_pace_ratio > 0.0
+            and cand.live_vol_pace_ratio < cfg.min_live_vol_pace_ratio
+        ):
+            reasons.append("VOL_FOLLOWTHROUGH_FADED")
 
     # Technical sub-score [0..100]
     rs_norm = min(1.0, abs(excess_rs) / 4.0) if excess_rs is not None else 0.0
@@ -724,12 +815,14 @@ def evaluate_stage4_technicals(
 
     metrics = {
         "stock_chg_pct": round(stock_chg, 2) if stock_chg is not None else None,
+        "open_chg_pct": round(open_chg_pct, 2) if open_chg_pct is not None else None,
         "excess_rs_pct": round(excess_rs, 2) if excess_rs is not None else None,
         "or_high": round(cand.or_high, 2) if cand.or_high is not None else None,
         "or_low": round(cand.or_low, 2) if cand.or_low is not None else None,
         "or_range_pct": round(or_range_pct, 3) if or_range_pct is not None else None,
         "vwap": round(cand.vwap, 2) if cand.vwap is not None else None,
         "vol_surge_15m": round(vol_surge, 2) if vol_surge is not None else None,
+        "live_vol_pace_ratio": cand.live_vol_pace_ratio,
         "tech_score": tech_score,
     }
     return len(reasons) == 0, direction, reasons, metrics
@@ -874,23 +967,44 @@ def compute_position_size(
     }
 
 
-def _compute_macro_alignment_score(direction: str, macro_bias: str) -> float:
+def _compute_macro_alignment_score(
+    direction: str,
+    macro_bias: str,
+    nifty_chg_pct: Optional[float] = None,
+) -> float:
+    """Blend pre-market macro bias (40%) with live Nifty intraday direction (60%) when Nifty moves >= 0.40%."""
     if macro_bias == BIAS_BULLISH:
-        return 100.0 if direction == "LONG" else 20.0
-    if macro_bias == BIAS_BEARISH:
-        return 100.0 if direction == "SHORT" else 20.0
-    return 50.0
+        pre_score = 100.0 if direction == "LONG" else 20.0
+    elif macro_bias == BIAS_BEARISH:
+        pre_score = 100.0 if direction == "SHORT" else 20.0
+    else:
+        pre_score = 50.0
+
+    if nifty_chg_pct is not None and math.isfinite(nifty_chg_pct) and abs(nifty_chg_pct) >= 0.40:
+        if nifty_chg_pct > 0.0:
+            live_score = 100.0 if direction == "LONG" else 20.0
+        else:
+            live_score = 100.0 if direction == "SHORT" else 20.0
+        return round(0.40 * pre_score + 0.60 * live_score, 2)
+    return pre_score
 
 
 def evaluate_trade_regime(
     passing_count: int,
     macro: MacroSnapshot,
     cfg: ScreenerConfig,
+    session_info: Optional[SessionStateInfo] = None,
 ) -> Tuple[str, List[str]]:
     """Evaluate Stage 5 NO_TRADE regime triggers."""
     triggers: List[str] = []
     if passing_count < cfg.min_watchlist_size:
         triggers.append(f"PASSING_CANDIDATES_LT_{cfg.min_watchlist_size} ({passing_count})")
+    if (
+        session_info is not None
+        and session_info.state == SESSION_MANAGE_ONLY
+        and cfg.block_new_entries_in_manage_only
+    ):
+        triggers.append("SESSION_MANAGE_ONLY_NO_NEW_ENTRIES (14:30-15:10 IST)")
     if macro.nifty_range_pct is not None and macro.nifty_range_pct <= cfg.min_nifty_range_pct:
         triggers.append(
             f"NIFTY_RANGE_LE_{cfg.min_nifty_range_pct:.2f}PCT ({macro.nifty_range_pct:.2f}% in {macro.nifty_range_window})"
@@ -918,6 +1032,7 @@ def run_intraday_screener(
     cfg = config or ScreenerConfig()
     macro_resolved = compute_macro_bias(macro or MacroSnapshot())
     session_info = resolve_session_state(now_ist=now_ist, holidays_set=holidays_set)
+    eval_time = _to_ist_datetime(now_ist).time() if now_ist is not None else None
 
     passing_pool: List[Dict[str, Any]] = []
     audit_rows: List[Dict[str, Any]] = []
@@ -930,11 +1045,15 @@ def run_intraday_screener(
             nifty_chg_pct=macro_resolved.nifty_chg_pct,
             rel_atr_pct=s2_meta.get("rel_atr_pct"),
             cfg=cfg,
+            eval_time=eval_time,
         )
         s3_meta = evaluate_stage3_catalyst(cand, direction=direction, cfg=cfg)
 
         passed_all_gates = s1_ok and s2_ok and s4_ok and direction is not None
         rejection_reasons = s1_reasons + s2_reasons + s4_reasons
+        if cfg.block_sector_headwind and s3_meta.get("sector_headwind"):
+            passed_all_gates = False
+            rejection_reasons.append("SECTOR_HEADWIND_CONFLICT")
 
         sizing: Optional[Dict[str, Any]] = None
         composite_score = 0.0
@@ -959,7 +1078,11 @@ def run_intraday_screener(
                     passed_all_gates = False
                     rejection_reasons.append(str(sizing.get("error") or "POSITION_SIZING_INVALID"))
                 else:
-                    macro_align = _compute_macro_alignment_score(direction, macro_resolved.macro_bias)
+                    macro_align = _compute_macro_alignment_score(
+                        direction,
+                        macro_resolved.macro_bias,
+                        nifty_chg_pct=macro_resolved.nifty_chg_pct,
+                    )
                     composite_score = round(
                         cfg.weight_microstructure * float(s2_meta["micro_score"])
                         + cfg.weight_technicals * float(s4_meta["tech_score"])
@@ -1037,12 +1160,24 @@ def run_intraday_screener(
         passing_count=len(selected),
         macro=macro_resolved,
         cfg=cfg,
+        session_info=session_info,
     )
 
     watchlist_json: List[Dict[str, Any]] = []
     if trade_regime == REGIME_ACTIVE:
         for rank_idx, item in enumerate(selected, start=1):
             sz = item["sizing"]
+            entry_val = float(sz["entry"])
+            sl_val = float(sz["stop_loss"])
+            risk_pts = abs(entry_val - sl_val)
+            target_px: Optional[float] = None
+            if cfg.take_profit_r_mult is not None and cfg.take_profit_r_mult > 0.0 and risk_pts > 0.0:
+                tp_raw = (
+                    entry_val + cfg.take_profit_r_mult * risk_pts
+                    if item["direction"] == "LONG"
+                    else max(float(cfg.tick_size), entry_val - cfg.take_profit_r_mult * risk_pts)
+                )
+                target_px = float(round_to_tick(tp_raw, cfg.tick_size))
             watchlist_json.append(
                 {
                     "rank": rank_idx,
@@ -1051,8 +1186,9 @@ def run_intraday_screener(
                     "direction": item["direction"],
                     "composite_score": item["composite_score"],
                     "execution_parameters": {
-                        "entry_trigger_price": sz["entry"],
-                        "stop_loss_price": sz["stop_loss"],
+                        "entry_trigger_price": entry_val,
+                        "stop_loss_price": sl_val,
+                        "target_price": target_px,
                         "calculated_quantity": sz["quantity"],
                         "total_risk_inr": sz["total_risk_inr"],
                         "notional_inr": sz["notional_inr"],

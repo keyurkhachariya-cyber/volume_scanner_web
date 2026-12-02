@@ -1299,6 +1299,7 @@ def _extract_intraday_technicals(
     Extract today's 09:15–09:30 OR_High/OR_Low, cumulative VWAP, latest 5m pullback/bounce,
     current 15m volume (time-matched bucket), and LTP up to `cutoff_time`.
     """
+    # Current 15m volume & real-time active bucket pace (for mid-day radar follow-through)
     empty = {
         "ltp": None,
         "day_open": None,
@@ -1308,6 +1309,8 @@ def _extract_intraday_technicals(
         "pullback_5m_low": None,
         "bounce_5m_high": None,
         "current_15m_volume": 0.0,
+        "live_15m_pace_vol": None,
+        "live_bucket_sec_of_day": None,
         "today_turnover_inr": 0.0,
         "bucket_sec_of_day": 9 * 3600 + 15 * 60,
     }
@@ -1399,6 +1402,8 @@ def _extract_intraday_technicals(
     # (prevents comparing a 1-minute stub bar at e.g. 10:15 against a full 15-minute 20D baseline)
     elapsed_from_open = max(0, int(t_s[-1]) - open_sec)
     cur_15m_idx = elapsed_from_open // 900
+    live_pace_vol: Optional[float] = None
+    live_bucket_sec_of_day: Optional[int] = None
     if cutoff_time <= time(9, 44) or cur_15m_idx == 0:
         target_15m_idx = 0
     else:
@@ -1410,6 +1415,11 @@ def _extract_intraday_technicals(
         cur_span_sec = (int(t_s[cur_mask][-1]) - cur_start) if cur_mask.any() else 0
         is_complete = cur_span_sec >= min_complete_span
         target_15m_idx = cur_15m_idx if is_complete else max(0, cur_15m_idx - 1)
+        if not is_complete and cur_mask.any() and cur_span_sec >= 180 and step_sec <= 300:
+            cur_partial_vol = float(np.sum(v_s[cur_mask]))
+            covered_sec = max(60, min(900, cur_span_sec + step_sec))
+            live_pace_vol = cur_partial_vol * (900.0 / float(covered_sec))
+            live_bucket_sec_of_day = (9 * 3600 + 15 * 60) + cur_15m_idx * 900
 
     b15_start = open_sec + target_15m_idx * 900
     b15_end = b15_start + 900
@@ -1426,6 +1436,8 @@ def _extract_intraday_technicals(
         "pullback_5m_low": pullback_5m_low,
         "bounce_5m_high": bounce_5m_high,
         "current_15m_volume": cur_15m_vol,
+        "live_15m_pace_vol": live_pace_vol,
+        "live_bucket_sec_of_day": live_bucket_sec_of_day,
         "today_turnover_inr": today_turnover,
         "bucket_sec_of_day": bucket_sec_of_day,
     }
@@ -2052,6 +2064,13 @@ def collect_live_screener_inputs(
         intra_stats = _extract_intraday_technicals(intra_bundles.get(ns_sym), target_day, eff_cutoff)
         bucket_sec = int(intra_stats["bucket_sec_of_day"] or (9 * 3600 + 15 * 60))
         avg_15m_20d = _compute_avg_15m_vol_20d(bundles_15m.get(ns_sym), target_day, bucket_sec)
+        live_vol_pace_ratio: Optional[float] = None
+        live_pace_vol = intra_stats.get("live_15m_pace_vol")
+        live_bsec = intra_stats.get("live_bucket_sec_of_day")
+        if live_pace_vol is not None and live_bsec is not None:
+            avg_live_15m = _compute_avg_15m_vol_20d(bundles_15m.get(ns_sym), target_day, int(live_bsec))
+            if avg_live_15m > 0.0:
+                live_vol_pace_ratio = round(float(live_pace_vol) / avg_live_15m, 3)
 
         ltp = float(intra_stats["ltp"] or hint.get("ltp") or 0.0)
         prev_close = float(d_stats["prev_close"] or hint.get("prev_close") or 0.0)
@@ -2122,6 +2141,7 @@ def collect_live_screener_inputs(
                 bounce_5m_high=intra_stats["bounce_5m_high"],
                 current_15m_volume=float(intra_stats["current_15m_volume"] or 0.0),
                 avg_15m_vol_20d=avg_15m_20d,
+                live_vol_pace_ratio=live_vol_pace_ratio,
                 stock_chg_pct=round(stock_chg_pct, 3) if stock_chg_pct is not None else None,
                 equilibrium_price=pre_info.get("equilibrium_price"),
                 gap_pct=pre_info.get("gap_pct"),

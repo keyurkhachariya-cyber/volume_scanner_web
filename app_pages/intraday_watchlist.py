@@ -1,0 +1,610 @@
+"""
+All-Day Live Intraday Watchlist Monitor Page (v2 Smart Filters).
+
+Standalone full-day watchlist monitor combining the auto-refresh UX of the F&O Volume
+Scanner with all v2 smart filters (Hybrid day_open + abs_chg_pct, Sector Headwind guard,
+Active ORB Side post-10:00, VWAP Stretch cap, Live 15m Volume Pace, No-Chase 0.15%,
+and 2.0R Target levels), without touching the locked 09:35 Paper Book.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time, timedelta
+import time as pytime
+from typing import Any, Dict, List, Optional
+
+import pandas as pd
+import streamlit as st
+
+from core.holidays import get_holidays, get_previous_trading_day, is_wss_active_window
+from core.intraday_screener import (
+    ScreenerConfig,
+    resolve_session_state,
+)
+import core.intraday_screener_feeds as screener_feeds
+import core.intraday_screener_paper as screener_paper
+import core.intraday_watchlist as watchlist_mod
+from core.utils import IST
+from providers.common.stream_base import enforce_market_hours_shutdown
+
+_DEFAULT_KEYS: Dict[str, Any] = {
+    "iw_scan_state": None,
+    "iw_daily_cache": {},
+    "iw_history": {},
+    "iw_live_bundles": {},
+    "iw_live_ws_status": {},
+    "iw_last_scan_ts": 0.0,
+    "iw_last_tick_ts": 0.0,
+    "iw_auto_scan": False,
+    "iw_auto_tick": False,
+    "iw_tick_sec": 1,
+    "iw_ws_armed_key": None,
+    "iw_synced_broker_sig": None,
+}
+for _k, _v in _DEFAULT_KEYS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = dict(_v) if isinstance(_v, dict) else _v
+
+
+def _style_watchlist_cell_dir(val: Any) -> str:
+    v = str(val or "").upper()
+    if v == "LONG":
+        return "color: #10b981; font-weight: 700;"
+    if v == "SHORT":
+        return "color: #ef4444; font-weight: 700;"
+    return ""
+
+
+def _style_watchlist_signal(val: Any) -> str:
+    v = str(val or "")
+    if v == "Hit Target (2R)":
+        return "color: #10b981; font-weight: 700;"
+    if v in ("Active Breakout", "Near Trigger", "Passing Now"):
+        return "color: #3b82f6; font-weight: 600;"
+    if v == "SL Breached":
+        return "color: #ef4444; font-weight: 700;"
+    if v == "Pinned Watch":
+        return "color: #f59e0b; font-weight: 600;"
+    return "color: #6b7280;"
+
+
+def _style_signed_pct(val: Any) -> str:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return ""
+    if num > 0:
+        return "color: #10b981;"
+    if num < 0:
+        return "color: #ef4444;"
+    return ""
+
+
+now_ist = datetime.now(IST)
+holidays_set = get_holidays()
+session_info = resolve_session_state(now_ist=now_ist, holidays_set=holidays_set)
+wss_window_now = is_wss_active_window(now_ist, background_refresh=True)
+if not wss_window_now:
+    enforce_market_hours_shutdown()
+
+st.title(":material/visibility: All-Day Intraday Watchlist Monitor (v2 Filters)")
+st.caption(
+    "Live all-day scanner & watchlist monitor powered by v2 smart filters "
+    "(Hybrid Day-Open Move · Sector Headwind Guard · Active ORB Side · VWAP Stretch Cap · Live Vol Pace). "
+    "Runs independently without altering your 09:35 Paper Book."
+)
+
+# --- Sidebar Configuration ---
+with st.sidebar:
+    st.subheader("Watchlist Feed & Refresh")
+    _shared_choice = st.session_state.get("data_source_choice")
+    _shared_up = str(st.session_state.get("upstox_access_token") or "").strip()
+    _shared_fp = str(st.session_state.get("fivepaisa_access_token") or "").strip()
+    _broker_sig = f"{_shared_choice}|{bool(_shared_up)}|{bool(_shared_fp)}"
+    if "iw_data_source" not in st.session_state or (
+        st.session_state.get("iw_synced_broker_sig") != _broker_sig
+        and (_shared_choice or _shared_up or _shared_fp)
+    ):
+        st.session_state.iw_data_source = watchlist_mod.resolve_default_data_source(
+            shared_choice=_shared_choice,
+            upstox_token=_shared_up,
+            fivepaisa_token=_shared_fp,
+        )
+        st.session_state.iw_synced_broker_sig = _broker_sig
+
+    data_source = st.segmented_control(
+        "Market data feed",
+        options=["Yahoo Finance", "Upstox v3", "5paisa Xstream"],
+        key="iw_data_source",
+    ) or "Yahoo Finance"
+
+    use_live_ws = False
+    if data_source in ("Upstox v3", "5paisa Xstream"):
+        use_live_ws = st.checkbox(
+            "Stream Live WSS",
+            value=True,
+            key="iw_use_live_ws",
+            help="Reuses your shared broker session from F&O Volume Scanner to stream real-time LTP/VWAP ticks.",
+        )
+        if data_source == "Upstox v3" and not st.session_state.get("upstox_access_token"):
+            tok_in = st.text_input("Upstox Access Token", type="password", key="iw_upstox_tok").strip()
+            if tok_in:
+                st.session_state.upstox_access_token = tok_in
+            if not st.session_state.get("upstox_access_token"):
+                st.warning("Log in on F&O Volume Scanner or paste token (falling back to Yahoo).")
+        elif data_source == "5paisa Xstream" and not st.session_state.get("fivepaisa_access_token"):
+            fp_tok = st.text_input("5paisa JWT Token", type="password", key="iw_fp_tok").strip()
+            fp_cc = st.text_input("5paisa Client Code", value=str(st.session_state.get("fivepaisa_client_code") or ""), key="iw_fp_cc").strip()
+            if fp_tok:
+                st.session_state.fivepaisa_access_token = fp_tok
+            if fp_cc:
+                st.session_state.fivepaisa_client_code = fp_cc
+            if not st.session_state.get("fivepaisa_access_token"):
+                st.warning("Log in on F&O Volume Scanner or paste JWT (falling back to Yahoo).")
+
+    watch_mode = st.segmented_control(
+        "Monitor mode",
+        options=["Live Session", "Historical Replay"],
+        default="Live Session",
+        key="iw_monitor_mode",
+    ) or "Live Session"
+
+    is_replay_mode = watch_mode == "Historical Replay"
+    replay_day: Optional[date] = None
+    replay_cutoff: Optional[time] = None
+    if is_replay_mode:
+        default_rday = now_ist.date() if (session_info.is_trading_day and now_ist.time() >= time(9, 35)) else get_previous_trading_day(now_ist.date())
+        replay_day = st.date_input("Replay date", value=default_rday, max_value=now_ist.date(), key="iw_replay_date")
+        replay_cutoff = st.time_input("Replay cutoff (IST)", value=time(11, 30), step=timedelta(minutes=5), key="iw_replay_cutoff")
+
+    up_tok = str(st.session_state.get("upstox_access_token") or "").strip()
+    fp_tok = str(st.session_state.get("fivepaisa_access_token") or "").strip()
+    fp_cc = str(st.session_state.get("fivepaisa_client_code") or "").strip()
+    fp_ukey = str(st.session_state.get("_fp_user_key") or "").strip()
+
+    ws_status_live = watchlist_mod.get_screener_ws_status(
+        data_source,
+        upstox_token=up_tok,
+        fivepaisa_token=fp_tok,
+        fivepaisa_client_code=fp_cc,
+        use_live_ws=bool(use_live_ws and not is_replay_mode),
+    )
+    ws_connected_now = bool(ws_status_live and ws_status_live.get("ws_connected"))
+    has_broker_auth = (
+        (data_source == "Upstox v3" and bool(up_tok))
+        or (data_source == "5paisa Xstream" and bool(fp_tok and fp_cc))
+    )
+
+    arm_key = (
+        f"{data_source}:{bool(up_tok or fp_tok)}"
+        if (use_live_ws and ws_connected_now and wss_window_now and not is_replay_mode)
+        else None
+    )
+    if arm_key and st.session_state.iw_ws_armed_key != arm_key:
+        st.session_state.iw_auto_tick = True
+        st.session_state.iw_auto_scan = True
+        st.session_state.iw_tick_sec = 1
+        st.session_state.iw_ws_armed_key = arm_key
+    elif arm_key is None and st.session_state.iw_ws_armed_key is not None:
+        st.session_state.iw_ws_armed_key = None
+
+    auto_tick = st.checkbox(
+        "Auto-update live prices (WSS / REST)",
+        key="iw_auto_tick",
+        disabled=is_replay_mode,
+        help="Streams live LTP, %Chg, VWAP distance, 15m volume pace, and breakout signals without full rescans.",
+    )
+    tick_options = (
+        [1, 2, 5, 10, 30]
+        if (use_live_ws and data_source in ("Upstox v3", "5paisa Xstream"))
+        else [10, 30, 60]
+    )
+    if st.session_state.get("iw_tick_sec") not in tick_options:
+        st.session_state.iw_tick_sec = tick_options[0]
+    tick_sec = st.selectbox(
+        "Price tick cadence",
+        options=tick_options,
+        format_func=lambda s: "1s (Instant WSS)" if s == 1 else f"{s}s",
+        key="iw_tick_sec",
+        disabled=(is_replay_mode or not auto_tick),
+    )
+    auto_scan = st.checkbox(
+        "Auto-rescan v2 filters",
+        key="iw_auto_scan",
+        disabled=is_replay_mode,
+        help="Re-evaluates Stages 1–4 periodically to catch newly qualifying breakouts.",
+    )
+    scan_sec = st.selectbox(
+        "Filter rescan cadence",
+        options=[60, 120, 300],
+        index=1,
+        format_func=lambda s: f"{s // 60} min" if s >= 60 else f"{s}s",
+        key="iw_scan_sec",
+        disabled=(is_replay_mode or not auto_scan),
+    )
+
+    if ws_status_live:
+        if ws_connected_now:
+            st.caption(
+                f":material/wifi: WSS Connected · {ws_status_live.get('ticks', 0):,} ticks · "
+                f"{ws_status_live.get('symbols_with_ticks', 0)} symbols"
+            )
+        elif ws_status_live.get("ws_started"):
+            st.caption(":material/sync: Connecting live WSS stream…")
+    if use_live_ws and has_broker_auth and wss_window_now and (not is_replay_mode) and (not ws_connected_now):
+        if st.button("Connect Live WSS Now", key="iw_connect_wss_btn", width="stretch"):
+            connect_prov = watchlist_mod.build_screener_provider(
+                data_source,
+                upstox_token=up_tok,
+                fivepaisa_token=fp_tok,
+                fivepaisa_client_code=fp_cc,
+                fivepaisa_user_key=fp_ukey,
+                use_live_ws=True,
+            )
+            seed_tkrs = watchlist_mod.parse_ticker_csv(str(st.session_state.get("iw_pinned_tickers") or "")) or ["RELIANCE", "HDFCBANK", "ICICIBANK"]
+            live_b, live_ws_s = screener_feeds.fetch_watchlist_intraday_bars(
+                tickers=seed_tkrs,
+                target_day=now_ist.date(),
+                provider=connect_prov,
+                is_replay=False,
+            )
+            if live_b:
+                st.session_state.iw_live_bundles = {**(st.session_state.get("iw_live_bundles") or {}), **live_b}
+            if live_ws_s:
+                st.session_state.iw_live_ws_status = live_ws_s
+            st.session_state.iw_auto_tick = True
+            st.session_state.iw_auto_scan = True
+            st.session_state.iw_tick_sec = 1
+            st.rerun()
+
+    st.divider()
+    universe_mode = st.selectbox(
+        "Candidate pool",
+        options=[
+            "NSE Movers & Volume Shockers",
+            "Upstox F&O Batch Rank (All ~218)",
+            "Upstox F&O Smartlist (Live)",
+            "NSE F&O Universe",
+            "Custom / Pinned Tickers Only",
+        ],
+        index=0,
+        key="iw_universe_mode",
+    )
+    max_candidates = st.slider("Max candidates to scan", min_value=15, max_value=80, value=50, step=5, key="iw_max_cands")
+    pinned_raw = st.text_area(
+        "Pinned / custom tickers (kept on watchlist all day)",
+        value="RELIANCE, HDFCBANK, ICICIBANK, TCS, INFY, TRENT",
+        height=72,
+        key="iw_pinned_tickers",
+        help="These tickers stay visible with live LTP, VWAP, OR levels, and filter notes even if not currently passing.",
+    )
+
+    with st.expander("v2 Smart Filter Thresholds", expanded=False):
+        min_rel_atr = st.number_input("Min Rel ATR (%)", min_value=0.5, max_value=5.0, value=1.50, step=0.1, key="iw_min_atr")
+        max_rel_atr = st.number_input("Max Rel ATR (%)", min_value=1.5, max_value=10.0, value=3.50, step=0.1, key="iw_max_atr")
+        min_vol_surge = st.number_input("Min 15m volume surge (×)", min_value=1.0, max_value=5.0, value=1.50, step=0.1, key="iw_min_vol")
+        min_excess_rs = st.number_input("Min Excess RS vs Nifty (%)", min_value=0.25, max_value=5.0, value=1.00, step=0.1, key="iw_min_rs")
+        min_abs_move = st.number_input("Min absolute stock move (%)", min_value=0.0, max_value=3.0, value=0.50, step=0.1, key="iw_min_abs")
+        block_headwind = st.checkbox("Block opposite sector headwind", value=True, key="iw_block_hw")
+        require_active_or = st.checkbox("Require active OR breakout post-10:00", value=True, key="iw_act_or")
+        allow_post_1430 = st.checkbox("Keep scanning after 14:30 IST (Monitor mode)", value=True, key="iw_post_1430")
+        tp_r_mult = st.number_input("Target projection (R multiple)", min_value=0.0, max_value=5.0, value=2.0, step=0.5, key="iw_tp_r")
+
+pinned_list = watchlist_mod.parse_ticker_csv(pinned_raw)
+base_cfg = ScreenerConfig(
+    min_rel_atr_pct=float(min_rel_atr),
+    max_rel_atr_pct=float(max_rel_atr),
+    min_vol_surge_15m=float(min_vol_surge),
+    min_excess_rs_pct=float(min_excess_rs),
+    min_abs_stock_chg_pct=float(min_abs_move),
+    block_sector_headwind=bool(block_headwind),
+    require_active_or_after=(time(10, 0) if require_active_or else None),
+    take_profit_r_mult=(float(tp_r_mult) if float(tp_r_mult) > 0.0 else None),
+)
+wl_cfg = watchlist_mod.build_watchlist_screener_config(
+    base_cfg=base_cfg,
+    max_display_items=int(max_candidates),
+    max_per_sector=8,
+    halt_after_1430=(not bool(allow_post_1430)),
+)
+
+# Restore persisted today watchlist history on page open
+today_ist = now_ist.date()
+if not is_replay_mode and not st.session_state.iw_history:
+    disk_hist = screener_paper.load_radar_history(
+        target_day=today_ist,
+        log_dir=screener_paper.DEFAULT_PAPER_DIR,
+        store_name=watchlist_mod.WATCHLIST_STORE_NAME,
+    )
+    if disk_hist:
+        st.session_state.iw_history = disk_hist
+
+
+def _execute_watchlist_scan(scan_now_dt: datetime) -> Dict[str, Any]:
+    provider = watchlist_mod.build_screener_provider(
+        data_source,
+        upstox_token=up_tok,
+        fivepaisa_token=fp_tok,
+        fivepaisa_client_code=fp_cc,
+        fivepaisa_user_key=fp_ukey,
+        use_live_ws=bool(use_live_ws and not is_replay_mode),
+    )
+    custom_only = pinned_list if universe_mode == "Custom / Pinned Tickers Only" else None
+    result = watchlist_mod.run_watchlist_scan(
+        provider=provider,
+        universe_mode=("Custom Ticker List" if universe_mode == "Custom / Pinned Tickers Only" else universe_mode),
+        custom_tickers=custom_only,
+        pinned_tickers=pinned_list,
+        upstox_access_token=up_tok,
+        max_candidates=int(max_candidates),
+        target_day=(replay_day if is_replay_mode else None),
+        cutoff_time=(replay_cutoff if is_replay_mode else None),
+        is_replay_mode=is_replay_mode,
+        cfg=wl_cfg,
+        now_ist=scan_now_dt,
+        holidays_set=holidays_set,
+        session_cache=st.session_state.iw_daily_cache,
+        log_dir=screener_paper.DEFAULT_PAPER_DIR,
+    )
+    st.session_state.iw_scan_state = result
+    st.session_state.iw_history = result["history"]
+    st.session_state.iw_live_bundles = dict(result["intra_bundles"])
+    st.session_state.iw_live_ws_status = result.get("ws_status") or {}
+    st.session_state.iw_last_scan_ts = pytime.time()
+    st.session_state.iw_last_tick_ts = pytime.time()
+    return result
+
+
+# --- Top Control Strip ---
+top_c1, top_c2, top_c3 = st.columns([3.2, 1.0, 1.0], vertical_alignment="center")
+with top_c1:
+    st.markdown(f"**Session:** `{session_info.state}` · {session_info.note}")
+    scan_state_cur = st.session_state.iw_scan_state
+    if scan_state_cur:
+        st.caption(
+            f"Last full v2 filter scan: **{scan_state_cur.get('scanned_at')}** "
+            f"({scan_state_cur['target_day'].isoformat()} @ {scan_state_cur['cutoff_time'].strftime('%H:%M')} · {scan_state_cur['intra_interval']})"
+        )
+with top_c2:
+    scan_now_clicked = st.button("Scan Watchlist Now", type="primary", icon=":material/refresh:", width="stretch", key="iw_scan_btn")
+with top_c3:
+    clear_clicked = st.button("Clear Today's History", icon=":material/delete_sweep:", width="stretch", key="iw_clear_btn")
+
+if clear_clicked:
+    clear_day = replay_day if (is_replay_mode and replay_day is not None) else today_ist
+    screener_paper.clear_radar_history(clear_day, log_dir=screener_paper.DEFAULT_PAPER_DIR, store_name=watchlist_mod.WATCHLIST_STORE_NAME)
+    st.session_state.iw_history = {}
+    if st.session_state.iw_scan_state:
+        st.session_state.iw_scan_state["history"] = {}
+    st.toast("Cleared today's watchlist history.", icon=":material/check:")
+
+if scan_now_clicked:
+    with st.spinner("Scanning candidates with v2 filters & building live watchlist..."):
+        _scan_res = _execute_watchlist_scan(datetime.now(IST))
+    if (
+        (not is_replay_mode)
+        and wss_window_now
+        and use_live_ws
+        and (not auto_tick)
+        and bool((_scan_res.get("ws_status") or {}).get("ws_connected"))
+    ):
+        st.session_state.iw_auto_tick = True
+        st.session_state.iw_auto_scan = True
+        st.session_state.iw_tick_sec = 1
+        st.rerun()
+
+# Determine live fragment cadence cleanly
+frag_interval: Optional[int] = None
+if (not is_replay_mode) and wss_window_now and session_info.is_trading_day:
+    if auto_tick:
+        frag_interval = int(tick_sec)
+    elif auto_scan:
+        frag_interval = max(15, int(scan_sec))
+
+if frag_interval is not None and frag_interval <= 5:
+    st.markdown(
+        "<style>[data-testid='stStatusWidget']{visibility:hidden !important;}</style>",
+        unsafe_allow_html=True,
+    )
+
+
+@st.fragment(run_every=frag_interval)
+def _render_live_watchlist_fragment() -> None:
+    cur_now = datetime.now(IST)
+    cur_state = st.session_state.iw_scan_state
+    cur_hist = st.session_state.iw_history or {}
+
+    if (not is_replay_mode) and wss_window_now and session_info.is_trading_day:
+        if auto_scan and (pytime.time() - float(st.session_state.get("iw_last_scan_ts") or 0.0)) >= max(30, int(scan_sec) - 1):
+            cur_state = _execute_watchlist_scan(cur_now)
+            cur_hist = st.session_state.iw_history or {}
+        elif auto_tick and (pytime.time() - float(st.session_state.get("iw_last_tick_ts") or 0.0)) >= max(0.5, float(tick_sec) - 0.3):
+            # Lightweight real-time WSS / 1m price + volume overlay (zero NSE HTTP calls)
+            wl_rows = ((cur_state or {}).get("screener_out") or {}).get("payload", {}).get("watchlist") or []
+            tracked_tkrs = list(dict.fromkeys(
+                [str(w.get("ticker")).upper() for w in wl_rows if w.get("ticker")]
+                + [str(r.get("ticker")).upper() for r in cur_hist.values() if isinstance(r, dict) and r.get("ticker")]
+                + pinned_list
+            ))
+            if tracked_tkrs:
+                tick_prov = watchlist_mod.build_screener_provider(
+                    data_source,
+                    upstox_token=up_tok,
+                    fivepaisa_token=fp_tok,
+                    fivepaisa_client_code=fp_cc,
+                    fivepaisa_user_key=fp_ukey,
+                    use_live_ws=bool(use_live_ws),
+                )
+                live_b, live_ws_s = screener_feeds.fetch_watchlist_intraday_bars(
+                    tickers=tracked_tkrs,
+                    target_day=(cur_state["target_day"] if cur_state else today_ist),
+                    provider=tick_prov,
+                    is_replay=False,
+                )
+                if live_b:
+                    merged_b = dict(st.session_state.get("iw_live_bundles") or {})
+                    merged_b.update(live_b)
+                    st.session_state.iw_live_bundles = merged_b
+                if live_ws_s:
+                    st.session_state.iw_live_ws_status = live_ws_s
+                st.session_state.iw_last_tick_ts = pytime.time()
+
+    if cur_state is None and not cur_hist and not pinned_list:
+        st.info("Click **Scan Watchlist Now** above to screen the F&O universe with the v2 filters and start monitoring.")
+        return
+
+    if cur_state is not None:
+        sm = cur_state["screener_out"]["payload"]["screener_metadata"]
+        warns = cur_state.get("feed_warnings") or []
+        if warns:
+            with st.expander(f"Feed notices ({len(warns)})", expanded=False):
+                for w in warns:
+                    st.caption(f"- {w}")
+        with st.container(horizontal=True):
+            st.metric("Filter Status", sm["trade_regime"], border=True)
+            st.metric("Macro Bias", sm["macro_bias"], delta=f"Score {sm['macro_score']:+.2f}", border=True)
+            st.metric(
+                "Nifty 50",
+                f"{sm['nifty_chg_pct']:+.2f}%" if sm.get("nifty_chg_pct") is not None else "N/A",
+                delta=f"Range {sm['nifty_range_pct']:.2f}%" if sm.get("nifty_range_pct") is not None else None,
+                border=True,
+            )
+            st.metric(
+                "India VIX",
+                f"{sm['india_vix']:.2f}" if sm.get("india_vix") is not None else "N/A",
+                delta=f"{sm['india_vix_chg_pct']:+.2f}%" if sm.get("india_vix_chg_pct") is not None else None,
+                delta_color="inverse",
+                border=True,
+            )
+            st.metric(
+                "Passing Now",
+                f"{sm['watchlist_count']} / {sm['candidates_evaluated']}",
+                delta=f"{len(cur_hist)} seen today",
+                delta_color="off",
+                border=True,
+            )
+
+    # --- Inline Filter & Sort Strip (like Initial F&O Scanner) ---
+    f1, f2, f3, f4, f5 = st.columns([1.4, 0.9, 1.3, 1.2, 1.2], vertical_alignment="bottom")
+    with f1:
+        scope_opt = st.selectbox(
+            "Show",
+            options=["Passing + Cooled Off (Today)", "Passing Now", "Passing Now (Strict)"],
+            index=0,
+            key="iw_disp_scope",
+        )
+    with f2:
+        dir_opt = st.selectbox("Side", options=["All", "LONG", "SHORT"], index=0, key="iw_disp_dir")
+    with f3:
+        sort_opt = st.selectbox(
+            "Sort by",
+            options=["Score (High→Low)", "First Seen (Newest)", "% Chg (Abs)", "Excess RS %", "15m Vol Surge", "Ticker (A→Z)"],
+            index=0,
+            key="iw_disp_sort",
+        )
+    with f4:
+        search_q = st.text_input("Search ticker / sector", value="", placeholder="e.g. TRENT or IT", key="iw_disp_search")
+    with f5:
+        min_sc = st.number_input("Min score", min_value=0.0, max_value=100.0, value=0.0, step=5.0, key="iw_disp_min_sc")
+
+    eval_t = (
+        cur_state["cutoff_time"]
+        if (cur_state and cur_state.get("is_replay"))
+        else cur_now.time()
+    )
+    wl_df = watchlist_mod.build_live_watchlist_df(
+        scan_state=cur_state,
+        history=cur_hist,
+        pinned_tickers=pinned_list,
+        live_bundles=st.session_state.get("iw_live_bundles"),
+        eval_time=eval_t,
+        status_scope=scope_opt,
+        direction_filter=dir_opt,
+        min_score=float(min_sc),
+        search_query=search_q,
+        sort_by=sort_opt,
+    )
+
+    if wl_df.empty:
+        st.warning("No stocks match the current view filters (click **Scan Watchlist Now** or broaden filters).")
+    else:
+        dl_col1, dl_col2 = st.columns([4, 1], vertical_alignment="center")
+        with dl_col1:
+            ws_tick_txt = ""
+            live_ws = st.session_state.get("iw_live_ws_status") or ws_status_live or {}
+            if live_ws.get("ws_connected"):
+                ws_tick_txt = f" · Live WSS ({live_ws.get('ticks', 0):,} ticks)"
+            st.caption(
+                f"Showing **{len(wl_df)}** stocks ({int((wl_df['Watch Status'] == 'Passing Now').sum())} passing now, "
+                f"{int(wl_df['Pin'].sum())} pinned) · Tick snapshot: {cur_now.strftime('%H:%M:%S IST')}{ws_tick_txt}"
+            )
+        with dl_col2:
+            st.download_button(
+                "Export CSV",
+                data=wl_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"intraday_watchlist_{today_ist.isoformat()}.csv",
+                mime="text/csv",
+                icon=":material/download:",
+                width="stretch",
+                key="iw_export_csv",
+            )
+
+        styled_df = (
+            wl_df.style
+            .map(_style_watchlist_cell_dir, subset=["Direction"])
+            .map(_style_watchlist_signal, subset=["Signal Status"])
+            .map(_style_signed_pct, subset=["% Chg", "vs Open %", "Excess RS %", "VWAP Dist %", "Sector %"])
+        )
+        st.dataframe(
+            styled_df,
+            hide_index=True,
+            width="stretch",
+            height=min(720, 48 + 35 * len(wl_df)),
+            column_config={
+                "Pin": st.column_config.CheckboxColumn("Pin"),
+                "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f"),
+                "Live LTP": st.column_config.NumberColumn("Live LTP", format="₹%.2f"),
+                "% Chg": st.column_config.NumberColumn("% Chg", format="%+.2f%%"),
+                "vs Open %": st.column_config.NumberColumn("vs Open %", format="%+.2f%%"),
+                "Excess RS %": st.column_config.NumberColumn("Excess RS", format="%+.2f%%"),
+                "15m Vol ×": st.column_config.NumberColumn("15m Vol", format="%.2f×"),
+                "Live Pace ×": st.column_config.NumberColumn("Live Pace", format="%.2f×"),
+                "VWAP": st.column_config.NumberColumn("VWAP", format="₹%.2f"),
+                "VWAP Dist %": st.column_config.NumberColumn("VWAP Dist", format="%+.2f%%"),
+                "Entry Trigger": st.column_config.NumberColumn("Trigger ₹", format="₹%.2f"),
+                "Stop Loss": st.column_config.NumberColumn("SL ₹", format="₹%.2f"),
+                "Target (2R)": st.column_config.NumberColumn("Target (2R)", format="₹%.2f"),
+                "OR Low": st.column_config.NumberColumn("OR Low", format="₹%.2f"),
+                "OR High": st.column_config.NumberColumn("OR High", format="₹%.2f"),
+                "Rel ATR %": st.column_config.NumberColumn("Rel ATR", format="%.2f%%"),
+                "Sector %": st.column_config.NumberColumn("Sector %", format="%+.2f%%"),
+                "Chart": st.column_config.LinkColumn("Chart", display_text="TradingView"),
+            },
+        )
+
+    if cur_state is not None:
+        audit_rows = cur_state["screener_out"].get("audit_rows") or []
+        if audit_rows:
+            with st.expander(f"Filter audit & rejected candidates ({sum(1 for r in audit_rows if not r['passed'])} filtered)", expanded=False):
+                adf = pd.DataFrame(
+                    [
+                        {
+                            "Ticker": r["ticker"],
+                            "Sector": r["sector"],
+                            "Direction": r["direction"] or "—",
+                            "Passed": r["passed"],
+                            "Score": r["composite_score"],
+                            "LTP": r["ltp"],
+                            "Excess RS %": r["excess_rs_pct"],
+                            "15m Vol ×": r["vol_surge_15m"],
+                            "OR %": r["or_range_pct"],
+                            "Rel ATR %": r["rel_atr_pct"],
+                            "Reasons": ", ".join(r["rejection_reasons"]) if r["rejection_reasons"] else "Passed",
+                        }
+                        for r in audit_rows
+                    ]
+                )
+                st.dataframe(adf, hide_index=True, width="stretch")
+
+
+_render_live_watchlist_fragment()

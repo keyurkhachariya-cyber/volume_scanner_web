@@ -1891,6 +1891,594 @@ class TestIntradayScreenerUI(unittest.TestCase):
         snap = isf.fetch_macro_snapshot(target_day=old_day, cutoff_time=time(9, 35), provider=_MacroProv())
         self.assertAlmostEqual(snap.nifty_ltp, 25100.0)
 
+    def test_stage4_hybrid_gap_day_open_abs_move_vwap_stretch_orb_active_and_pace(self):
+        cfg = isc.ScreenerConfig()
+
+        # 1. Flat 0.00% stock (AXISBANK-style) when Nifty=-1.05% and open=+0.60% must fail ABS_STOCK_MOVE_LOW
+        ok_flat, _, r_flat, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate(
+                "AXISLIKE",
+                prev_close=1410.4,
+                day_open=1402.0,  # -0.60% gap down
+                ltp=1410.4,  # 0.00% vs prev_close, only +0.60% vs day_open (< 1.00% gap-reversal threshold)
+                stock_chg_pct=0.0,
+                or_low=1396.8,
+                or_high=1407.4,
+                vwap=1402.9,
+                pullback_5m_low=1409.5,
+            ),
+            nifty_chg_pct=-1.05,
+            rel_atr_pct=2.54,
+            cfg=cfg,
+            eval_time=time(12, 10),
+        )
+        self.assertFalse(ok_flat)
+        self.assertIn("ABS_STOCK_MOVE_LOW", r_flat)
+
+        # 2. Gap-up fade trap (+1.0% vs prev_close, -1.46% below day_open) must fail INTRADAY_BELOW_OPEN_BODY
+        ok_fade, _, r_fade, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate(
+                "GAPFADE",
+                prev_close=1000.0,
+                day_open=1025.0,
+                ltp=1010.0,
+                stock_chg_pct=1.0,
+                or_high=1008.0,
+                or_low=1002.0,
+                vwap=1006.0,
+                pullback_5m_low=1008.0,
+            ),
+            nifty_chg_pct=-0.20,
+            rel_atr_pct=2.40,
+            cfg=cfg,
+        )
+        self.assertFalse(ok_fade)
+        self.assertIn("INTRADAY_BELOW_OPEN_BODY", r_fade)
+
+        # 3. Genuine gap-down recovery LONG (-2.5% gap, rallies +1.54% off day_open to -1.0% vs prev) PASSES
+        ok_rec, dir_rec, r_rec, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate(
+                "GAPREC_L",
+                prev_close=1000.0,
+                day_open=975.0,
+                ltp=990.0,
+                stock_chg_pct=-1.0,
+                or_low=974.0,
+                or_high=985.0,
+                vwap=982.0,
+                pullback_5m_low=986.0,
+            ),
+            nifty_chg_pct=-2.20,  # ExRS = +1.20%
+            rel_atr_pct=2.50,
+            cfg=cfg,
+            eval_time=time(10, 30),
+        )
+        self.assertTrue(ok_rec, msg=r_rec)
+        self.assertEqual(dir_rec, "LONG")
+
+        # 4. Genuine gap-up breakdown SHORT (+2.0% gap, dumps -1.47% off day_open to +0.5% vs prev) PASSES
+        ok_gshort, dir_gs, r_gs, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate(
+                "GAPFADE_S",
+                direction_bias="SHORT",
+                prev_close=1000.0,
+                day_open=1020.0,
+                ltp=1005.0,
+                stock_chg_pct=0.50,
+                or_low=1008.0,
+                or_high=1018.0,
+                vwap=1012.0,
+                bounce_5m_high=1010.0,
+            ),
+            nifty_chg_pct=1.70,  # ExRS = -1.20%
+            rel_atr_pct=2.50,
+            cfg=cfg,
+            eval_time=time(10, 30),
+        )
+        self.assertTrue(ok_gshort, msg=r_gs)
+        self.assertEqual(dir_gs, "SHORT")
+
+        # 5. Inside-OR LONG at 14:15 fails LTP_BELOW_OR_HIGH, while 09:35 pre-breakout setup still allowed
+        inside_or_cand = _make_valid_candidate(
+            "SIEMENSLIKE",
+            prev_close=3700.0,
+            day_open=3710.0,
+            ltp=3743.0,
+            stock_chg_pct=1.16,
+            or_low=3718.0,
+            or_high=3765.0,  # LTP 3743 < OR_High 3765
+            vwap=3722.0,
+            pullback_5m_low=3735.0,
+        )
+        ok_0935, _, r_0935, _ = isc.evaluate_stage4_technicals(
+            inside_or_cand, nifty_chg_pct=-0.5, rel_atr_pct=2.99, cfg=cfg, eval_time=time(9, 35)
+        )
+        self.assertTrue(ok_0935, msg=r_0935)
+        ok_1415, _, r_1415, _ = isc.evaluate_stage4_technicals(
+            inside_or_cand, nifty_chg_pct=-0.5, rel_atr_pct=2.99, cfg=cfg, eval_time=time(14, 15)
+        )
+        self.assertFalse(ok_1415)
+        self.assertIn("LTP_BELOW_OR_HIGH", r_1415)
+
+        # 6. VWAP over-extension (> 0.70 * RelATR) fails VWAP_OVEREXTENDED
+        ok_ext, _, r_ext, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate(
+                "STRETCHED",
+                vwap=1000.0,
+                ltp=1022.0,  # +2.20% above VWAP vs RelATR 2.50% -> cap 1.75%
+                or_low=995.0,
+                or_high=1005.0,
+                pullback_5m_low=1015.0,
+            ),
+            nifty_chg_pct=0.20,
+            rel_atr_pct=2.50,
+            cfg=cfg,
+        )
+        self.assertFalse(ok_ext)
+        self.assertIn("VWAP_OVEREXTENDED", r_ext)
+
+        # 7. Real-time volume pace fade (live_vol_pace_ratio=0.65 < 0.80) fails VOL_FOLLOWTHROUGH_FADED
+        ok_pace, _, r_pace, _ = isc.evaluate_stage4_technicals(
+            _make_valid_candidate("FADEDVOL", live_vol_pace_ratio=0.65),
+            nifty_chg_pct=0.20,
+            rel_atr_pct=2.44,
+            cfg=cfg,
+        )
+        self.assertFalse(ok_pace)
+        self.assertIn("VOL_FOLLOWTHROUGH_FADED", r_pace)
+
+        # Verify _extract_intraday_technicals populates live_15m_pace_vol during partial 15m bucket (>= 3m span)
+        td = date(2026, 12, 2)
+        ts_p, o_p, h_p, l_p, c_p, v_p = [], [], [], [], [], []
+        for m in range(65):  # 09:15..10:19 (partial 10:15-10:19 has 5m = 240s span >= 180s)
+            t_m = (datetime.combine(td, time(9, 15)) + timedelta(minutes=m)).time()
+            ts_p.append(ist_epoch_sec(td, t_m))
+            o_p.append(1000.0)
+            h_p.append(1005.0)
+            l_p.append(995.0)
+            c_p.append(1002.0)
+            v_p.append(10_000.0 if m < 60 else 2_000.0)  # 5m * 2,000 = 10,000 -> paced 15m = 30,000
+        ext = isf._extract_intraday_technicals(
+            {
+                "ts_sec": np.array(ts_p, dtype=np.int64),
+                "open": np.array(o_p),
+                "high": np.array(h_p),
+                "low": np.array(l_p),
+                "close": np.array(c_p),
+                "volume": np.array(v_p),
+            },
+            target_day=td,
+            cutoff_time=time(10, 19),
+        )
+        self.assertAlmostEqual(ext["current_15m_volume"], 150_000.0)
+        self.assertAlmostEqual(ext["live_15m_pace_vol"], 30_000.0)
+        self.assertEqual(ext["live_bucket_sec_of_day"], 10 * 3600 + 15 * 60)
+
+    def test_stage3_5_sector_headwind_live_nifty_macro_and_manage_only_freeze(self):
+        cfg = isc.ScreenerConfig()
+        # Live Nifty=-1.1% blends with Neutral macro to favor SHORT over LONG
+        self.assertEqual(isc._compute_macro_alignment_score("SHORT", isc.BIAS_NEUTRAL, nifty_chg_pct=-1.10), 80.0)
+        self.assertEqual(isc._compute_macro_alignment_score("LONG", isc.BIAS_NEUTRAL, nifty_chg_pct=-1.10), 32.0)
+
+        # Sector headwind (-0.92% BANKING) blocks LONG without news, but Earnings Surprise overrides
+        bank_no_news = _make_valid_candidate(
+            "AXISLIKE",
+            sector="BANKING",
+            catalyst_type=isc.CATALYST_NONE,
+            has_material_order_or_reg_catalyst=False,
+            sector_index_chg_pct=-0.92,
+        )
+        bank_with_news = _make_valid_candidate(
+            "ICICINEWS",
+            sector="BANKING",
+            catalyst_type=isc.CATALYST_EARNINGS_SURPRISE,
+            earnings_surprise_pct=9.5,
+            catalyst_age_hours=3.0,
+            has_material_order_or_reg_catalyst=False,
+            sector_index_chg_pct=-0.92,
+        )
+        ok_cand = _make_valid_candidate("TRENTLIKE", sector="CONSUMER SERVICES", sector_index_chg_pct=None)
+
+        out_1130 = isc.run_intraday_screener(
+            [bank_no_news, bank_with_news, ok_cand],
+            macro=_make_macro(sp500_chg_pct=0.0, nasdaq_chg_pct=0.0, gift_nifty_chg_pct=0.0, brent_crude_chg_pct=0.0, usdinr_chg_pct=0.0, nifty_chg_pct=0.10),
+            config=cfg,
+            now_ist=datetime(2026, 12, 2, 11, 30),
+            holidays_set=set(),
+        )
+        wl_tkrs = {w["ticker"] for w in out_1130["payload"]["watchlist"]}
+        self.assertEqual(wl_tkrs, {"ICICINEWS", "TRENTLIKE"})
+        axis_audit = [r for r in out_1130["audit_rows"] if r["ticker"] == "AXISLIKE"][0]
+        self.assertIn("SECTOR_HEADWIND_CONFLICT", axis_audit["rejection_reasons"])
+
+        # During SESSION_MANAGE_ONLY (14:49 IST), Stage 5 must halt new entries with NO_TRADE
+        out_1449 = isc.run_intraday_screener(
+            [bank_with_news, ok_cand],
+            macro=_make_macro(),
+            config=cfg,
+            now_ist=datetime(2026, 12, 2, 14, 49),
+            holidays_set=set(),
+        )
+        self.assertEqual(out_1449["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+        self.assertEqual(out_1449["payload"]["watchlist"], [])
+        self.assertTrue(
+            any("SESSION_MANAGE_ONLY_NO_NEW_ENTRIES" in r for r in out_1449["payload"]["screener_metadata"]["no_trade_reasons"])
+        )
+
+    def test_paper_no_chase_skip_and_take_profit_execution(self):
+        target_day = date(2026, 12, 2)
+        # 1. Screener payload computes target_price at 2.0R above entry_trigger
+        cands = [_make_valid_candidate("TATAMOTORS", "AUTO"), _make_valid_candidate("INFY", "IT")]
+        out = isc.run_intraday_screener(
+            cands, macro=_make_macro(), config=isc.ScreenerConfig(), now_ist=datetime(2026, 12, 2, 9, 35), holidays_set=set()
+        )
+        ep0 = out["payload"]["watchlist"][0]["execution_parameters"]
+        expected_tp = round(
+            ep0["entry_trigger_price"] + 2.0 * abs(ep0["entry_trigger_price"] - ep0["stop_loss_price"]), 2
+        )
+        self.assertAlmostEqual(ep0["target_price"], expected_tp, places=1)
+
+        # 2. Paper simulation:
+        #    - CHASED already opens > 0.15% above trigger at 09:35 -> SKIPPED_EXTENDED_PAST_TRIGGER
+        #    - CLEAN_TP triggers cleanly at 1000.0 (after 09:35 open=998.0) and hits TP=1020.0 -> TAKE_PROFIT (+1000 gross)
+        #    - SL_FIRST_BAR hits both SL and TP on same bar -> STOP_LOSS wins conservatively
+        payload = {
+            "screener_metadata": {"trade_regime": "ACTIVE", "macro_bias": "BULLISH"},
+            "watchlist": [
+                {
+                    "rank": 1,
+                    "ticker": "CHASED",
+                    "sector": "AUTO",
+                    "direction": "LONG",
+                    "execution_parameters": {
+                        "entry_trigger_price": 1000.0,
+                        "stop_loss_price": 990.0,
+                        "target_price": 1020.0,
+                        "calculated_quantity": 50,
+                    },
+                },
+                {
+                    "rank": 2,
+                    "ticker": "CLEAN_TP",
+                    "sector": "IT",
+                    "direction": "LONG",
+                    "execution_parameters": {
+                        "entry_trigger_price": 1000.0,
+                        "stop_loss_price": 990.0,
+                        "target_price": 1020.0,
+                        "calculated_quantity": 50,
+                    },
+                },
+                {
+                    "rank": 3,
+                    "ticker": "SL_FIRST_BAR",
+                    "sector": "BANKING",
+                    "direction": "SHORT",
+                    "execution_parameters": {
+                        "entry_trigger_price": 500.0,
+                        "stop_loss_price": 510.0,
+                        "target_price": 480.0,
+                        "calculated_quantity": 40,
+                    },
+                },
+            ],
+        }
+
+        def _mk(bars):
+            return {
+                "ts_sec": np.array([ist_epoch_sec(target_day, b[0]) for b in bars], dtype=np.int64),
+                "open": np.array([b[1] for b in bars], dtype=np.float64),
+                "high": np.array([b[2] for b in bars], dtype=np.float64),
+                "low": np.array([b[3] for b in bars], dtype=np.float64),
+                "close": np.array([b[4] for b in bars], dtype=np.float64),
+            }
+
+        bundles = {
+            "CHASED.NS": _mk([(time(9, 35), 1005.0, 1008.0, 1002.0, 1003.0), (time(15, 10), 995.0, 996.0, 994.0, 995.0)]),
+            "CLEAN_TP.NS": _mk([
+                (time(9, 35), 998.0, 999.5, 997.0, 999.0),
+                (time(10, 0), 999.0, 1002.0, 998.5, 1001.0),
+                (time(11, 30), 1015.0, 1022.0, 1014.0, 1021.0),
+                (time(15, 10), 1005.0, 1006.0, 1004.0, 1005.0),
+            ]),
+            "SL_FIRST_BAR.NS": _mk([
+                (time(9, 35), 501.0, 502.0, 500.5, 501.0),
+                (time(9, 50), 501.0, 502.0, 499.0, 499.5),  # enters at 500.0
+                (time(10, 15), 500.0, 512.0, 475.0, 480.0),  # breaches BOTH SL(510) and TP(480) -> SL wins
+            ]),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t_df, _ = isp.evaluate_and_record_paper_watchlist(
+                payload,
+                bundles,
+                target_day=target_day,
+                cutoff_time=time(15, 20),
+                log_dir=Path(tmp),
+                max_entry_chase_pct=0.15,
+                take_profit_r_mult=2.0,
+            )
+            chased_r = t_df[t_df["Ticker"] == "CHASED"].iloc[0]
+            clean_r = t_df[t_df["Ticker"] == "CLEAN_TP"].iloc[0]
+            sl_r = t_df[t_df["Ticker"] == "SL_FIRST_BAR"].iloc[0]
+
+            self.assertEqual(chased_r["Status"], "SKIPPED")
+            self.assertEqual(chased_r["Exit_Reason"], "SKIPPED_EXTENDED_PAST_TRIGGER")
+            self.assertAlmostEqual(float(chased_r["Net_PnL_INR"]), 0.0, places=2)
+
+            self.assertEqual(clean_r["Status"], "CLOSED")
+            self.assertEqual(clean_r["Exit_Reason"], "TAKE_PROFIT")
+            self.assertAlmostEqual(float(clean_r["Exit_Price"]), 1020.0, places=2)
+            self.assertAlmostEqual(float(clean_r["Gross_PnL_INR"]), 1000.0, places=2)
+
+            self.assertEqual(sl_r["Status"], "CLOSED")
+            self.assertEqual(sl_r["Exit_Reason"], "STOP_LOSS")
+
+    def test_all_day_watchlist_scan_pinned_live_ws_overlay_and_isolated_store(self):
+        import core.intraday_watchlist as iwl
+
+        target_day = date(2026, 12, 2)
+        cands = [
+            _make_valid_candidate(f"PASS{i}", sector="AUTO" if i % 2 == 0 else "IT")
+            for i in range(1, 8)  # 7 passing stocks -> must NOT be capped at 5
+        ]
+        # Pin one flat weak stock that beats bearish Nifty (-1.10%) in ExRS (+1.10%) yet fails ABS_STOCK_MOVE_LOW & SECTOR_HEADWIND
+        pinned_weak = _make_valid_candidate(
+            "AXISFLAT",
+            sector="BANKING",
+            prev_close=1410.0,
+            day_open=1402.0,
+            ltp=1410.0,
+            upper_circuit_limit=1600.0,
+            lower_circuit_limit=1200.0,
+            daily_atr_14=35.0,
+            or_low=1395.0,
+            or_high=1407.0,
+            vwap=1402.0,
+            pullback_5m_low=1409.0,
+            stock_chg_pct=0.0,
+            sector_index_chg_pct=-0.9,
+        )
+        all_cands = cands + [pinned_weak]
+        fake_inp = {
+            "target_day": target_day,
+            "cutoff_time": time(11, 30),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(nifty_chg_pct=-1.10),
+            "candidates": all_cands,
+            "intra_bundles": {},
+            "feed_warnings": [],
+            "ws_status": {"ws_connected": True, "ticks": 120},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg = iwl.build_watchlist_screener_config(max_display_items=40, max_per_sector=8, halt_after_1430=False)
+            with patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_inp):
+                res = iwl.run_watchlist_scan(
+                    provider=None,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    pinned_tickers=["AXISFLAT"],
+                    cfg=cfg,
+                    now_ist=datetime(2026, 12, 2, 11, 30),
+                    holidays_set=set(),
+                    log_dir=tmp_dir,
+                )
+
+            # All 7 passing stocks appear (not capped to 5) and persistence uses separate live_watchlist store
+            self.assertEqual(len(res["screener_out"]["payload"]["watchlist"]), 7)
+            self.assertTrue((tmp_dir / f"live_watchlist_{target_day.isoformat()}.json").exists())
+            self.assertFalse((tmp_dir / f"radar_history_{target_day.isoformat()}.json").exists())
+
+            # Overlay live WSS bar hitting 2R target (> 980.05 + 2*(980.05-968)=1004.15) on PASS1
+            live_bars = {
+                "PASS1.NS": {
+                    "ts_sec": np.array([ist_epoch_sec(target_day, time(9, 15)), ist_epoch_sec(target_day, time(11, 32))], dtype=np.int64),
+                    "open": np.array([965.0, 1006.0]),
+                    "high": np.array([972.0, 1012.0]),
+                    "low": np.array([964.0, 1005.0]),
+                    "close": np.array([970.0, 1010.0]),
+                    "volume": np.array([10_000.0, 20_000.0]),
+                }
+            }
+            df = iwl.build_live_watchlist_df(
+                scan_state=res,
+                history=res["history"],
+                pinned_tickers=["AXISFLAT"],
+                live_bundles=live_bars,
+                eval_time=time(11, 32),
+            )
+            self.assertEqual(len(df), 8)  # 7 passing + 1 pinned AXISFLAT
+            p1 = df[df["Ticker"] == "PASS1"].iloc[0]
+            self.assertEqual(p1["Watch Status"], "Passing Now")
+            self.assertAlmostEqual(float(p1["Live LTP"]), 1010.0, places=2)
+            self.assertEqual(p1["Signal Status"], "Hit Target (2R)")
+
+            ax = df[df["Ticker"] == "AXISFLAT"].iloc[0]
+            self.assertTrue(bool(ax["Pin"]))
+            self.assertEqual(ax["Watch Status"], "Pinned")
+            self.assertIn("ABS_STOCK_MOVE_LOW", ax["Filter Notes"])
+
+    def test_app_navigation_switches_to_all_day_watchlist_page_and_scans(self):
+        app_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app.py"))
+        today = date(2026, 12, 2)
+        fake_inp = {
+            "target_day": today,
+            "cutoff_time": time(11, 0),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [_make_valid_candidate("TATAMOTORS", "AUTO"), _make_valid_candidate("INFY", "IT")],
+            "intra_bundles": {},
+            "feed_warnings": [],
+            "ws_status": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            at = AppTest.from_file(app_path, default_timeout=20)
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=today),
+                patch("core.universe.get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+                patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_inp),
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", Path(tmp)),
+            ):
+                at.run()
+                self.assertEqual(list(at.exception), [])
+                at.switch_page("app_pages/intraday_watchlist.py").run()
+                self.assertEqual(list(at.exception), [])
+                self.assertTrue(any("All-Day Intraday Watchlist Monitor" in t.value for t in at.title))
+                [b for b in at.button if b.label == "Scan Watchlist Now"][0].click().run()
+                self.assertEqual(list(at.exception), [])
+                self.assertTrue((Path(tmp) / f"live_watchlist_{today.isoformat()}.json").exists())
+
+    def test_all_day_watchlist_live_wss_1s_auto_arm_and_volume_overlay(self):
+        import core.intraday_screener as isc
+        import core.intraday_watchlist as iwl
+
+        self.assertEqual(
+            iwl.resolve_default_data_source(shared_choice="Yahoo Finance", upstox_token="utok"),
+            "Upstox v3",
+        )
+        self.assertEqual(
+            iwl.resolve_default_data_source(shared_choice=None, fivepaisa_token="ftok"),
+            "5paisa Xstream",
+        )
+        self.assertEqual(iwl.resolve_default_data_source(), "Yahoo Finance")
+
+        # 1) Verify WSS 1m OHLCV bar overlay updates live LTP, 15m Vol x, Live Pace x, OR High/Low, and Signal Status
+        target_day = date(2026, 12, 2)
+        c1 = _make_valid_candidate("TATAMOTORS", "AUTO")
+        c1.avg_15m_vol_20d = 25_000.0
+        c1.current_15m_volume = 50_000.0
+        fake_inp = {
+            "target_day": target_day,
+            "cutoff_time": time(11, 34),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [c1],
+            "intra_bundles": {},
+            "feed_warnings": [],
+            "ws_status": {"ws_connected": True, "ws_started": True, "ticks": 420, "symbols_with_ticks": 12},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg = iwl.build_watchlist_screener_config(max_display_items=40, max_per_sector=8, halt_after_1430=False)
+            with patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_inp):
+                scan_res = iwl.run_watchlist_scan(
+                    provider=None,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    cfg=cfg,
+                    now_ist=datetime(2026, 12, 2, 11, 34),
+                    holidays_set=set(),
+                    log_dir=tmp_dir,
+                )
+
+            # Build streaming 1m bars: OR 09:15..09:29, completed 11:15 bucket (75k vol -> 3.00x),
+            # plus 5 bars 11:30..11:34 (span=240s, covered=300s, sum vol=30k -> live_pace=90k -> 3.60x)
+            ts_list = [
+                ist_epoch_sec(target_day, time(9, 15)),
+                ist_epoch_sec(target_day, time(9, 29)),
+                ist_epoch_sec(target_day, time(11, 15)),
+                ist_epoch_sec(target_day, time(11, 30)),
+                ist_epoch_sec(target_day, time(11, 31)),
+                ist_epoch_sec(target_day, time(11, 32)),
+                ist_epoch_sec(target_day, time(11, 33)),
+                ist_epoch_sec(target_day, time(11, 34)),
+            ]
+            wss_bars = {
+                "TATAMOTORS.NS": {
+                    "ts_sec": np.array(ts_list, dtype=np.int64),
+                    "open": np.array([965.0, 970.0, 978.0, 982.0, 983.0, 984.0, 985.0, 986.0]),
+                    "high": np.array([975.0, 980.0, 982.0, 984.0, 985.0, 986.0, 987.0, 988.0]),
+                    "low": np.array([963.0, 968.0, 977.0, 981.0, 982.0, 983.0, 984.0, 985.0]),
+                    "close": np.array([971.0, 978.0, 981.0, 983.0, 984.0, 985.0, 986.0, 987.5]),
+                    "volume": np.array([15_000.0, 15_000.0, 75_000.0, 6_000.0, 6_000.0, 6_000.0, 6_000.0, 6_000.0]),
+                }
+            }
+            df = iwl.build_live_watchlist_df(
+                scan_state=scan_res,
+                history=scan_res["history"],
+                live_bundles=wss_bars,
+                eval_time=time(11, 34),
+            )
+            row = df[df["Ticker"] == "TATAMOTORS"].iloc[0]
+            self.assertAlmostEqual(float(row["Live LTP"]), 987.5, places=2)
+            self.assertAlmostEqual(float(row["OR High"]), 980.0, places=2)
+            self.assertAlmostEqual(float(row["OR Low"]), 963.0, places=2)
+            self.assertAlmostEqual(float(row["15m Vol ×"]), 3.00, places=2)
+            self.assertAlmostEqual(float(row["Live Pace ×"]), 3.60, places=2)
+            self.assertEqual(row["Signal Status"], "Active Breakout")
+
+        # 2) AppTest: shared Upstox session + connected WSS auto-selects Upstox v3, 1s cadence, auto-scans & streams ticks
+        app_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app.py"))
+        orig_resolve_session = isc.resolve_session_state
+        tick_bundle = {
+            "TATAMOTORS.NS": {
+                "ts_sec": np.array([ist_epoch_sec(target_day, time(9, 15)), ist_epoch_sec(target_day, time(11, 35))], dtype=np.int64),
+                "open": np.array([965.0, 988.0]),
+                "high": np.array([980.0, 991.0]),
+                "low": np.array([963.0, 987.0]),
+                "close": np.array([978.0, 990.25]),
+                "volume": np.array([15_000.0, 12_000.0]),
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            at = AppTest.from_file(app_path, default_timeout=20)
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=target_day),
+                patch("core.universe.get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", Path(tmp)),
+            ):
+                at.run()
+                self.assertEqual(list(at.exception), [])
+
+            at.session_state["upstox_access_token"] = "tok-live-123"
+            at.session_state["data_source_choice"] = "Upstox v3"
+
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=target_day),
+                patch("core.holidays.is_wss_active_window", return_value=True),
+                patch("core.universe.get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+                patch(
+                    "core.intraday_screener.resolve_session_state",
+                    side_effect=lambda **kw: orig_resolve_session(
+                        now_ist=datetime(2026, 12, 2, 11, 34, tzinfo=IST),
+                        holidays_set=set(),
+                    ),
+                ),
+                patch(
+                    "providers.get_upstox_stream_status",
+                    return_value={"ws_connected": True, "ws_started": True, "ticks": 420, "symbols_with_ticks": 12},
+                ),
+                patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_inp) as mock_scan,
+                patch(
+                    "core.intraday_screener_feeds.fetch_watchlist_intraday_bars",
+                    return_value=(tick_bundle, {"ws_connected": True, "ws_started": True, "ticks": 455, "symbols_with_ticks": 12}),
+                ) as mock_tick,
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", Path(tmp)),
+            ):
+                at.switch_page("app_pages/intraday_watchlist.py").run()
+                self.assertEqual(list(at.exception), [])
+                self.assertEqual(at.session_state["iw_data_source"], "Upstox v3")
+                self.assertTrue(bool(at.session_state["iw_auto_tick"]))
+                self.assertTrue(bool(at.session_state["iw_auto_scan"]))
+                self.assertEqual(int(at.session_state["iw_tick_sec"]), 1)
+                self.assertEqual(mock_scan.call_count, 2)  # 1 universe scan + 1 missing-pinned batch
+                self.assertIsNotNone(at.session_state["iw_scan_state"])
+                self.assertTrue(any("420 ticks" in c.value for c in at.caption))
+
+                # Trigger next lightweight 1s tick pass without clicking buttons
+                at.session_state["iw_last_tick_ts"] = 0.0
+                at.run()
+                self.assertEqual(list(at.exception), [])
+                self.assertEqual(mock_scan.call_count, 2)
+                self.assertGreaterEqual(mock_tick.call_count, 1)
+                self.assertIn("TATAMOTORS.NS", at.session_state["iw_live_bundles"])
+                self.assertEqual(int(at.session_state["iw_live_ws_status"]["ticks"]), 455)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

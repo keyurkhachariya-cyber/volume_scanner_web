@@ -382,6 +382,7 @@ _capture_oauth_redirect_params()
 _SCANNER_PAGE_PATH = str(Path(__file__).resolve().parent / "app_pages" / "scanner.py")
 _ORB_PAGE_PATH = str(Path(__file__).resolve().parent / "app_pages" / "orb_backtest.py")
 _SCREENER_V2_PAGE_PATH = str(Path(__file__).resolve().parent / "app_pages" / "intraday_screener.py")
+_WATCHLIST_V2_PAGE_PATH = str(Path(__file__).resolve().parent / "app_pages" / "intraday_watchlist.py")
 
 if type(st).__module__.startswith("unittest.mock"):
     runpy.run_path(_SCANNER_PAGE_PATH, run_name="__main__")
@@ -403,6 +404,11 @@ else:
                 _SCREENER_V2_PAGE_PATH,
                 title="Intraday Screener (v2)",
                 icon=":material/radar:",
+            ),
+            st.Page(
+                _WATCHLIST_V2_PAGE_PATH,
+                title="All-Day Watchlist (v2)",
+                icon=":material/visibility:",
             ),
         ],
         position="top",

@@ -188,6 +188,7 @@ def _watchlist_to_display_df(
             {
                 "Entry Trigger": ep["entry_trigger_price"],
                 "Stop Loss": ep["stop_loss_price"],
+                "Target": ep.get("target_price"),
                 "Qty": ep["calculated_quantity"],
                 "LTP": dg["ltp"],
                 "VWAP": dg["vwap"],
@@ -221,6 +222,7 @@ def _prepare_paper_positions_display(df: pd.DataFrame, include_date: bool) -> pd
         "Entry_Time",
         "Entry_Price",
         "Stop_Loss",
+        "Target_Price",
         "Exit_Time",
         "Exit_Price",
         "Live_LTP",
@@ -237,7 +239,7 @@ def _prepare_paper_positions_display(df: pd.DataFrame, include_date: bool) -> pd
     for txt_col in ("Entry_Time", "Exit_Time", "Exit_Reason", "Source", "Radar_Time", "Active_From"):
         if txt_col in disp.columns:
             disp[txt_col] = disp[txt_col].fillna("—").replace({"": "—", "nan": "—", "None": "—"})
-    for px_col in ("Entry_Price", "Exit_Price", "Live_LTP"):
+    for px_col in ("Entry_Price", "Exit_Price", "Live_LTP", "Target_Price"):
         if px_col in disp.columns:
             disp[px_col] = disp[px_col].where(pd.to_numeric(disp[px_col], errors="coerce").fillna(0.0) > 0.0, None)
     return disp
@@ -475,6 +477,11 @@ with st.sidebar:
         enforce_max_atr = st.checkbox("Hard-reject Relative ATR above max", value=True)
         min_vol_surge = st.number_input("Min 15m volume surge (×)", min_value=1.0, max_value=5.0, value=1.50, step=0.1)
         min_excess_rs = st.number_input("Min Excess RS vs Nifty (%)", min_value=0.25, max_value=5.0, value=1.00, step=0.1)
+        min_abs_stock_move = st.number_input("Min absolute stock move (%)", min_value=0.0, max_value=3.0, value=0.50, step=0.1)
+        block_sector_headwind = st.checkbox("Block opposite sector headwind (≥0.40%)", value=True)
+        block_manage_only_entries = st.checkbox("Halt new entries at 14:30 IST (Manage-Only)", value=True)
+        max_entry_chase = st.number_input("Max 09:35 chase past trigger (%)", min_value=0.05, max_value=2.0, value=0.15, step=0.05)
+        take_profit_r = st.number_input("Take profit target (R multiple, 0 = off)", min_value=0.0, max_value=5.0, value=2.0, step=0.5)
         min_nifty_range = st.number_input("No-Trade Nifty range floor (%)", min_value=0.10, max_value=2.0, value=0.30, step=0.05)
         max_vix_spike = st.number_input("No-Trade VIX spike ceiling (%)", min_value=2.0, max_value=25.0, value=8.0, step=0.5)
 
@@ -505,6 +512,11 @@ cfg = ScreenerConfig(
     enforce_max_atr_hard=bool(enforce_max_atr),
     min_vol_surge_15m=float(min_vol_surge),
     min_excess_rs_pct=float(min_excess_rs),
+    min_abs_stock_chg_pct=float(min_abs_stock_move),
+    block_sector_headwind=bool(block_sector_headwind),
+    block_new_entries_in_manage_only=bool(block_manage_only_entries),
+    max_entry_chase_pct=float(max_entry_chase),
+    take_profit_r_mult=(float(take_profit_r) if float(take_profit_r) > 0.0 else None),
     min_nifty_range_pct=float(min_nifty_range),
     max_vix_spike_pct=float(max_vix_spike),
 )
@@ -759,6 +771,8 @@ elif run_clicked or unlock_clicked or should_auto_lock:
             save_snapshot=True,
             source_tag="PRIMARY_0935",
             default_active_from=time(9, 35),
+            max_entry_chase_pct=cfg.max_entry_chase_pct,
+            take_profit_r_mult=cfg.take_profit_r_mult,
         )
         should_lock_session = bool(
             (not bundle_inputs["is_replay"])
@@ -854,6 +868,7 @@ else:
         "Last LTP": st.column_config.NumberColumn("Last LTP", format="₹%.2f"),
         "Entry Trigger": st.column_config.NumberColumn("Entry Trigger", format="₹%.2f"),
         "Stop Loss": st.column_config.NumberColumn("Stop Loss", format="₹%.2f"),
+        "Target": st.column_config.NumberColumn("Target (2R)", format="₹%.2f"),
         "Risk (₹)": st.column_config.NumberColumn("Risk (₹)", format="₹%.2f"),
         "Notional (₹)": st.column_config.NumberColumn("Notional (₹)", format="₹%.0f"),
         "MIS Margin (₹)": st.column_config.NumberColumn("MIS Margin (₹)", format="₹%.0f"),
@@ -938,15 +953,28 @@ else:
 
     with tab_radar:
         radar_live_ok = bool(meta_info and not meta_info.get("is_replay") and run_mode == "Live / Latest Session")
+        radar_entry_window_ok = (not cfg.block_new_entries_in_manage_only) or (now_ist.time() < time(14, 30))
         radar_run_every: Optional[int] = (
             int(radar_sec)
-            if (auto_radar and radar_live_ok and wss_window_now and session_info.is_trading_day and now_ist.time() >= time(9, 30))
+            if (
+                auto_radar
+                and radar_live_ok
+                and wss_window_now
+                and session_info.is_trading_day
+                and time(9, 30) <= now_ist.time()
+                and radar_entry_window_ok
+            )
             else None
         )
 
         @st.fragment(run_every=radar_run_every)
         def _render_live_radar_tab() -> None:
             r_now = datetime.now(IST)
+            radar_manage_cutoff = bool(
+                is_live_session_day
+                and cfg.block_new_entries_in_manage_only
+                and r_now.time() >= time(14, 30)
+            )
             r_col1, r_col2 = st.columns([3, 1], vertical_alignment="center")
             with r_col1:
                 r_meta = st.session_state.isv2_radar_meta
@@ -968,8 +996,11 @@ else:
                     disabled=(not radar_live_ok),
                 )
 
+            if radar_manage_cutoff:
+                st.caption(":material/schedule: Manage-Only window (`14:30+ IST`): auto-radar & new entry promotions are paused before `15:10` MIS square-off.")
+
             elapsed_sec = _pytime.time() - float(st.session_state.get("isv2_last_radar_ts") or 0.0)
-            auto_due = bool(radar_run_every is not None and elapsed_sec >= max(15, int(radar_sec) - 1))
+            auto_due = bool(radar_run_every is not None and (not radar_manage_cutoff) and elapsed_sec >= max(15, int(radar_sec) - 1))
             if radar_live_ok and (scan_radar_clicked or auto_due):
                 _run_and_record_live_radar(r_now)
 
@@ -1028,7 +1059,7 @@ else:
                         for it in r_watchlist
                         if screener_paper.make_paper_trade_key(r_day, str(it["ticker"]), str(it["direction"])) not in existing_keys
                     ]
-                    if promotable:
+                    if promotable and not radar_manage_cutoff:
                         promo_map: Dict[str, Dict[str, Any]] = {}
                         for it in promotable:
                             tkr_p = str(it["ticker"]).upper()
@@ -1065,6 +1096,7 @@ else:
                                     discovery_time=r_now.time(),
                                     eval_cutoff=_resolve_paper_sim_cutoff(r_day, r_now.time(), False, r_now),
                                     log_dir=screener_paper.DEFAULT_PAPER_DIR,
+                                    take_profit_r_mult=cfg.take_profit_r_mult,
                                 )
                                 st.session_state.isv2_paper_trades = t_new
                                 st.session_state.isv2_paper_events = e_new
@@ -1261,6 +1293,8 @@ else:
                     replace_date=False,
                     save_snapshot=False,
                     include_existing_active=True,
+                    max_entry_chase_pct=cfg.max_entry_chase_pct,
+                    take_profit_r_mult=cfg.take_profit_r_mult,
                 )
                 st.session_state.isv2_paper_trades = trades_new
                 st.session_state.isv2_paper_events = events_new
@@ -1416,6 +1450,7 @@ else:
                         "Entry_Time": st.column_config.TextColumn("Entry"),
                         "Entry_Price": st.column_config.NumberColumn("Entry ₹", format="₹%.2f"),
                         "Stop_Loss": st.column_config.NumberColumn("SL ₹", format="₹%.2f"),
+                        "Target_Price": st.column_config.NumberColumn("Target ₹", format="₹%.2f"),
                         "Exit_Time": st.column_config.TextColumn("Exit"),
                         "Exit_Price": st.column_config.NumberColumn("Exit ₹", format="₹%.2f"),
                         "Live_LTP": st.column_config.NumberColumn("LTP ₹", format="₹%.2f"),

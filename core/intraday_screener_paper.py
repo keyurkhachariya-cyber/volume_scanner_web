@@ -41,6 +41,7 @@ PAPER_TRADE_COLUMNS: List[str] = [
     "Status",
     "Entry_Trigger",
     "Stop_Loss",
+    "Target_Price",
     "Entry_Time",
     "Entry_Price",
     "Exit_Time",
@@ -133,6 +134,8 @@ def _normalize_paper_trades_df(df: pd.DataFrame) -> pd.DataFrame:
     num_cols = ["Gross_PnL_INR", "Costs_INR", "Net_PnL_INR", "Live_MTM_INR", "Entry_Price", "Exit_Price", "Live_LTP", "Quantity"]
     for col in num_cols:
         out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0.0)
+    if "Target_Price" in out.columns:
+        out["Target_Price"] = pd.to_numeric(out["Target_Price"], errors="coerce")
 
     for idx in out.index:
         status = str(out.at[idx, "Status"] or "").strip().upper()
@@ -228,9 +231,10 @@ def clear_primary_session_lock(target_day: date, log_dir: Path = DEFAULT_PAPER_D
 def load_radar_history(
     target_day: date,
     log_dir: Path = DEFAULT_PAPER_DIR,
+    store_name: str = "radar_history",
 ) -> Dict[str, Dict[str, Any]]:
-    """Load persisted daily mid-day radar sighting timestamps (`radar_history_YYYY-MM-DD.json`)."""
-    p = log_dir / f"radar_history_{target_day.isoformat()}.json"
+    """Load persisted daily sighting timestamps (`<store_name>_YYYY-MM-DD.json`)."""
+    p = log_dir / f"{store_name}_{target_day.isoformat()}.json"
     if not p.exists():
         return {}
     try:
@@ -240,9 +244,13 @@ def load_radar_history(
         return {}
 
 
-def clear_radar_history(target_day: date, log_dir: Path = DEFAULT_PAPER_DIR) -> None:
-    """Clear the persisted daily mid-day radar timeline for `target_day`."""
-    p = log_dir / f"radar_history_{target_day.isoformat()}.json"
+def clear_radar_history(
+    target_day: date,
+    log_dir: Path = DEFAULT_PAPER_DIR,
+    store_name: str = "radar_history",
+) -> None:
+    """Clear the persisted daily sighting timeline for `target_day`."""
+    p = log_dir / f"{store_name}_{target_day.isoformat()}.json"
     if p.exists():
         p.unlink()
 
@@ -252,15 +260,16 @@ def record_radar_sightings(
     watchlist: List[Dict[str, Any]],
     seen_at: datetime,
     log_dir: Path = DEFAULT_PAPER_DIR,
+    store_name: str = "radar_history",
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Record/update first-seen & active-streak IST timestamps for mid-day radar picks.
+    Record/update first-seen & active-streak IST timestamps for qualifying picks.
     Preserves `first_seen_at` & `first_seen_ltp` from the earliest time a stock qualified
-    on `target_day`, tracks continuous streaks if a symbol drops & re-enters, and updates
-    `radar_history_YYYY-MM-DD.json`.
+    on `target_day`, tracks continuous streaks if a symbol drops & re-enters, and persists
+    into `<store_name>_YYYY-MM-DD.json`.
     """
     log_dir.mkdir(parents=True, exist_ok=True)
-    history = load_radar_history(target_day=target_day, log_dir=log_dir)
+    history = load_radar_history(target_day=target_day, log_dir=log_dir, store_name=store_name)
 
     seen_ist = seen_at.astimezone(IST) if seen_at.tzinfo is not None else seen_at
     time_full = f"{seen_ist.strftime('%H:%M:%S')} IST"
@@ -279,6 +288,8 @@ def record_radar_sightings(
         ep = item.get("execution_parameters") or {}
         ltp_now = float(dg.get("ltp") or 0.0)
         trig = float(ep.get("entry_trigger_price") or 0.0)
+        sl_px = float(ep.get("stop_loss_price") or 0.0)
+        tp_px = float(ep.get("target_price") or 0.0)
 
         prev = history.get(k)
         if not isinstance(prev, dict):
@@ -295,6 +306,15 @@ def record_radar_sightings(
                 "last_seen_hhmm": time_hhmm,
                 "last_ltp": round(ltp_now, 2) if ltp_now > 0 else None,
                 "entry_trigger": round(trig, 2) if trig > 0 else None,
+                "stop_loss": round(sl_px, 2) if sl_px > 0 else None,
+                "target_price": round(tp_px, 2) if tp_px > 0 else None,
+                "vwap": dg.get("vwap"),
+                "or_high": dg.get("or_high"),
+                "or_low": dg.get("or_low"),
+                "vol_surge_15m": dg.get("vol_surge_15m"),
+                "excess_rs_pct": dg.get("excess_rs_pct"),
+                "rel_atr_pct": dg.get("rel_atr_pct"),
+                "catalyst_tag": dg.get("catalyst_tag"),
                 "score": round(float(item.get("composite_score") or 0.0), 2),
                 "active_now": True,
                 "seen_scans": 1,
@@ -309,6 +329,13 @@ def record_radar_sightings(
                 prev["last_ltp"] = round(ltp_now, 2)
             if trig > 0:
                 prev["entry_trigger"] = round(trig, 2)
+            if sl_px > 0:
+                prev["stop_loss"] = round(sl_px, 2)
+            if tp_px > 0:
+                prev["target_price"] = round(tp_px, 2)
+            for src_k in ("vwap", "or_high", "or_low", "vol_surge_15m", "excess_rs_pct", "rel_atr_pct", "catalyst_tag"):
+                if dg.get(src_k) is not None:
+                    prev[src_k] = dg.get(src_k)
             prev["score"] = round(float(item.get("composite_score") or prev.get("score") or 0.0), 2)
             prev["active_now"] = True
             prev["seen_scans"] = int(prev.get("seen_scans") or 0) + 1
@@ -317,7 +344,7 @@ def record_radar_sightings(
         if k not in seen_keys and isinstance(rec, dict):
             rec["active_now"] = False
 
-    out_path = log_dir / f"radar_history_{target_day.isoformat()}.json"
+    out_path = log_dir / f"{store_name}_{target_day.isoformat()}.json"
     out_path.write_text(json.dumps(history, indent=2, default=str), encoding="utf-8")
     return history
 
@@ -431,16 +458,32 @@ def _simulate_single_watchlist_item(
     active_from: Optional[time] = None,
     source: Optional[str] = None,
     radar_time: Optional[str] = None,
+    max_entry_chase_pct: Optional[float] = 0.15,
+    take_profit_r_mult: Optional[float] = 2.0,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
     Simulate one watchlist pick chronologically across completed bars on `target_day`,
-    honoring `active_from` (>= 09:35 IST) so mid-day picks never trigger on earlier bars.
+    honoring `active_from` (>= 09:35 IST), No-Chase protection on `PRIMARY_0935` triggers,
+    and optional R-multiple Take Profit targets before 15:10 MIS squareoff.
     """
     ticker = _strip_ns(str(item.get("ticker") or ""))
     direction = str(item.get("direction") or "").strip().upper()
     exec_p = item.get("execution_parameters") or {}
     entry_trig = float(exec_p.get("entry_trigger_price") or 0.0)
     sl_price = float(exec_p.get("stop_loss_price") or 0.0)
+    raw_tp = exec_p.get("target_price")
+    risk_pts = abs(entry_trig - sl_price)
+    if raw_tp is not None and float(raw_tp or 0.0) > 0.0:
+        tp_price = float(raw_tp)
+    elif take_profit_r_mult is not None and take_profit_r_mult > 0.0 and entry_trig > 0.0 and risk_pts > 0.0:
+        tp_price = round(
+            (entry_trig + take_profit_r_mult * risk_pts)
+            if direction == "LONG"
+            else max(0.05, entry_trig - take_profit_r_mult * risk_pts),
+            2,
+        )
+    else:
+        tp_price = 0.0
     qty = int(exec_p.get("calculated_quantity") or 0)
     rank = int(item.get("rank") or 0)
     sector = str(item.get("sector") or "UNKNOWN")
@@ -465,6 +508,7 @@ def _simulate_single_watchlist_item(
         "Status": "PENDING_TRIGGER",
         "Entry_Trigger": entry_trig,
         "Stop_Loss": sl_price,
+        "Target_Price": round(tp_price, 2) if tp_price > 0.0 else None,
         "Entry_Time": "",
         "Entry_Price": None,
         "Exit_Time": "",
@@ -522,6 +566,8 @@ def _simulate_single_watchlist_item(
     entered = False
     closed = False
     entry_px = 0.0
+    checked_initial_chase = False
+    eff_chase_cap = max_entry_chase_pct if eff_source != "LIVE_RADAR" else None
 
     for t_sec, open_px, hi_px, lo_px, close_px in zip(t_s, o_s, h_s, l_s, c_s):
         bar_dt = datetime.fromtimestamp(int(t_sec), IST)
@@ -555,6 +601,34 @@ def _simulate_single_watchlist_item(
             if bar_t < eff_start:
                 continue
 
+            if not checked_initial_chase:
+                checked_initial_chase = True
+                if eff_chase_cap is not None and eff_chase_cap >= 0.0 and entry_trig > 0.0:
+                    extended = (
+                        (direction == "LONG" and float(open_px) > entry_trig * (1.0 + eff_chase_cap / 100.0))
+                        or (direction == "SHORT" and float(open_px) < entry_trig * (1.0 - eff_chase_cap / 100.0))
+                    )
+                    if extended:
+                        row["Status"] = "SKIPPED"
+                        row["Exit_Reason"] = "SKIPPED_EXTENDED_PAST_TRIGGER"
+                        events.append(
+                            {
+                                "Event_At": now_str,
+                                "Event_Type": "SKIPPED_EXTENDED",
+                                "Trade_Key": tkey,
+                                "Date": target_day.isoformat(),
+                                "Ticker": ticker,
+                                "Direction": direction,
+                                "Bar_Time": bar_label,
+                                "Price": round(float(open_px), 2),
+                                "Quantity": qty,
+                                "Reason": "SKIPPED_EXTENDED_PAST_TRIGGER",
+                                "Net_PnL_INR": 0.0,
+                            }
+                        )
+                        closed = True
+                        break
+
             triggered = (
                 (direction == "LONG" and float(hi_px) >= entry_trig)
                 or (direction == "SHORT" and float(lo_px) <= entry_trig)
@@ -569,6 +643,14 @@ def _simulate_single_watchlist_item(
                 row["Status"] = "OPEN"
                 row["Entry_Time"] = bar_label
                 row["Entry_Price"] = round(entry_px, 2)
+                if raw_tp is None and take_profit_r_mult is not None and take_profit_r_mult > 0.0 and risk_pts > 0.0:
+                    tp_price = round(
+                        (entry_px + take_profit_r_mult * risk_pts)
+                        if direction == "LONG"
+                        else max(0.05, entry_px - take_profit_r_mult * risk_pts),
+                        2,
+                    )
+                    row["Target_Price"] = tp_price
                 events.append(
                     {
                         "Event_At": now_str,
@@ -593,7 +675,7 @@ def _simulate_single_watchlist_item(
                     continue
 
         if entered and not closed:
-            # 15:10+ MIS Squareoff priority
+            # 15:10+ MIS Squareoff priority, then conservative SL BEFORE Take Profit
             if bar_t >= _MIS_SQUAREOFF_TIME:
                 exit_px = float(close_px)
                 exit_reason = "MIS_SQUAREOFF"
@@ -603,6 +685,12 @@ def _simulate_single_watchlist_item(
             elif direction == "SHORT" and float(hi_px) >= sl_price:
                 exit_px = max(sl_price, float(open_px))
                 exit_reason = "STOP_LOSS"
+            elif tp_price > 0.0 and direction == "LONG" and float(hi_px) >= tp_price:
+                exit_px = max(tp_price, float(open_px))
+                exit_reason = "TAKE_PROFIT"
+            elif tp_price > 0.0 and direction == "SHORT" and float(lo_px) <= tp_price:
+                exit_px = min(tp_price, float(open_px))
+                exit_reason = "TAKE_PROFIT"
             else:
                 continue
 
@@ -649,6 +737,8 @@ def _simulate_single_watchlist_item(
 
 def _item_from_trade_record(rec: Dict[str, Any]) -> Dict[str, Any]:
     """Reconstruct a watchlist-compatible dict from an existing CSV trade record."""
+    tp_val = pd.to_numeric(rec.get("Target_Price"), errors="coerce")
+    target_px = float(tp_val) if pd.notna(tp_val) and float(tp_val) > 0.0 else None
     return {
         "rank": int(float(rec.get("Rank") or 0)),
         "ticker": _strip_ns(str(rec.get("Ticker") or "")),
@@ -660,6 +750,7 @@ def _item_from_trade_record(rec: Dict[str, Any]) -> Dict[str, Any]:
         "execution_parameters": {
             "entry_trigger_price": float(rec.get("Entry_Trigger") or 0.0),
             "stop_loss_price": float(rec.get("Stop_Loss") or 0.0),
+            "target_price": target_px,
             "calculated_quantity": int(round(float(rec.get("Quantity") or 0))),
         },
     }
@@ -677,6 +768,8 @@ def evaluate_and_record_paper_watchlist(
     default_active_from: Optional[time] = None,
     only_add_new: bool = False,
     include_existing_active: bool = True,
+    max_entry_chase_pct: Optional[float] = 0.15,
+    take_profit_r_mult: Optional[float] = 2.0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Evaluate watchlist items against intraday bars and persist idempotently to CSV/JSON logs.
@@ -752,6 +845,8 @@ def evaluate_and_record_paper_watchlist(
             active_from=eff_active_from,
             source=eff_source,
             radar_time=eff_radar_time,
+            max_entry_chase_pct=max_entry_chase_pct,
+            take_profit_r_mult=take_profit_r_mult,
         )
         trades_by_key[tkey] = sim_row
         for ev in sim_events:
@@ -779,6 +874,8 @@ def evaluate_and_record_paper_watchlist(
                 active_from=_parse_active_from(prev_rec.get("Active_From")),
                 source=str(prev_rec.get("Source") or "PRIMARY_0935"),
                 radar_time=str(prev_rec.get("Radar_Time") or prev_rec.get("Active_From") or "09:35"),
+                max_entry_chase_pct=max_entry_chase_pct,
+                take_profit_r_mult=take_profit_r_mult,
             )
             trades_by_key[tkey] = sim_row
             for ev in sim_events:
@@ -811,6 +908,7 @@ def append_radar_picks_to_paper(
     discovery_time: time,
     eval_cutoff: Optional[time] = None,
     log_dir: Path = DEFAULT_PAPER_DIR,
+    take_profit_r_mult: Optional[float] = 2.0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Non-destructively promote selected mid-day radar candidates into the paper book.
@@ -843,6 +941,8 @@ def append_radar_picks_to_paper(
         default_active_from=_parse_active_from(discovery_time),
         only_add_new=True,
         include_existing_active=True,
+        max_entry_chase_pct=None,
+        take_profit_r_mult=take_profit_r_mult,
     )
 
 
