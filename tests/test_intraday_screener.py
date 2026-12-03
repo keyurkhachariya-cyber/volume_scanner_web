@@ -2406,9 +2406,20 @@ class TestIntradayScreenerUI(unittest.TestCase):
             self.assertAlmostEqual(float(row["Live LTP"]), 987.5, places=2)
             self.assertAlmostEqual(float(row["OR High"]), 980.0, places=2)
             self.assertAlmostEqual(float(row["OR Low"]), 963.0, places=2)
-            self.assertAlmostEqual(float(row["15m Vol ×"]), 3.00, places=2)
+            # Default sliding 15m window (11:20..11:34) sums [11:30..11:34]=30k -> 1.20x; fixed bucket sums 11:15=75k -> 3.00x
+            self.assertAlmostEqual(float(row["15m Vol ×"]), 1.20, places=2)
             self.assertAlmostEqual(float(row["Live Pace ×"]), 3.60, places=2)
             self.assertEqual(row["Signal Status"], "Active Breakout")
+
+            df_fixed = iwl.build_live_watchlist_df(
+                scan_state=scan_res,
+                history=scan_res["history"],
+                live_bundles=wss_bars,
+                eval_time=time(11, 34),
+                vol_window_mode="fixed_bucket",
+            )
+            row_fixed = df_fixed[df_fixed["Ticker"] == "TATAMOTORS"].iloc[0]
+            self.assertAlmostEqual(float(row_fixed["15m Vol ×"]), 3.00, places=2)
 
         # 2) AppTest: shared Upstox session + connected WSS auto-selects Upstox v3, 1s cadence, auto-scans & streams ticks
         app_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app.py"))
@@ -3345,7 +3356,7 @@ class TestIntradayScreenerUI(unittest.TestCase):
             self.assertTrue(hist_saved[f_key]["target_hit"])
             self.assertAlmostEqual(float(hist_saved[f_key]["target_hit_ltp"]), round(tp_px + 1.25, 2), places=2)
 
-            # build_live_watchlist_df must apply time-matched 20k bucket baseline (2.50x) and daily_prev_close_map (+2.00%)
+            # build_live_watchlist_df: default sliding_15m (13:04..13:18 = 45k -> 2.25x) vs fixed_bucket (13:00..13:14 = 50k -> 2.50x)
             df_live = iw.build_live_watchlist_df(
                 scan_state=s2,
                 history=hist_saved,
@@ -3354,12 +3365,23 @@ class TestIntradayScreenerUI(unittest.TestCase):
                 eval_time=time(13, 18),
             )
             by_t = {r["Ticker"]: r for _, r in df_live.iterrows()}
-            self.assertAlmostEqual(float(by_t["FORTIS"]["15m Vol ×"]), 2.50, places=2)
+            self.assertAlmostEqual(float(by_t["FORTIS"]["15m Vol ×"]), 2.25, places=2)
             self.assertGreater(float(by_t["FORTIS"]["Live Pace ×"]), 1.0)
             self.assertAlmostEqual(float(by_t["AXISPIN"]["% Chg"]), 2.00, places=2)
 
+            df_live_fixed = iw.build_live_watchlist_df(
+                scan_state=s2,
+                history=hist_saved,
+                pinned_tickers=["AXISPIN"],
+                live_bundles=live_b,
+                eval_time=time(13, 18),
+                vol_window_mode="fixed_bucket",
+            )
+            by_t_fixed = {r["Ticker"]: r for _, r in df_live_fixed.iterrows()}
+            self.assertAlmostEqual(float(by_t_fixed["FORTIS"]["15m Vol ×"]), 2.50, places=2)
+
             # Even while FORTIS remains in s1 candidates_map with stale 09:15 scalar avg_15m_vol_20d=100k,
-            # the afternoon 13:00 bucket baseline (20k) takes precedence over cand.avg_15m_vol_20d.
+            # weighted bucket baseline uses 13:00/13:15 (20k) rather than cand.avg_15m_vol_20d.
             df_live_s1 = iw.build_live_watchlist_df(
                 scan_state=s1,
                 history=hist_saved,
@@ -3367,7 +3389,76 @@ class TestIntradayScreenerUI(unittest.TestCase):
                 eval_time=time(13, 18),
             )
             by_t_s1 = {r["Ticker"]: r for _, r in df_live_s1.iterrows()}
-            self.assertAlmostEqual(float(by_t_s1["FORTIS"]["15m Vol ×"]), 2.50, places=2)
+            self.assertAlmostEqual(float(by_t_s1["FORTIS"]["15m Vol ×"]), 2.25, places=2)
+
+    def test_sliding_15m_window_weighted_bucket_baseline_and_runner_mode(self):
+        import core.watchlist_background as wbg
+
+        target_day = date(2026, 12, 3)
+        b_map = {
+            str(9 * 3600 + 15 * 60): 100_000.0,  # 09:15-09:30 bucket
+            str(9 * 3600 + 30 * 60): 20_000.0,   # 09:30-09:45 bucket
+        }
+
+        # 23 bars from 09:15..09:37: last 15m window [09:23..09:37] has 7 bars in 09:15 and 8 bars in 09:30
+        ts_arr, o_arr, h_arr, l_arr, c_arr, v_arr = [], [], [], [], [], []
+        for m in range(23):
+            t_m = (datetime.combine(target_day, time(9, 15)) + timedelta(minutes=m)).time()
+            ts_arr.append(ist_epoch_sec(target_day, t_m))
+            o_arr.append(1000.0)
+            h_arr.append(1005.0)
+            l_arr.append(998.0)
+            c_arr.append(1004.0)
+            v_arr.append(10_000.0 if m < 8 else 6_000.0)  # 09:23..09:37 = 15 * 6,000 = 90,000
+        bundle = {
+            "ts_sec": np.array(ts_arr, dtype=np.int64),
+            "open": np.array(o_arr),
+            "high": np.array(h_arr),
+            "low": np.array(l_arr),
+            "close": np.array(c_arr),
+            "volume": np.array(v_arr),
+        }
+
+        tech = isf._extract_intraday_technicals(bundle, target_day=target_day, cutoff_time=time(9, 37))
+        self.assertAlmostEqual(tech["sliding_15m_volume"], 90_000.0, places=2)
+        weights = tech["sliding_15m_weights"]
+        self.assertAlmostEqual(weights[str(9 * 3600 + 15 * 60)], 7.0 / 15.0, places=4)
+        self.assertAlmostEqual(weights[str(9 * 3600 + 30 * 60)], 8.0 / 15.0, places=4)
+
+        weighted_base = isf.compute_weighted_bucket_baseline(b_map, weights)
+        expected_base = (7.0 / 15.0) * 100_000.0 + (8.0 / 15.0) * 20_000.0
+        self.assertAlmostEqual(weighted_base, expected_base, places=1)
+
+        # Early-open <15m proportional check at 09:20 (6 bars = 360s -> scaled 900/360 = 2.5x)
+        tech_early = isf._extract_intraday_technicals(bundle, target_day=target_day, cutoff_time=time(9, 20))
+        self.assertAlmostEqual(tech_early["sliding_15m_volume"], 60_000.0 * (900.0 / 360.0), places=2)
+
+        # Background runner default & CLI override
+        self.assertEqual(wbg._DEFAULT_RUNNER_CONFIG["vol_window_mode"], "sliding_15m")
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_dir = Path(tmp) / "cli_win"
+            with (
+                patch("core.watchlist_background.get_holidays", return_value=set()),
+                patch(
+                    "core.intraday_screener_feeds.collect_live_screener_inputs",
+                    return_value={
+                        "target_day": target_day,
+                        "cutoff_time": time(10, 5),
+                        "is_replay": False,
+                        "intra_interval": "1m",
+                        "macro": _make_macro(),
+                        "candidates": [_make_valid_candidate("FORTIS", "HEALTHCARE")],
+                        "intra_bundles": {},
+                        "sector_chg_map": {},
+                        "feed_warnings": [],
+                        "ws_status": {},
+                    },
+                ) as m_col,
+            ):
+                rc = wbg.main(["--source", "Yahoo Finance", "--vol-window", "fixed_bucket", "--log-dir", str(cli_dir)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(wbg.load_runner_config(cli_dir)["vol_window_mode"], "fixed_bucket")
+                self.assertEqual(m_col.call_args.kwargs.get("vol_window_mode"), "fixed_bucket")
 
 
 if __name__ == "__main__":

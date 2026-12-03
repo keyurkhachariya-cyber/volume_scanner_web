@@ -1312,6 +1312,66 @@ def compute_avg_15m_vol_by_bucket(
     }
 
 
+def compute_weighted_bucket_baseline(
+    bucket_map: Optional[Dict[str, float]],
+    weights: Optional[Dict[str, float]],
+) -> float:
+    """Compute weighted 20-day mean volume across overlapping 15-minute clock buckets."""
+    if not isinstance(bucket_map, dict) or not bucket_map or not isinstance(weights, dict) or not weights:
+        return 0.0
+    w_sum = 0.0
+    v_sum = 0.0
+    for b_key, weight in weights.items():
+        w = float(weight or 0.0)
+        if w <= 0.0:
+            continue
+        raw_v = bucket_map.get(str(b_key))
+        if raw_v is None:
+            try:
+                raw_v = bucket_map.get(int(b_key))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                raw_v = None
+        if raw_v is not None and float(raw_v) > 0.0:
+            v_sum += w * float(raw_v)
+            w_sum += w
+    return (v_sum / w_sum) if w_sum > 0.0 else 0.0
+
+
+def compute_sliding_15m_window_stats(
+    t_s: np.ndarray,
+    v_s: np.ndarray,
+    day_start: int,
+    open_sec: int,
+    step_sec: int,
+) -> Tuple[float, Dict[str, float]]:
+    """
+    Sum volume over the trailing 15-minute window ending at the latest intraday bar
+    and return `(sliding_15m_volume, bucket_overlap_weights)` for time-matched 20D baselines.
+    """
+    if len(t_s) == 0:
+        return 0.0, {}
+    bar_w = min(300, max(60, int(step_sec)))
+    win_end_bar = int(t_s[-1])
+    win_start_bar = max(open_sec, win_end_bar - (900 - bar_w))
+    win_end_excl = win_end_bar + bar_w
+    w_mask = (t_s >= win_start_bar) & (t_s <= win_end_bar)
+    raw_vol = float(np.sum(v_s[w_mask])) if w_mask.any() else 0.0
+
+    # Only scale up during the first <15m of market open [09:15..09:28] for apples-to-apples 15m comparison
+    covered = max(bar_w, min(900, win_end_excl - win_start_bar))
+    sliding_vol = raw_vol * (900.0 / float(covered)) if (win_start_bar == open_sec and covered < 900) else raw_vol
+
+    tot_dur = max(1, win_end_excl - win_start_bar)
+    weights: Dict[str, float] = {}
+    for b_sod in MARKET_15M_BUCKET_STARTS:
+        b0 = day_start + b_sod
+        b1 = b0 + 900
+        ov = min(win_end_excl, b1) - max(win_start_bar, b0)
+        if ov > 0:
+            weights[str(b_sod)] = round(ov / float(tot_dur), 6)
+    return sliding_vol, weights
+
+
 def _compute_avg_15m_vol_20d(
     bundle_15m: Optional[ArrayBundle],
     target_day: date,
@@ -1356,6 +1416,8 @@ def _extract_intraday_technicals(
         "pullback_5m_low": None,
         "bounce_5m_high": None,
         "current_15m_volume": 0.0,
+        "sliding_15m_volume": 0.0,
+        "sliding_15m_weights": {},
         "live_15m_pace_vol": None,
         "live_bucket_sec_of_day": None,
         "active_bucket_sec_of_day": None,
@@ -1475,6 +1537,13 @@ def _extract_intraday_technicals(
     cur_15m_vol = float(np.sum(v_s[b15_mask])) if b15_mask.any() else 0.0
     bucket_sec_of_day = (9 * 3600 + 15 * 60) + target_15m_idx * 900
     active_bucket_sec_of_day = (9 * 3600 + 15 * 60) + cur_15m_idx * 900
+    sliding_15m_vol, sliding_15m_weights = compute_sliding_15m_window_stats(
+        t_s=t_s,
+        v_s=v_s,
+        day_start=day_start,
+        open_sec=open_sec,
+        step_sec=step_sec,
+    )
 
     return {
         "ltp": ltp,
@@ -1485,6 +1554,8 @@ def _extract_intraday_technicals(
         "pullback_5m_low": pullback_5m_low,
         "bounce_5m_high": bounce_5m_high,
         "current_15m_volume": cur_15m_vol,
+        "sliding_15m_volume": sliding_15m_vol,
+        "sliding_15m_weights": sliding_15m_weights,
         "live_15m_pace_vol": live_pace_vol,
         "live_bucket_sec_of_day": live_bucket_sec_of_day,
         "active_bucket_sec_of_day": active_bucket_sec_of_day,
@@ -1801,6 +1872,7 @@ def collect_live_screener_inputs(
     max_candidates: int = 45,
     is_replay_mode: Optional[bool] = None,
     session_cache: Optional[Dict[str, Any]] = None,
+    vol_window_mode: str = "sliding_15m",
 ) -> Dict[str, Any]:
     """
     Gather all live/replay inputs required by `run_intraday_screener`:
@@ -2122,6 +2194,7 @@ def collect_live_screener_inputs(
         _strip_ns(k): v for k, v in (manual_catalysts or {}).items() if isinstance(v, dict)
     }
 
+    eff_vol_mode = "fixed_bucket" if str(vol_window_mode or "").strip().lower() == "fixed_bucket" else "sliding_15m"
     candidates: List[StockCandidate] = []
     avg_15m_vol_by_bucket: Dict[str, Dict[str, float]] = {}
     for tkr in tickers:
@@ -2135,6 +2208,14 @@ def collect_live_screener_inputs(
         if b_map:
             avg_15m_vol_by_bucket[tkr] = b_map
         avg_15m_20d = _compute_avg_15m_vol_20d(b15, target_day, bucket_sec)
+        cur_15m_eval = float(intra_stats["current_15m_volume"] or 0.0)
+        if eff_vol_mode == "sliding_15m":
+            sl_vol = float(intra_stats.get("sliding_15m_volume") or 0.0)
+            if sl_vol > 0.0:
+                cur_15m_eval = sl_vol
+                sl_avg = compute_weighted_bucket_baseline(b_map, intra_stats.get("sliding_15m_weights"))
+                if sl_avg > 0.0:
+                    avg_15m_20d = sl_avg
         live_vol_pace_ratio: Optional[float] = None
         live_pace_vol = intra_stats.get("live_15m_pace_vol")
         live_bsec = intra_stats.get("live_bucket_sec_of_day")
@@ -2210,7 +2291,7 @@ def collect_live_screener_inputs(
                 vwap=intra_stats["vwap"],
                 pullback_5m_low=intra_stats["pullback_5m_low"],
                 bounce_5m_high=intra_stats["bounce_5m_high"],
-                current_15m_volume=float(intra_stats["current_15m_volume"] or 0.0),
+                current_15m_volume=cur_15m_eval,
                 avg_15m_vol_20d=avg_15m_20d,
                 live_vol_pace_ratio=live_vol_pace_ratio,
                 stock_chg_pct=round(stock_chg_pct, 3) if stock_chg_pct is not None else None,
@@ -2234,6 +2315,7 @@ def collect_live_screener_inputs(
         "candidates": candidates,
         "intra_bundles": intra_bundles,
         "avg_15m_vol_by_bucket": avg_15m_vol_by_bucket,
+        "vol_window_mode": eff_vol_mode,
         "sector_chg_map": sector_chg_map,
         "feed_warnings": feed_warnings,
         "ws_status": ws_status,

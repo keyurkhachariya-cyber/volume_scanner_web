@@ -52,6 +52,9 @@ CATALYST_ORDER_WIN_REGULATORY = "ORDER_WIN_REGULATORY"
 CATALYST_SECTOR_TAILWIND = "SECTOR_TAILWIND"
 CATALYST_NONE = "NONE"
 
+VOL_WINDOW_SLIDING = "sliding_15m"
+VOL_WINDOW_FIXED = "fixed_bucket"
+
 
 @dataclass(frozen=True)
 class SessionStateInfo:
@@ -110,6 +113,7 @@ class ScreenerConfig:
     vwap_tolerance_pct: float = 0.15  # 0.9985 / 1.0015
     max_or_atr_exhaustion_ratio: float = 0.75
     min_vol_surge_15m: float = 1.50
+    vol_window_mode: str = VOL_WINDOW_SLIDING
     min_excess_rs_pct: float = 1.00
     min_open_body_pct: float = 0.25
     min_abs_stock_chg_pct: float = 0.50

@@ -19,7 +19,7 @@ import time as pytime
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.holidays import get_holidays, is_wss_active_window
-from core.intraday_screener import ScreenerConfig, resolve_session_state
+from core.intraday_screener import ScreenerConfig, VOL_WINDOW_FIXED, VOL_WINDOW_SLIDING, resolve_session_state
 import core.intraday_screener_feeds as screener_feeds
 import core.intraday_screener_paper as screener_paper
 import core.intraday_watchlist as watchlist_mod
@@ -39,6 +39,7 @@ _DEFAULT_RUNNER_CONFIG: Dict[str, Any] = {
     "min_rel_atr_pct": 1.50,
     "max_rel_atr_pct": 3.50,
     "min_vol_surge_15m": 1.50,
+    "vol_window_mode": VOL_WINDOW_SLIDING,
     "min_excess_rs_pct": 1.00,
     "min_abs_stock_chg_pct": 0.50,
     "block_sector_headwind": True,
@@ -114,6 +115,11 @@ def _build_configs(cfg_dict: Dict[str, Any]) -> Tuple[ScreenerConfig, List[str]]
         min_rel_atr_pct=float(cfg_dict.get("min_rel_atr_pct") or 1.50),
         max_rel_atr_pct=float(cfg_dict.get("max_rel_atr_pct") or 3.50),
         min_vol_surge_15m=float(cfg_dict.get("min_vol_surge_15m") or 1.50),
+        vol_window_mode=(
+            VOL_WINDOW_FIXED
+            if str(cfg_dict.get("vol_window_mode") or "").strip().lower() == VOL_WINDOW_FIXED
+            else VOL_WINDOW_SLIDING
+        ),
         min_excess_rs_pct=float(cfg_dict.get("min_excess_rs_pct") or 1.00),
         min_abs_stock_chg_pct=float(cfg_dict.get("min_abs_stock_chg_pct") if cfg_dict.get("min_abs_stock_chg_pct") is not None else 0.50),
         block_sector_headwind=bool(cfg_dict.get("block_sector_headwind", True)),
@@ -243,6 +249,7 @@ def run_watchlist_background_step(
             log_dir=eff_dir,
             action_source="BACKGROUND",
             log_actions=True,
+            vol_window_mode=wl_cfg.vol_window_mode,
         )
         with _BG_LOCK:
             _BG_STATE["scan_state"] = res
@@ -476,6 +483,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--upstox-token", type=str, default=os.environ.get("UPSTOX_ACCESS_TOKEN", ""))
     parser.add_argument("--fivepaisa-token", type=str, default=os.environ.get("FIVEPAISA_ACCESS_TOKEN", ""))
     parser.add_argument("--fivepaisa-client-code", type=str, default=os.environ.get("FIVEPAISA_CLIENT_CODE", ""))
+    parser.add_argument("--vol-window", type=str, default=None, choices=[VOL_WINDOW_SLIDING, VOL_WINDOW_FIXED], help="15m volume window mode (sliding_15m or fixed_bucket).")
     parser.add_argument("--log-dir", type=str, default=str(screener_paper.DEFAULT_PAPER_DIR))
     args = parser.parse_args(argv)
 
@@ -484,6 +492,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     cfg["data_source"] = args.source
     cfg["scan_interval_sec"] = max(30, int(args.scan_interval))
     cfg["tick_interval_sec"] = max(1, int(args.tick_interval))
+    if args.vol_window:
+        cfg["vol_window_mode"] = args.vol_window
     save_runner_config(cfg, log_dir=eff_dir)
     creds = {
         "upstox_token": args.upstox_token,

@@ -289,6 +289,14 @@ with st.sidebar:
     with st.expander("v2 Smart Filter Thresholds", expanded=False):
         min_rel_atr = st.number_input("Min Rel ATR (%)", min_value=0.5, max_value=5.0, value=1.50, step=0.1, key="iw_min_atr")
         max_rel_atr = st.number_input("Max Rel ATR (%)", min_value=1.5, max_value=10.0, value=3.50, step=0.1, key="iw_max_atr")
+        vol_win_label = st.selectbox(
+            "15m volume window",
+            options=["Sliding 15m (Trailing)", "Fixed 15m Bucket"],
+            index=0,
+            key="iw_vol_window",
+            help="Sliding 15m sums trailing 15 minutes across 1m bars weighted by overlapping 20D clock buckets; Fixed uses completed 09:15/09:30/09:45 buckets.",
+        )
+        vol_win_mode = "fixed_bucket" if vol_win_label == "Fixed 15m Bucket" else "sliding_15m"
         min_vol_surge = st.number_input("Min 15m volume surge (×)", min_value=1.0, max_value=5.0, value=1.50, step=0.1, key="iw_min_vol")
         min_excess_rs = st.number_input("Min Excess RS vs Nifty (%)", min_value=0.25, max_value=5.0, value=1.00, step=0.1, key="iw_min_rs")
         min_abs_move = st.number_input("Min absolute stock move (%)", min_value=0.0, max_value=3.0, value=0.50, step=0.1, key="iw_min_abs")
@@ -312,6 +320,7 @@ with st.sidebar:
         "min_rel_atr_pct": float(min_rel_atr),
         "max_rel_atr_pct": float(max_rel_atr),
         "min_vol_surge_15m": float(min_vol_surge),
+        "vol_window_mode": vol_win_mode,
         "min_excess_rs_pct": float(min_excess_rs),
         "min_abs_stock_chg_pct": float(min_abs_move),
         "block_sector_headwind": bool(block_headwind),
@@ -358,6 +367,7 @@ base_cfg = ScreenerConfig(
     min_rel_atr_pct=float(min_rel_atr),
     max_rel_atr_pct=float(max_rel_atr),
     min_vol_surge_15m=float(min_vol_surge),
+    vol_window_mode=vol_win_mode,
     min_excess_rs_pct=float(min_excess_rs),
     min_abs_stock_chg_pct=float(min_abs_move),
     block_sector_headwind=bool(block_headwind),
@@ -422,6 +432,7 @@ def _execute_watchlist_scan(scan_now_dt: datetime) -> Dict[str, Any]:
         log_dir=screener_paper.DEFAULT_PAPER_DIR,
         action_source="UI",
         log_actions=(not is_replay_mode),
+        vol_window_mode=vol_win_mode,
     )
     st.session_state.iw_scan_state = result
     st.session_state.iw_history = result["history"]
@@ -636,6 +647,7 @@ def _render_live_watchlist_fragment() -> None:
         min_score=float(min_sc),
         search_query=search_q,
         sort_by=sort_opt,
+        vol_window_mode=vol_win_mode,
     )
 
     if wl_df.empty:

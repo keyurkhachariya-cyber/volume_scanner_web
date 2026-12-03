@@ -23,6 +23,8 @@ import pandas as pd
 from core.intraday_screener import (
     ScreenerConfig,
     StockCandidate,
+    VOL_WINDOW_FIXED,
+    VOL_WINDOW_SLIDING,
     compute_entry_and_sl,
     round_to_tick,
     run_intraday_screener,
@@ -376,6 +378,7 @@ def build_watchlist_screener_config(
         block_sector_headwind=src.block_sector_headwind,
         sector_headwind_max_pct=src.sector_headwind_max_pct,
         min_vol_surge_15m=src.min_vol_surge_15m,
+        vol_window_mode=src.vol_window_mode,
         min_excess_rs_pct=src.min_excess_rs_pct,
         min_open_body_pct=src.min_open_body_pct,
         min_abs_stock_chg_pct=src.min_abs_stock_chg_pct,
@@ -592,12 +595,19 @@ def run_watchlist_scan(
     log_dir: Path = screener_paper.DEFAULT_PAPER_DIR,
     action_source: str = "UI",
     log_actions: Optional[bool] = None,
+    vol_window_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute a full all-day watchlist scan with v2 filters and update `live_watchlist_YYYY-MM-DD.json`.
     Missing user-pinned tickers are evaluated alongside the pool so pinned names stay current.
     """
     now_dt = now_ist or datetime.now(IST)
+    eff_cfg = cfg or build_watchlist_screener_config(max_display_items=max(40, int(max_candidates)))
+    eff_vol_mode = (
+        VOL_WINDOW_FIXED
+        if str(vol_window_mode or getattr(eff_cfg, "vol_window_mode", VOL_WINDOW_SLIDING)).strip().lower() == VOL_WINDOW_FIXED
+        else VOL_WINDOW_SLIDING
+    )
     inputs = screener_feeds.collect_live_screener_inputs(
         target_day=target_day,
         cutoff_time=cutoff_time,
@@ -608,6 +618,7 @@ def run_watchlist_scan(
         max_candidates=int(max_candidates),
         is_replay_mode=is_replay_mode,
         session_cache=session_cache,
+        vol_window_mode=eff_vol_mode,
     )
 
     candidates: List[StockCandidate] = list(inputs.get("candidates") or [])
@@ -628,6 +639,7 @@ def run_watchlist_scan(
             max_candidates=len(missing_pinned),
             is_replay_mode=inputs["is_replay"],
             session_cache=session_cache,
+            vol_window_mode=eff_vol_mode,
         )
         for cand in pin_inputs.get("candidates") or []:
             if cand.ticker.upper() not in present:
@@ -636,7 +648,6 @@ def run_watchlist_scan(
         intra_bundles.update(pin_inputs.get("intra_bundles") or {})
         avg_15m_buckets_now.update(pin_inputs.get("avg_15m_vol_by_bucket") or {})
 
-    eff_cfg = cfg or build_watchlist_screener_config(max_display_items=max(40, int(max_candidates)))
     eval_dt = (
         datetime.combine(inputs["target_day"], inputs["cutoff_time"])
         if (inputs.get("is_replay") or cutoff_time is not None)
@@ -773,6 +784,7 @@ def run_watchlist_scan(
         "intra_bundles": intra_bundles,
         "daily_prev_close_map": daily_prev_close_map,
         "avg_15m_vol_by_bucket": bucket_vol_map,
+        "vol_window_mode": eff_vol_mode,
         "sector_chg_map": inputs.get("sector_chg_map") or {},
         "feed_warnings": inputs.get("feed_warnings") or [],
         "ws_status": inputs.get("ws_status") or {},
@@ -1012,6 +1024,7 @@ def _compute_row_live_metrics(
     fallback_day_open: Optional[float] = None,
     fallback_avg_15m_vol_20d: Optional[float] = None,
     fallback_avg_15m_by_bucket: Optional[Dict[str, float]] = None,
+    vol_window_mode: str = VOL_WINDOW_SLIDING,
 ) -> Dict[str, Optional[float]]:
     """Compute real-time LTP, %Chg, vs Open %, VWAP Dist %, Excess RS %, volume ratios, and OR levels from WSS/1m bars."""
     prev_close = float(cand.prev_close) if (cand and cand.prev_close > 0) else float(fallback_prev_close or 0.0)
@@ -1054,8 +1067,24 @@ def _compute_row_live_metrics(
             bucket_sec_of_day=int(live_bucket_sec) if live_bucket_sec is not None else None,
         )
         cur_15m_vol = float(tech.get("current_15m_volume") or 0.0)
+        sliding_15m_vol = float(tech.get("sliding_15m_volume") or 0.0)
+        sliding_weights = tech.get("sliding_15m_weights") or {}
         pace_vol = float(tech.get("live_15m_pace_vol") or 0.0)
-        if avg_15m_cur > 0.0 and cur_15m_vol > 0.0:
+        eff_vol_mode = (
+            VOL_WINDOW_FIXED
+            if str(vol_window_mode or "").strip().lower() == VOL_WINDOW_FIXED
+            else VOL_WINDOW_SLIDING
+        )
+        if eff_vol_mode == VOL_WINDOW_SLIDING and sliding_15m_vol > 0.0:
+            avg_15m_sl = (
+                screener_feeds.compute_weighted_bucket_baseline(fallback_avg_15m_by_bucket, sliding_weights)
+                if (isinstance(fallback_avg_15m_by_bucket, dict) and sliding_weights)
+                else 0.0
+            )
+            eff_sl_base = avg_15m_sl if avg_15m_sl > 0.0 else avg_15m_cur
+            if eff_sl_base > 0.0:
+                vol_surge_15m = round(sliding_15m_vol / eff_sl_base, 2)
+        elif avg_15m_cur > 0.0 and cur_15m_vol > 0.0:
             vol_surge_15m = round(cur_15m_vol / avg_15m_cur, 2)
         if avg_15m_live > 0.0 and pace_vol > 0.0:
             live_pace = round(pace_vol / avg_15m_live, 2)
@@ -1101,6 +1130,7 @@ def build_live_watchlist_df(
     min_vol_surge: float = 0.0,
     search_query: str = "",
     sort_by: str = "Score (High→Low)",
+    vol_window_mode: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     Assemble the filterable, live-updating All-Day Watchlist table combining active v2 passes,
@@ -1153,6 +1183,11 @@ def build_live_watchlist_df(
     sector_chg_map: Dict[str, float] = s_state.get("sector_chg_map") or {}
     daily_prev_close_map: Dict[str, float] = s_state.get("daily_prev_close_map") or {}
     avg_bucket_map: Dict[str, Dict[str, float]] = s_state.get("avg_15m_vol_by_bucket") or {}
+    eff_vol_mode = (
+        VOL_WINDOW_FIXED
+        if str(vol_window_mode or s_state.get("vol_window_mode") or VOL_WINDOW_SLIDING).strip().lower() == VOL_WINDOW_FIXED
+        else VOL_WINDOW_SLIDING
+    )
     base_bundles: Dict[str, ArrayBundle] = s_state.get("intra_bundles") or {}
     bundles_merged = dict(base_bundles)
     if live_bundles:
@@ -1220,6 +1255,7 @@ def build_live_watchlist_df(
             fallback_day_open=(h_rec or {}).get("day_open"),
             fallback_avg_15m_vol_20d=(h_rec or {}).get("avg_15m_vol_20d"),
             fallback_avg_15m_by_bucket=(h_rec or {}).get("avg_15m_vol_by_bucket") or avg_bucket_map.get(tkr),
+            vol_window_mode=eff_vol_mode,
         )
         vol15 = (
             live_m["vol_surge_15m"]
