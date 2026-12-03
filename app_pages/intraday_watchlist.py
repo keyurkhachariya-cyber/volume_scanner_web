@@ -62,10 +62,10 @@ def _style_watchlist_signal(val: Any) -> str:
         return "color: #10b981; font-weight: 700;"
     if v in ("Active Breakout", "Near Trigger", "Passing Now"):
         return "color: #3b82f6; font-weight: 600;"
+    if v in ("Breakout Faded", "Setup Invalidated", "Pinned Watch", "Pinned · Above Trigger", "Pinned · Below SL"):
+        return "color: #f59e0b; font-weight: 600;"
     if v == "SL Breached":
         return "color: #ef4444; font-weight: 700;"
-    if v == "Pinned Watch":
-        return "color: #f59e0b; font-weight: 600;"
     return "color: #6b7280;"
 
 
@@ -292,8 +292,8 @@ with st.sidebar:
         min_excess_rs = st.number_input("Min Excess RS vs Nifty (%)", min_value=0.25, max_value=5.0, value=1.00, step=0.1, key="iw_min_rs")
         min_abs_move = st.number_input("Min absolute stock move (%)", min_value=0.0, max_value=3.0, value=0.50, step=0.1, key="iw_min_abs")
         block_headwind = st.checkbox("Block opposite sector headwind", value=True, key="iw_block_hw")
-        require_active_or = st.checkbox("Require active OR breakout post-10:00", value=True, key="iw_act_or")
-        allow_post_1430 = st.checkbox("Keep scanning after 14:30 IST (Monitor mode)", value=True, key="iw_post_1430")
+        require_active_or = st.checkbox("Require active OR breakout (09:30+)", value=True, key="iw_act_or")
+        allow_post_1430 = st.checkbox("Keep scanning up to 15:00 IST (vs 14:30 cutoff)", value=True, key="iw_post_1430")
         tp_r_mult = st.number_input("Target projection (R multiple)", min_value=0.0, max_value=5.0, value=2.0, step=0.5, key="iw_tp_r")
 
 pinned_list = watchlist_mod.parse_ticker_csv(pinned_raw)
@@ -304,7 +304,7 @@ base_cfg = ScreenerConfig(
     min_excess_rs_pct=float(min_excess_rs),
     min_abs_stock_chg_pct=float(min_abs_move),
     block_sector_headwind=bool(block_headwind),
-    require_active_or_after=(time(10, 0) if require_active_or else None),
+    require_active_or_after=(time(9, 30) if require_active_or else None),
     take_profit_r_mult=(float(tp_r_mult) if float(tp_r_mult) > 0.0 else None),
 )
 wl_cfg = watchlist_mod.build_watchlist_screener_config(
@@ -312,6 +312,9 @@ wl_cfg = watchlist_mod.build_watchlist_screener_config(
     max_display_items=int(max_candidates),
     max_per_sector=8,
     halt_after_1430=(not bool(allow_post_1430)),
+    block_opening_range=True,
+    block_mis_squareoff=True,
+    entry_cutoff_time=time(15, 0),
 )
 
 # Restore persisted today watchlist history on page open
@@ -449,6 +452,15 @@ def _render_live_watchlist_fragment() -> None:
                     merged_b = dict(st.session_state.get("iw_live_bundles") or {})
                     merged_b.update(live_b)
                     st.session_state.iw_live_bundles = merged_b
+                    if cur_hist:
+                        watchlist_mod.sync_watchlist_history_progression(
+                            history=cur_hist,
+                            target_day=(cur_state["target_day"] if cur_state else today_ist),
+                            eval_time=cur_now.time(),
+                            bundles=merged_b,
+                            candidates_map=(cur_state.get("candidates_map") if cur_state else None),
+                            log_dir=screener_paper.DEFAULT_PAPER_DIR,
+                        )
                 if live_ws_s:
                     st.session_state.iw_live_ws_status = live_ws_s
                 st.session_state.iw_last_tick_ts = pytime.time()
@@ -459,6 +471,11 @@ def _render_live_watchlist_fragment() -> None:
 
     if cur_state is not None:
         sm = cur_state["screener_out"]["payload"]["screener_metadata"]
+        nt_reasons = sm.get("no_trade_reasons") or []
+        if sm.get("trade_regime") == "NO_TRADE" and nt_reasons:
+            st.info(
+                f"New entries held ({', '.join(str(r) for r in nt_reasons)}) — live prices & existing watchlist signals continue updating."
+            )
         warns = cur_state.get("feed_warnings") or []
         if warns:
             with st.expander(f"Feed notices ({len(warns)})", expanded=False):

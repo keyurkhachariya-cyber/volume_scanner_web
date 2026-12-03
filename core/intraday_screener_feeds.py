@@ -83,6 +83,8 @@ _SECTOR_INDEX_MAP: Tuple[Tuple[str, str], ...] = (
     ("NIFTY INFRA", "INFRASTRUCTURE"),
     ("NIFTY CONSUMER DURABLES", "CONSUMER DURABLES"),
     ("NIFTY COMMODITIES", "COMMODITIES"),
+    ("NIFTY SERVICES SECTOR", "SERVICES"),
+    ("NIFTY INDIA CONSUMPTION", "CONSUMER SERVICES"),
 )
 
 _SECTOR_CSV_SLUGS: Tuple[Tuple[str, str], ...] = (
@@ -315,9 +317,10 @@ def fetch_nse_all_indices() -> Tuple[Dict[str, Dict[str, Any]], Optional[str]]:
         for item in rows:
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("index") or item.get("indexSymbol") or "").strip().upper()
-            if name:
-                out[name] = item
+            for key_field in ("index", "indexSymbol"):
+                name = str(item.get(key_field) or "").strip().upper()
+                if name and name not in out:
+                    out[name] = item
         return out, None
     except Exception as exc:
         return {}, f"NSE allIndices unavailable ({exc})"
@@ -1514,10 +1517,15 @@ def _collect_wss_intraday_and_depth(
             ws_bundles[ns_sym] = b
         q = stream.get_live_quote(ns_sym)
         if q and (q.get("best_bid") is not None or q.get("best_ask") is not None):
-            ws_depth[_strip_ns(ns_sym)] = {
-                "best_bid": _safe_float(q.get("best_bid")),
-                "best_ask": _safe_float(q.get("best_ask")),
-            }
+            raw_bid = _safe_float(q.get("best_bid"))
+            raw_ask = _safe_float(q.get("best_ask"))
+            bid_pos = raw_bid if (raw_bid is not None and raw_bid > 0.0) else None
+            ask_pos = raw_ask if (raw_ask is not None and raw_ask > 0.0) else None
+            if bid_pos is not None or ask_pos is not None:
+                ws_depth[_strip_ns(ns_sym)] = {
+                    "best_bid": bid_pos,
+                    "best_ask": ask_pos,
+                }
 
     status = dict(stream.get_status())
     status["mode"] = "wss" if status.get("ws_connected") else "wss_starting"
@@ -2043,13 +2051,24 @@ def collect_live_screener_inputs(
             depth_map = _fetch_upstox_depth_and_circuits(syms_ns, upstox_access_token)
         if not depth_map:
             depth_map = _fetch_nse_quote_depth_fallback(tickers, max_calls=12)
-        # Merge live WSS L1 bid/ask ticks over REST snapshots when present
+        # Merge live WSS L1 bid/ask ticks over REST snapshots only for positive prices
         for tkr, ws_q in ws_depth_map.items():
             merged = dict(depth_map.get(tkr) or {})
-            if ws_q.get("best_bid") is not None:
-                merged["best_bid"] = ws_q["best_bid"]
-            if ws_q.get("best_ask") is not None:
-                merged["best_ask"] = ws_q["best_ask"]
+            w_bid = _safe_float(ws_q.get("best_bid"))
+            w_ask = _safe_float(ws_q.get("best_ask"))
+            if w_bid is not None and w_bid > 0.0:
+                merged["best_bid"] = w_bid
+            if w_ask is not None and w_ask > 0.0:
+                merged["best_ask"] = w_ask
+            if (
+                merged.get("best_bid") is not None
+                and merged.get("best_ask") is not None
+                and float(merged["best_ask"]) < float(merged["best_bid"])
+            ):
+                if w_bid is not None and w_bid > 0.0 and (w_ask is None or w_ask <= 0.0):
+                    merged["best_ask"] = None
+                elif w_ask is not None and w_ask > 0.0 and (w_bid is None or w_bid <= 0.0):
+                    merged["best_bid"] = None
             depth_map[tkr] = merged
 
     manual_cat_norm = {
@@ -2162,6 +2181,7 @@ def collect_live_screener_inputs(
         "macro": macro,
         "candidates": candidates,
         "intra_bundles": intra_bundles,
+        "sector_chg_map": sector_chg_map,
         "feed_warnings": feed_warnings,
         "ws_status": ws_status,
     }

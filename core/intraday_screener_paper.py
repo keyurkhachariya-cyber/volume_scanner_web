@@ -255,21 +255,43 @@ def clear_radar_history(
         p.unlink()
 
 
+def save_radar_history(
+    target_day: date,
+    history: Dict[str, Dict[str, Any]],
+    log_dir: Path = DEFAULT_PAPER_DIR,
+    store_name: str = "radar_history",
+) -> None:
+    """Persist daily sighting/watchlist history dictionary (`<store_name>_YYYY-MM-DD.json`)."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    out_path = log_dir / f"{store_name}_{target_day.isoformat()}.json"
+    out_path.write_text(json.dumps(history, indent=2, default=str), encoding="utf-8")
+
+
 def record_radar_sightings(
     target_day: date,
     watchlist: List[Dict[str, Any]],
     seen_at: datetime,
     log_dir: Path = DEFAULT_PAPER_DIR,
     store_name: str = "radar_history",
+    candidate_extras: Optional[Dict[str, Dict[str, Any]]] = None,
+    audit_reasons_by_ticker: Optional[Dict[str, List[str]]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Record/update first-seen & active-streak IST timestamps for qualifying picks.
     Preserves `first_seen_at` & `first_seen_ltp` from the earliest time a stock qualified
-    on `target_day`, tracks continuous streaks if a symbol drops & re-enters, and persists
-    into `<store_name>_YYYY-MM-DD.json`.
+    on `target_day`, tracks continuous streaks and baseline/progression metadata, and
+    persists into `<store_name>_YYYY-MM-DD.json`.
     """
     log_dir.mkdir(parents=True, exist_ok=True)
     history = load_radar_history(target_day=target_day, log_dir=log_dir, store_name=store_name)
+    extras_norm = {
+        _strip_ns(str(k)): v for k, v in (candidate_extras or {}).items() if isinstance(v, dict)
+    }
+    audit_norm = (
+        {_strip_ns(str(k)): list(v) for k, v in audit_reasons_by_ticker.items()}
+        if isinstance(audit_reasons_by_ticker, dict)
+        else None
+    )
 
     seen_ist = seen_at.astimezone(IST) if seen_at.tzinfo is not None else seen_at
     time_full = f"{seen_ist.strftime('%H:%M:%S')} IST"
@@ -286,6 +308,7 @@ def record_radar_sightings(
 
         dg = item.get("diagnostics") or {}
         ep = item.get("execution_parameters") or {}
+        extra = extras_norm.get(tkr, {})
         ltp_now = float(dg.get("ltp") or 0.0)
         trig = float(ep.get("entry_trigger_price") or 0.0)
         sl_px = float(ep.get("stop_loss_price") or 0.0)
@@ -308,6 +331,21 @@ def record_radar_sightings(
                 "entry_trigger": round(trig, 2) if trig > 0 else None,
                 "stop_loss": round(sl_px, 2) if sl_px > 0 else None,
                 "target_price": round(tp_px, 2) if tp_px > 0 else None,
+                "prev_close": extra.get("prev_close"),
+                "day_open": extra.get("day_open"),
+                "sector_index_chg_pct": extra.get("sector_index_chg_pct"),
+                "avg_15m_vol_20d": extra.get("avg_15m_vol_20d"),
+                "live_vol_pace_ratio": extra.get("live_vol_pace_ratio"),
+                "last_rejection_reasons": [],
+                "triggered": False,
+                "triggered_at": None,
+                "triggered_ltp": None,
+                "target_hit": False,
+                "target_hit_at": None,
+                "target_hit_ltp": None,
+                "sl_breached": False,
+                "sl_breached_at": None,
+                "peak_fav_ltp": round(ltp_now, 2) if ltp_now > 0 else None,
                 "vwap": dg.get("vwap"),
                 "or_high": dg.get("or_high"),
                 "or_low": dg.get("or_low"),
@@ -327,12 +365,21 @@ def record_radar_sightings(
             prev["last_seen_hhmm"] = time_hhmm
             if ltp_now > 0:
                 prev["last_ltp"] = round(ltp_now, 2)
-            if trig > 0:
-                prev["entry_trigger"] = round(trig, 2)
-            if sl_px > 0:
-                prev["stop_loss"] = round(sl_px, 2)
-            if tp_px > 0:
-                prev["target_price"] = round(tp_px, 2)
+            # Lock original setup levels once the entry trigger has fired on the day
+            if not prev.get("triggered"):
+                if trig > 0:
+                    prev["entry_trigger"] = round(trig, 2)
+                if sl_px > 0:
+                    prev["stop_loss"] = round(sl_px, 2)
+                if tp_px > 0:
+                    prev["target_price"] = round(tp_px, 2)
+            for ext_k in ("prev_close", "day_open", "sector_index_chg_pct", "avg_15m_vol_20d", "live_vol_pace_ratio"):
+                if extra.get(ext_k) is not None:
+                    prev[ext_k] = extra.get(ext_k)
+            prev["last_rejection_reasons"] = []
+            prev.setdefault("triggered", False)
+            prev.setdefault("target_hit", False)
+            prev.setdefault("sl_breached", False)
             for src_k in ("vwap", "or_high", "or_low", "vol_surge_15m", "excess_rs_pct", "rel_atr_pct", "catalyst_tag"):
                 if dg.get(src_k) is not None:
                     prev[src_k] = dg.get(src_k)
@@ -343,9 +390,18 @@ def record_radar_sightings(
     for k, rec in history.items():
         if k not in seen_keys and isinstance(rec, dict):
             rec["active_now"] = False
+            t_u = _strip_ns(str(rec.get("ticker") or k.split("__", 1)[0]))
+            extra = extras_norm.get(t_u, {})
+            for ext_k in ("prev_close", "day_open", "sector_index_chg_pct", "avg_15m_vol_20d", "live_vol_pace_ratio"):
+                if extra.get(ext_k) is not None:
+                    rec[ext_k] = extra.get(ext_k)
+            if audit_norm is not None:
+                if t_u in audit_norm:
+                    rec["last_rejection_reasons"] = audit_norm[t_u]
+                else:
+                    rec["last_rejection_reasons"] = ["ROTATED_OUT_OF_SCAN_POOL"]
 
-    out_path = log_dir / f"{store_name}_{target_day.isoformat()}.json"
-    out_path.write_text(json.dumps(history, indent=2, default=str), encoding="utf-8")
+    save_radar_history(target_day=target_day, history=history, log_dir=log_dir, store_name=store_name)
     return history
 
 

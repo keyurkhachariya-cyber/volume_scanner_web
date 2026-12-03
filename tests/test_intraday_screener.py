@@ -2620,6 +2620,295 @@ class TestIntradayScreenerUI(unittest.TestCase):
                 self.assertTrue(bool(at2.session_state["iw_auto_scan"]))
                 self.assertEqual(int(at2.session_state["iw_tick_sec"]), 1)
 
+    def test_v2_1_session_entry_window_blocks_opening_range_mis_squareoff_and_cutoff(self):
+        import core.intraday_watchlist as iwl
+
+        cands = [_make_valid_candidate("FORTIS", "HEALTHCARE"), _make_valid_candidate("BIOCON", "PHARMA")]
+        wl_cfg = iwl.build_watchlist_screener_config(
+            base_cfg=isc.ScreenerConfig(require_active_or_after=time(9, 30)),
+            halt_after_1430=False,
+        )
+
+        # 09:22 IST (SESSION_OPENING_RANGE) -> blocked by SESSION_OPENING_RANGE_HOLD
+        out_0922 = isc.run_intraday_screener(
+            cands, macro=_make_macro(), config=wl_cfg, now_ist=datetime(2026, 12, 3, 9, 22), holidays_set=set()
+        )
+        self.assertEqual(out_0922["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+        self.assertEqual(out_0922["payload"]["watchlist"], [])
+        self.assertTrue(any("SESSION_OPENING_RANGE_HOLD" in r for r in out_0922["payload"]["screener_metadata"]["no_trade_reasons"]))
+
+        # 15:02 IST (>= 15:00 cutoff) -> blocked by AFTER_NEW_ENTRY_CUTOFF
+        out_1502 = isc.run_intraday_screener(
+            cands, macro=_make_macro(), config=wl_cfg, now_ist=datetime(2026, 12, 3, 15, 2), holidays_set=set()
+        )
+        self.assertEqual(out_1502["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+        self.assertTrue(any("AFTER_NEW_ENTRY_CUTOFF" in r for r in out_1502["payload"]["screener_metadata"]["no_trade_reasons"]))
+
+        # 15:15 IST (SESSION_MIS_SQUAREOFF) -> blocked by SESSION_MIS_SQUAREOFF_FREEZE
+        out_1515 = isc.run_intraday_screener(
+            cands, macro=_make_macro(), config=wl_cfg, now_ist=datetime(2026, 12, 3, 15, 15), holidays_set=set()
+        )
+        self.assertEqual(out_1515["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+        self.assertTrue(any("SESSION_MIS_SQUAREOFF_FREEZE" in r for r in out_1515["payload"]["screener_metadata"]["no_trade_reasons"]))
+
+        # 09:36 IST: active OR breakout passes, pre-breakout VEDL (ltp < or_high) is blocked from 09:30 onward
+        pre_or_cand = _make_valid_candidate("VEDL", "METALS", ltp=978.0, pullback_5m_low=974.5)
+        out_0936 = isc.run_intraday_screener(
+            [cands[0], pre_or_cand],
+            macro=_make_macro(),
+            config=wl_cfg,
+            now_ist=datetime(2026, 12, 3, 9, 36),
+            holidays_set=set(),
+        )
+        self.assertEqual(out_0936["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_ACTIVE)
+        self.assertEqual([w["ticker"] for w in out_0936["payload"]["watchlist"]], ["FORTIS"])
+        vedl_aud = [a for a in out_0936["audit_rows"] if a["ticker"] == "VEDL"][0]
+        self.assertIn("LTP_BELOW_OR_HIGH", vedl_aud["rejection_reasons"])
+
+        # 16:00 IST (SESSION_MARKET_CLOSED replay) remains ACTIVE for post-close analysis
+        out_1600 = isc.run_intraday_screener(
+            cands, macro=_make_macro(), config=wl_cfg, now_ist=datetime(2026, 12, 3, 16, 0), holidays_set=set()
+        )
+        self.assertEqual(out_1600["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_ACTIVE)
+        self.assertEqual(len(out_1600["payload"]["watchlist"]), 2)
+
+    def test_v2_1_wss_zero_bid_ask_sanitized_and_all_indices_dual_keys(self):
+        from providers import YahooProvider
+
+        today = date(2026, 12, 3)
+        now_ist = IST.localize(datetime(2026, 12, 3, 15, 32))
+        t_ms = str(int(now_ist.timestamp() * 1000))
+
+        # 1. WSS stream emitting bidP=0.0, askP=0.0 must not inject INVALID_BID_ASK_DEPTH
+        u_stream = UpstoxMarketStream("tok_zero_depth", {"NSE_EQ|INE002": "RELIANCE.NS"})
+        u_stream._connected = True
+        u_stream._started = True
+        u_stream.seed_symbol_intraday_ohlc(
+            today,
+            "RELIANCE.NS",
+            {
+                "ts_sec": np.array([ist_epoch_sec(today, time(9, 15))], dtype=np.int64),
+                "open": np.array([1365.0]),
+                "high": np.array([1368.0]),
+                "low": np.array([1364.0]),
+                "close": np.array([1367.0]),
+                "volume": np.array([15000.0]),
+            },
+        )
+        u_stream._on_message(
+            {
+                "currentTs": t_ms,
+                "feeds": {
+                    "NSE_EQ|INE002": {
+                        "fullFeed": {
+                            "marketFF": {
+                                "ltpc": {"ltp": 1335.7, "ltt": t_ms},
+                                "marketLevel": {"bidAskQuote": [{"bidP": 0.0, "bidQ": 0, "askP": 0.0, "askQ": 0}]},
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        up_prov = UpstoxProvider(access_token="tok_zero_depth", use_live_ws=True)
+        with (
+            patch("core.intraday_screener_feeds.is_wss_active_window", return_value=True),
+            patch("core.intraday_screener_feeds.resolve_instrument_keys", return_value=({"RELIANCE.NS": "NSE_EQ|INE002"}, {"NSE_EQ|INE002": "RELIANCE.NS"})),
+            patch("core.intraday_screener_feeds.get_or_start_upstox_stream", return_value=u_stream),
+        ):
+            _, ws_depth, _, _ = isf._collect_wss_intraday_and_depth(
+                provider=up_prov,
+                hist_provider=YahooProvider(),
+                syms_ns=["RELIANCE.NS"],
+                target_day=today,
+                now_ist=now_ist,
+            )
+        self.assertNotIn("RELIANCE", ws_depth)
+        cand = _make_valid_candidate("RELIANCE", "ENERGY", best_bid=None, best_ask=None)
+        s2_ok, s2_reasons, _ = isc.evaluate_stage2_microstructure(cand, isc.ScreenerConfig())
+        self.assertTrue(s2_ok)
+        self.assertNotIn("INVALID_BID_ASK_DEPTH", s2_reasons)
+
+        # 2. fetch_nse_all_indices indexes both index & indexSymbol -> FINANCIAL SERVICES & INFRASTRUCTURE resolve
+        fake_all_indices = {
+            "data": [
+                {"index": "NIFTY FINANCIAL SERVICES", "indexSymbol": "NIFTY FIN SERVICE", "percentChange": -0.82},
+                {"index": "NIFTY INFRASTRUCTURE", "indexSymbol": "NIFTY INFRA", "percentChange": -0.55},
+                {"index": "NIFTY SERVICES SECTOR", "indexSymbol": "NIFTY SERV SECTOR", "percentChange": 0.65},
+            ]
+        }
+        with (
+            patch("core.intraday_screener_feeds._fetch_nse_endpoint", return_value=fake_all_indices),
+            patch(
+                "core.intraday_screener_feeds._read_daily_json_cache",
+                return_value={"BSE": "FINANCIAL SERVICES", "BEL": "INFRASTRUCTURE", "CMPDI": "SERVICES"},
+            ),
+        ):
+            all_idx, idx_err = isf.fetch_nse_all_indices()
+            self.assertIsNone(idx_err)
+            _, sec_chg, _ = isf.fetch_nse_sector_map(today=today, all_indices=all_idx)
+        self.assertAlmostEqual(sec_chg["FINANCIAL SERVICES"], -0.82, places=2)
+        self.assertAlmostEqual(sec_chg["INFRASTRUCTURE"], -0.55, places=2)
+        self.assertAlmostEqual(sec_chg["SERVICES"], 0.65, places=2)
+
+    def test_v2_1_watchlist_rotated_out_persistence_signal_latching_and_status_accuracy(self):
+        import core.intraday_watchlist as iwl
+
+        target_day = date(2026, 12, 3)
+        c_cmpdi = _make_valid_candidate("CMPDI", "SERVICES", avg_15m_vol_20d=25_000.0, current_15m_volume=60_000.0, sector_index_chg_pct=0.65)
+        c_fade = _make_valid_candidate("RADICO_FADE", "FMCG", avg_15m_vol_20d=25_000.0, current_15m_volume=60_000.0, sector_index_chg_pct=0.45)
+        c_vedl_pre = _make_valid_candidate("VEDL_SL", "METALS", ltp=978.0, pullback_5m_low=974.5, sector_index_chg_pct=0.50)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Scan 0 (09:36 with pre-breakout allowed to capture VEDL_SL before OR break)
+            inp0 = {
+                "target_day": target_day,
+                "cutoff_time": time(9, 36),
+                "is_replay": False,
+                "intra_interval": "1m",
+                "macro": _make_macro(),
+                "candidates": [c_vedl_pre],
+                "intra_bundles": {},
+                "sector_chg_map": {"METALS": 0.50},
+                "feed_warnings": [],
+                "ws_status": {},
+            }
+            cfg0 = iwl.build_watchlist_screener_config(base_cfg=isc.ScreenerConfig(require_active_or_after=time(10, 0)))
+            with patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=inp0):
+                iwl.run_watchlist_scan(
+                    provider=None,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    cfg=cfg0,
+                    now_ist=datetime(2026, 12, 3, 9, 36),
+                    holidays_set=set(),
+                    log_dir=tmp_dir,
+                )
+
+            # Scan 1 (11:38): CMPDI & RADICO_FADE pass
+            inp1 = {
+                "target_day": target_day,
+                "cutoff_time": time(11, 38),
+                "is_replay": False,
+                "intra_interval": "1m",
+                "macro": _make_macro(),
+                "candidates": [c_cmpdi, c_fade],
+                "intra_bundles": {},
+                "sector_chg_map": {"SERVICES": 0.65, "FMCG": 0.45, "METALS": 0.50},
+                "feed_warnings": [],
+                "ws_status": {},
+            }
+            cfg_std = iwl.build_watchlist_screener_config(
+                base_cfg=isc.ScreenerConfig(require_active_or_after=time(9, 30)),
+                halt_after_1430=False,
+            )
+            with patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=inp1):
+                iwl.run_watchlist_scan(
+                    provider=None,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    cfg=cfg_std,
+                    now_ist=datetime(2026, 12, 3, 11, 38),
+                    holidays_set=set(),
+                    log_dir=tmp_dir,
+                )
+
+            # Scan 2 (14:30): All 3 rotated out of Top-50 movers; only BIOCON + pinned AXISPIN in pool
+            c_biocon = _make_valid_candidate("BIOCON", "PHARMA")
+            c_pin = _make_valid_candidate("AXISPIN", "BANKING", ltp=950.0, stock_chg_pct=0.0, sector_index_chg_pct=-0.90)
+            inp2 = {
+                "target_day": target_day,
+                "cutoff_time": time(14, 30),
+                "is_replay": False,
+                "intra_interval": "1m",
+                "macro": _make_macro(),
+                "candidates": [c_biocon, c_pin],
+                "intra_bundles": {},
+                "sector_chg_map": {"SERVICES": 0.65, "FMCG": 0.45, "METALS": 0.50, "PHARMA": 0.76, "BANKING": -0.90},
+                "feed_warnings": [],
+                "ws_status": {},
+            }
+            with patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=inp2):
+                res2 = iwl.run_watchlist_scan(
+                    provider=None,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    pinned_tickers=["AXISPIN"],
+                    cfg=cfg_std,
+                    now_ist=datetime(2026, 12, 3, 14, 30),
+                    holidays_set=set(),
+                    log_dir=tmp_dir,
+                )
+
+            # 1m bars at 14:32:
+            # - CMPDI hit 1002 (> TP 996.85) at 14:04, then faded below VWAP to 984.0 -> stays latched "Hit Target (2R)"
+            # - RADICO_FADE triggered at 11:38, never touched TP 996.85, faded below VWAP to 983.0 -> "Breakout Faded"
+            # - VEDL_SL never broke trigger 980.05 before dropping to 969.0 (<= SL 971.65) -> "Setup Invalidated"
+            live_bars = {
+                "CMPDI.NS": {
+                    "ts_sec": np.array([
+                        ist_epoch_sec(target_day, time(9, 15)),
+                        ist_epoch_sec(target_day, time(11, 38)),
+                        ist_epoch_sec(target_day, time(14, 4)),
+                        ist_epoch_sec(target_day, time(14, 30)),
+                        ist_epoch_sec(target_day, time(14, 31)),
+                    ], dtype=np.int64),
+                    "open": np.array([965.0, 982.0, 999.0, 985.0, 984.5]),
+                    "high": np.array([979.0, 986.0, 1002.0, 986.0, 985.0]),
+                    "low": np.array([964.0, 981.0, 998.0, 983.5, 983.5]),
+                    "close": np.array([975.0, 985.0, 1001.0, 984.0, 984.0]),
+                    "volume": np.array([10_000.0, 20_000.0, 300_000.0, 15_000.0, 12_000.0]),
+                },
+                "RADICO_FADE.NS": {
+                    "ts_sec": np.array([
+                        ist_epoch_sec(target_day, time(9, 15)),
+                        ist_epoch_sec(target_day, time(11, 38)),
+                        ist_epoch_sec(target_day, time(14, 4)),
+                        ist_epoch_sec(target_day, time(14, 30)),
+                        ist_epoch_sec(target_day, time(14, 31)),
+                    ], dtype=np.int64),
+                    "open": np.array([965.0, 982.0, 991.0, 984.0, 983.5]),
+                    "high": np.array([979.0, 986.0, 992.5, 984.5, 984.0]),
+                    "low": np.array([964.0, 981.0, 990.0, 982.5, 982.5]),
+                    "close": np.array([975.0, 985.0, 991.5, 983.0, 983.0]),
+                    "volume": np.array([10_000.0, 20_000.0, 300_000.0, 15_000.0, 12_000.0]),
+                },
+                "VEDL_SL.NS": {
+                    "ts_sec": np.array([
+                        ist_epoch_sec(target_day, time(9, 15)),
+                        ist_epoch_sec(target_day, time(9, 36)),
+                        ist_epoch_sec(target_day, time(9, 45)),
+                    ], dtype=np.int64),
+                    "open": np.array([965.0, 978.0, 974.0]),
+                    "high": np.array([979.0, 979.5, 974.5]),
+                    "low": np.array([964.0, 977.0, 968.5]),
+                    "close": np.array([975.0, 978.0, 969.0]),
+                    "volume": np.array([10_000.0, 12_000.0, 20_000.0]),
+                },
+            }
+            df = iwl.build_live_watchlist_df(
+                scan_state=res2,
+                history=res2["history"],
+                pinned_tickers=["AXISPIN"],
+                live_bundles=live_bars,
+                eval_time=time(14, 31),
+            )
+            by_tkr = {r["Ticker"]: r for _, r in df.iterrows()}
+
+            cmpdi_r = by_tkr["CMPDI"]
+            self.assertEqual(cmpdi_r["Signal Status"], "Hit Target (2R)")
+            self.assertAlmostEqual(float(cmpdi_r["% Chg"]), 2.50, places=2)  # (984-960)/960*100
+            self.assertAlmostEqual(float(cmpdi_r["Sector %"]), 0.65, places=2)
+            self.assertIsNotNone(cmpdi_r["Live Pace ×"])
+            self.assertIn("ROTATED_OUT_OF_SCAN_POOL", cmpdi_r["Filter Notes"])
+
+            fade_r = by_tkr["RADICO_FADE"]
+            self.assertEqual(fade_r["Signal Status"], "Breakout Faded")
+
+            vedl_r = by_tkr["VEDL_SL"]
+            self.assertEqual(vedl_r["Signal Status"], "Setup Invalidated")
+
+            pin_r = by_tkr["AXISPIN"]
+            self.assertEqual(pin_r["Signal Status"], "Pinned · Below SL")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

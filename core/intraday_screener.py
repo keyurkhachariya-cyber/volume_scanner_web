@@ -123,7 +123,10 @@ class ScreenerConfig:
     # Stage 5: Regime & Entry/SL/Target defaults
     min_nifty_range_pct: float = 0.30
     max_vix_spike_pct: float = 8.0
+    block_new_entries_in_opening_range: bool = True
     block_new_entries_in_manage_only: bool = True
+    block_new_entries_in_mis_squareoff: bool = True
+    new_entry_cutoff_time: Optional[time] = time(15, 0)
     min_atr_sl_mult: float = 0.35
     max_atr_sl_mult: float = 1.00
     max_entry_chase_pct: float = 0.15
@@ -994,6 +997,7 @@ def evaluate_trade_regime(
     macro: MacroSnapshot,
     cfg: ScreenerConfig,
     session_info: Optional[SessionStateInfo] = None,
+    eval_time: Optional[time] = None,
 ) -> Tuple[str, List[str]]:
     """Evaluate Stage 5 NO_TRADE regime triggers."""
     triggers: List[str] = []
@@ -1001,10 +1005,30 @@ def evaluate_trade_regime(
         triggers.append(f"PASSING_CANDIDATES_LT_{cfg.min_watchlist_size} ({passing_count})")
     if (
         session_info is not None
+        and session_info.state == SESSION_OPENING_RANGE
+        and cfg.block_new_entries_in_opening_range
+    ):
+        triggers.append("SESSION_OPENING_RANGE_HOLD (09:15-09:30 IST)")
+    if (
+        session_info is not None
         and session_info.state == SESSION_MANAGE_ONLY
         and cfg.block_new_entries_in_manage_only
     ):
         triggers.append("SESSION_MANAGE_ONLY_NO_NEW_ENTRIES (14:30-15:10 IST)")
+    if (
+        session_info is not None
+        and session_info.state == SESSION_MIS_SQUAREOFF
+        and cfg.block_new_entries_in_mis_squareoff
+    ):
+        triggers.append("SESSION_MIS_SQUAREOFF_FREEZE (15:10-15:20 IST)")
+    if (
+        cfg.new_entry_cutoff_time is not None
+        and session_info is not None
+        and session_info.state in (SESSION_ACTIVE_MONITORING, SESSION_MANAGE_ONLY)
+        and eval_time is not None
+        and eval_time >= cfg.new_entry_cutoff_time
+    ):
+        triggers.append(f"AFTER_NEW_ENTRY_CUTOFF ({cfg.new_entry_cutoff_time.strftime('%H:%M')} IST)")
     if macro.nifty_range_pct is not None and macro.nifty_range_pct <= cfg.min_nifty_range_pct:
         triggers.append(
             f"NIFTY_RANGE_LE_{cfg.min_nifty_range_pct:.2f}PCT ({macro.nifty_range_pct:.2f}% in {macro.nifty_range_window})"
@@ -1161,6 +1185,7 @@ def run_intraday_screener(
         macro=macro_resolved,
         cfg=cfg,
         session_info=session_info,
+        eval_time=eval_time,
     )
 
     watchlist_json: List[Dict[str, Any]] = []
