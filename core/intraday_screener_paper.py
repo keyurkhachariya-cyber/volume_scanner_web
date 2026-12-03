@@ -13,8 +13,10 @@ from __future__ import annotations
 
 from datetime import date, datetime, time
 import json
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+import threading
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -72,6 +74,27 @@ PAPER_EVENT_COLUMNS: List[str] = [
 _ACTIVE_ENTRY_START = time(9, 35)
 _ACTIVE_ENTRY_CUTOFF = time(14, 30)
 _MIS_SQUAREOFF_TIME = time(15, 10)
+_RADAR_IO_LOCK = threading.RLock()
+
+WATCHLIST_ACTION_COLUMNS: List[str] = [
+    "Action_At",
+    "Date",
+    "Event_Type",
+    "Ticker",
+    "Direction",
+    "Sector",
+    "Price",
+    "Pct_Chg",
+    "VWAP",
+    "Excess_RS",
+    "Vol_Surge_15m",
+    "Score",
+    "Entry_Trigger",
+    "Stop_Loss",
+    "Target_Price",
+    "Reason_Or_Notes",
+    "Source",
+]
 
 
 def _strip_ns(sym: str) -> str:
@@ -233,15 +256,16 @@ def load_radar_history(
     log_dir: Path = DEFAULT_PAPER_DIR,
     store_name: str = "radar_history",
 ) -> Dict[str, Dict[str, Any]]:
-    """Load persisted daily sighting timestamps (`<store_name>_YYYY-MM-DD.json`)."""
+    """Load persisted daily sighting timestamps (`<store_name>_YYYY-MM-DD.json`) thread-safely."""
     p = log_dir / f"{store_name}_{target_day.isoformat()}.json"
-    if not p.exists():
-        return {}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    with _RADAR_IO_LOCK:
+        if not p.exists():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 
 def clear_radar_history(
@@ -251,8 +275,9 @@ def clear_radar_history(
 ) -> None:
     """Clear the persisted daily sighting timeline for `target_day`."""
     p = log_dir / f"{store_name}_{target_day.isoformat()}.json"
-    if p.exists():
-        p.unlink()
+    with _RADAR_IO_LOCK:
+        if p.exists():
+            p.unlink()
 
 
 def save_radar_history(
@@ -261,10 +286,13 @@ def save_radar_history(
     log_dir: Path = DEFAULT_PAPER_DIR,
     store_name: str = "radar_history",
 ) -> None:
-    """Persist daily sighting/watchlist history dictionary (`<store_name>_YYYY-MM-DD.json`)."""
-    log_dir.mkdir(parents=True, exist_ok=True)
-    out_path = log_dir / f"{store_name}_{target_day.isoformat()}.json"
-    out_path.write_text(json.dumps(history, indent=2, default=str), encoding="utf-8")
+    """Atomically persist daily sighting/watchlist history (`<store_name>_YYYY-MM-DD.json`)."""
+    with _RADAR_IO_LOCK:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        out_path = log_dir / f"{store_name}_{target_day.isoformat()}.json"
+        tmp_path = out_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(history, indent=2, default=str), encoding="utf-8")
+        os.replace(tmp_path, out_path)
 
 
 def record_radar_sightings(
@@ -401,8 +429,113 @@ def record_radar_sightings(
                 else:
                     rec["last_rejection_reasons"] = ["ROTATED_OUT_OF_SCAN_POOL"]
 
-    save_radar_history(target_day=target_day, history=history, log_dir=log_dir, store_name=store_name)
+    with _RADAR_IO_LOCK:
+        save_radar_history(target_day=target_day, history=history, log_dir=log_dir, store_name=store_name)
     return history
+
+
+def watchlist_actions_path(target_day: date, log_dir: Optional[Path] = None) -> Path:
+    """Path to human-readable daily Watchlist action journal CSV (`watchlist_actions_YYYY-MM-DD.csv`)."""
+    base = log_dir if log_dir is not None else DEFAULT_PAPER_DIR
+    return base / f"watchlist_actions_{target_day.isoformat()}.csv"
+
+
+def watchlist_decisions_path(target_day: date, log_dir: Optional[Path] = None) -> Path:
+    """Path to full audit Watchlist decision & event log JSONL (`watchlist_decisions_YYYY-MM-DD.jsonl`)."""
+    base = log_dir if log_dir is not None else DEFAULT_PAPER_DIR
+    return base / f"watchlist_decisions_{target_day.isoformat()}.jsonl"
+
+
+def load_watchlist_actions(target_day: date, log_dir: Optional[Path] = None) -> pd.DataFrame:
+    """Load `watchlist_actions_YYYY-MM-DD.csv` thread-safely."""
+    p = watchlist_actions_path(target_day, log_dir=log_dir)
+    with _RADAR_IO_LOCK:
+        if not p.exists():
+            return pd.DataFrame(columns=WATCHLIST_ACTION_COLUMNS)
+        try:
+            df = pd.read_csv(p)
+        except Exception:
+            return pd.DataFrame(columns=WATCHLIST_ACTION_COLUMNS)
+    for col in WATCHLIST_ACTION_COLUMNS:
+        if col not in df.columns:
+            df[col] = None
+    return df[WATCHLIST_ACTION_COLUMNS]
+
+
+def append_watchlist_actions(
+    target_day: date,
+    actions: Sequence[Dict[str, Any]],
+    log_dir: Optional[Path] = None,
+) -> int:
+    """Thread-safely append structured watchlist action rows into `watchlist_actions_YYYY-MM-DD.csv`."""
+    if not actions:
+        return 0
+    base = log_dir if log_dir is not None else DEFAULT_PAPER_DIR
+    p = watchlist_actions_path(target_day, log_dir=base)
+    day_iso = target_day.isoformat()
+    norm_rows: List[Dict[str, Any]] = []
+    for raw in actions:
+        row = {col: raw.get(col) for col in WATCHLIST_ACTION_COLUMNS}
+        if not row.get("Date"):
+            row["Date"] = day_iso
+        norm_rows.append(row)
+
+    new_df = pd.DataFrame(norm_rows, columns=WATCHLIST_ACTION_COLUMNS)
+    with _RADAR_IO_LOCK:
+        base.mkdir(parents=True, exist_ok=True)
+        cur_df = load_watchlist_actions(target_day, log_dir=base)
+        combined = pd.concat([cur_df, new_df], ignore_index=True) if not cur_df.empty else new_df
+        tmp_p = p.with_suffix(".csv.tmp")
+        combined.to_csv(tmp_p, index=False)
+        os.replace(tmp_p, p)
+    return len(norm_rows)
+
+
+def append_watchlist_decision(
+    target_day: date,
+    record: Dict[str, Any],
+    log_dir: Optional[Path] = None,
+) -> None:
+    """Thread-safely append one JSON decision/event record into `watchlist_decisions_YYYY-MM-DD.jsonl`."""
+    base = log_dir if log_dir is not None else DEFAULT_PAPER_DIR
+    p = watchlist_decisions_path(target_day, log_dir=base)
+    payload = json.dumps(record, default=str, separators=(",", ":"))
+    with _RADAR_IO_LOCK:
+        base.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(payload + "\n")
+
+
+def load_watchlist_decisions(target_day: date, log_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Read all recorded JSONL decision/event objects for `target_day`."""
+    p = watchlist_decisions_path(target_day, log_dir=log_dir)
+    out: List[Dict[str, Any]] = []
+    with _RADAR_IO_LOCK:
+        if not p.exists():
+            return out
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            return out
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def clear_watchlist_journal(target_day: date, log_dir: Optional[Path] = None) -> None:
+    """Delete both `watchlist_actions_YYYY-MM-DD.csv` and `watchlist_decisions_YYYY-MM-DD.jsonl`."""
+    with _RADAR_IO_LOCK:
+        for p in (watchlist_actions_path(target_day, log_dir=log_dir), watchlist_decisions_path(target_day, log_dir=log_dir)):
+            if p.exists():
+                p.unlink()
 
 
 def radar_history_to_df(

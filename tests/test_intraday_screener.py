@@ -2909,6 +2909,279 @@ class TestIntradayScreenerUI(unittest.TestCase):
             pin_r = by_tkr["AXISPIN"]
             self.assertEqual(pin_r["Signal Status"], "Pinned · Below SL")
 
+    def test_watchlist_background_step_and_decision_action_journal(self):
+        import core.watchlist_background as wbg
+
+        target_day = date(2026, 12, 3)
+        c_pass = _make_valid_candidate("FORTIS", "HEALTHCARE")
+        c_fail = _make_valid_candidate("BADVOL", "IT", current_15m_volume=10_000.0, avg_15m_vol_20d=300_000.0)
+        cfg_dict = wbg.load_runner_config(log_dir=Path(tempfile.gettempdir()) / "nonexistent_wl_cfg")
+        cfg_dict.update({"data_source": "Yahoo Finance", "use_live_ws": False, "scan_interval_sec": 120, "tick_interval_sec": 2, "pinned_tickers": ""})
+
+        # Reset module-level singleton state cleanly for isolated test
+        with wbg._BG_LOCK:
+            wbg._BG_STATE["scan_state"] = None
+            wbg._BG_STATE["live_bundles"] = {}
+            wbg._BG_STATE["session_cache"] = {}
+            wbg._BG_STATE["last_scan_ts"] = 0.0
+            wbg._BG_STATE["last_tick_ts"] = 0.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            try:
+                # 1. Pre-ORB window (09:22) logs SESSION_HOLD once without duplicating on repeat hold scans
+                inp_hold = {
+                    "target_day": target_day,
+                    "cutoff_time": time(9, 22),
+                    "is_replay": False,
+                    "intra_interval": "1m",
+                    "macro": _make_macro(),
+                    "candidates": [c_pass, c_fail],
+                    "intra_bundles": {},
+                    "sector_chg_map": {},
+                    "feed_warnings": [],
+                    "ws_status": {},
+                }
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=True),
+                    patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=inp_hold),
+                ):
+                    r_h1 = wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 3, 9, 22)),
+                        force_scan=True,
+                        log_dir=tmp_dir,
+                        now_mono=100.0,
+                    )
+                    self.assertEqual(r_h1["status"], "SCANNED")
+                    r_h2 = wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 3, 9, 24)),
+                        force_scan=True,
+                        log_dir=tmp_dir,
+                        now_mono=230.0,
+                    )
+                    self.assertEqual(r_h2["status"], "SCANNED")
+
+                df_hold = isp.load_watchlist_actions(target_day, log_dir=tmp_dir)
+                self.assertEqual(int((df_hold["Event_Type"] == "SESSION_HOLD").sum()), 1)
+
+                # 2. Active scan at 10:05 qualifies & triggers FORTIS, logs BADVOL rejection in decisions JSONL
+                inp_active = {
+                    "target_day": target_day,
+                    "cutoff_time": time(10, 5),
+                    "is_replay": False,
+                    "intra_interval": "1m",
+                    "macro": _make_macro(),
+                    "candidates": [c_pass, c_fail],
+                    "intra_bundles": {},
+                    "sector_chg_map": {"HEALTHCARE": 1.2, "IT": 0.4},
+                    "feed_warnings": [],
+                    "ws_status": {},
+                }
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=True),
+                    patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=inp_active),
+                ):
+                    r_scan = wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 3, 10, 5)),
+                        force_scan=True,
+                        log_dir=tmp_dir,
+                        now_mono=500.0,
+                    )
+                    self.assertEqual(r_scan["status"], "SCANNED")
+
+                # 3. Fast tick step (now_mono=505 < scan_interval=120) pushes FORTIS past 2R TP (996.85)
+                tp_bars = {
+                    "FORTIS.NS": {
+                        "ts_sec": np.array([ist_epoch_sec(target_day, time(10, 5)), ist_epoch_sec(target_day, time(10, 12))], dtype=np.int64),
+                        "open": np.array([984.0, 996.0]),
+                        "high": np.array([986.0, 1002.0]),
+                        "low": np.array([983.0, 995.0]),
+                        "close": np.array([985.0, 1001.0]),
+                        "volume": np.array([20_000.0, 45_000.0]),
+                    }
+                }
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=True),
+                    patch("core.intraday_screener_feeds.fetch_watchlist_intraday_bars", return_value=(tp_bars, {"ws_connected": True, "ticks": 99})),
+                ):
+                    r_tick1 = wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 3, 10, 12)),
+                        log_dir=tmp_dir,
+                        now_mono=505.0,
+                    )
+                    self.assertEqual(r_tick1["status"], "TICKED")
+                    # Second tick must not duplicate HIT_TARGET_2R
+                    r_tick2 = wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 3, 10, 13)),
+                        log_dir=tmp_dir,
+                        now_mono=508.0,
+                    )
+                    self.assertEqual(r_tick2["status"], "TICKED")
+
+                # 4. Subsequent scan where FORTIS cools off emits COOLED_OFF
+                c_cool = _make_valid_candidate("BIOCON", "PHARMA")
+                inp_cool = {
+                    "target_day": target_day,
+                    "cutoff_time": time(10, 20),
+                    "is_replay": False,
+                    "intra_interval": "1m",
+                    "macro": _make_macro(),
+                    "candidates": [c_cool],
+                    "intra_bundles": {},
+                    "sector_chg_map": {"PHARMA": 0.9},
+                    "feed_warnings": [],
+                    "ws_status": {},
+                }
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=True),
+                    patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=inp_cool),
+                ):
+                    wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 3, 10, 20)),
+                        force_scan=True,
+                        log_dir=tmp_dir,
+                        now_mono=700.0,
+                    )
+
+                # 5. Post-close (15:40 IST) stops cleanly with MARKET_CLOSED
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=False),
+                ):
+                    r_closed = wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 3, 15, 40)),
+                        log_dir=tmp_dir,
+                        now_mono=900.0,
+                        enforce_market_hours=True,
+                    )
+                    self.assertEqual(r_closed["status"], "MARKET_CLOSED")
+
+                act_df = isp.load_watchlist_actions(target_day, log_dir=tmp_dir)
+                evs = list(act_df["Event_Type"])
+                self.assertIn("QUALIFIED", evs)
+                self.assertIn("TRIGGERED", evs)
+                self.assertEqual(evs.count("HIT_TARGET_2R"), 1)
+                self.assertIn("COOLED_OFF", evs)
+                fortis_cool = act_df[(act_df["Ticker"] == "FORTIS") & (act_df["Event_Type"] == "COOLED_OFF")].iloc[0]
+                self.assertIn("ROTATED_OUT_OF_SCAN_POOL", str(fortis_cool["Reason_Or_Notes"]))
+
+                dec_rows = isp.load_watchlist_decisions(target_day, log_dir=tmp_dir)
+                scan_decs = [d for d in dec_rows if d.get("event_type") == "SCAN_DECISION"]
+                self.assertGreaterEqual(len(scan_decs), 3)
+                badvol_entries = [
+                    item
+                    for sd in scan_decs
+                    for item in (sd.get("decisions") or [])
+                    if item.get("ticker") == "BADVOL"
+                ]
+                self.assertTrue(any((not b["passed"]) and "VOL_SURGE_15M_LOW" in b["rejection_reasons"] for b in badvol_entries))
+
+                # 6. CLI single-shot smoke check
+                cli_dir = tmp_dir / "cli_out"
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=inp_active),
+                ):
+                    rc = wbg.main(["--source", "Yahoo Finance", "--log-dir", str(cli_dir)])
+                    self.assertEqual(rc, 0)
+                    self.assertTrue((cli_dir / wbg.RUNNER_CONFIG_FILENAME).exists())
+                    self.assertTrue(isp.watchlist_actions_path(datetime.now(IST).date(), log_dir=cli_dir).exists())
+            finally:
+                with wbg._BG_LOCK:
+                    wbg._BG_STATE["scan_state"] = None
+                    wbg._BG_STATE["live_bundles"] = {}
+                    wbg._BG_STATE["session_cache"] = {}
+                    wbg._BG_STATE["last_scan_ts"] = 0.0
+                    wbg._BG_STATE["last_tick_ts"] = 0.0
+
+    def test_watchlist_background_runner_persists_across_browser_tab_switch(self):
+        import core.watchlist_background as wbg
+
+        app_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app.py"))
+        target_day = datetime.now(IST).date()
+        orig_resolve_session = isc.resolve_session_state
+        fake_inp = {
+            "target_day": target_day,
+            "cutoff_time": time(10, 30),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [_make_valid_candidate("FORTIS", "HEALTHCARE")],
+            "intra_bundles": {},
+            "sector_chg_map": {"HEALTHCARE": 1.4},
+            "feed_warnings": [],
+            "ws_status": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            try:
+                with (
+                    patch("core.holidays.get_holidays", return_value=set()),
+                    patch("core.holidays.get_previous_trading_day", return_value=target_day),
+                    patch("core.holidays.is_wss_active_window", return_value=True),
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=True),
+                    patch(
+                        "core.intraday_screener.resolve_session_state",
+                        side_effect=lambda **kw: orig_resolve_session(
+                            now_ist=datetime(2026, 12, 3, 10, 30, tzinfo=IST),
+                            holidays_set=set(),
+                        ),
+                    ),
+                    patch(
+                        "core.watchlist_background.resolve_session_state",
+                        side_effect=lambda **kw: orig_resolve_session(
+                            now_ist=datetime(2026, 12, 3, 10, 30, tzinfo=IST),
+                            holidays_set=set(),
+                        ),
+                    ),
+                    patch("core.universe.get_fno_universe", return_value=(["FORTIS.NS"], "Mock")),
+                    patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_inp),
+                    patch("core.intraday_screener_feeds.fetch_watchlist_intraday_bars", return_value=({}, {})),
+                    patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", tmp_dir),
+                ):
+                    at1 = AppTest.from_file(app_path, default_timeout=20)
+                    at1.run()
+                    at1.switch_page("app_pages/intraday_watchlist.py").run()
+                    self.assertEqual(list(at1.exception), [])
+
+                    # Start background runner inside tab 1
+                    [b for b in at1.button if b.label == "Start Background Monitor"][0].click().run()
+                    self.assertEqual(list(at1.exception), [])
+                    self.assertTrue(wbg.get_background_watchlist_status()["running"])
+
+                    # Switch to another page -> process-wide background runner stays alive
+                    at1.switch_page("app_pages/intraday_screener.py").run()
+                    self.assertEqual(list(at1.exception), [])
+                    self.assertTrue(wbg.get_background_watchlist_status()["running"])
+
+                    # Open a brand-new AppTest browser session -> inherits running background monitor + logged journal
+                    at2 = AppTest.from_file(app_path, default_timeout=20)
+                    at2.run()
+                    at2.switch_page("app_pages/intraday_watchlist.py").run()
+                    self.assertEqual(list(at2.exception), [])
+                    stop_btns = [b for b in at2.button if b.label == "Stop Background Monitor"]
+                    self.assertEqual(len(stop_btns), 1)
+
+                    stop_btns[0].click().run()
+                    self.assertEqual(list(at2.exception), [])
+                    self.assertFalse(wbg.get_background_watchlist_status()["running"])
+                    act_df = isp.load_watchlist_actions(target_day, log_dir=tmp_dir)
+                    self.assertIn("RUNNER_STARTED", list(act_df["Event_Type"]))
+            finally:
+                wbg.stop_background_watchlist_runner(log_action=False, log_dir=tmp_dir)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -155,6 +155,7 @@ def update_signal_progression_from_bars(
     target_hit_at: Optional[str] = rec.get("target_hit_at")
     sl_breached = bool(rec.get("sl_breached"))
     sl_breached_at: Optional[str] = rec.get("sl_breached_at")
+    pre_trigger_invalidated = bool(rec.get("pre_trigger_invalidated"))
     peak_fav_ltp: Optional[float] = float(rec["peak_fav_ltp"]) if rec.get("peak_fav_ltp") else None
 
     if history_rec is None or dir_u not in ("LONG", "SHORT") or trig <= 0.0:
@@ -165,6 +166,7 @@ def update_signal_progression_from_bars(
             "target_hit_at": target_hit_at,
             "sl_breached": sl_breached,
             "sl_breached_at": sl_breached_at,
+            "pre_trigger_invalidated": pre_trigger_invalidated,
             "peak_fav_ltp": peak_fav_ltp,
         }
 
@@ -217,6 +219,7 @@ def update_signal_progression_from_bars(
                     opened_past_sl = sl > 0.0 and ((o_val <= sl) if is_long else (o_val >= sl))
                     if opened_past_sl or (hit_sl_pre and not opened_past_trig):
                         # Breached SL before breaking Entry Trigger -> invalidated setup, never triggered
+                        pre_trigger_invalidated = True
                         continue
                     if hit_trig:
                         triggered = True
@@ -241,7 +244,9 @@ def update_signal_progression_from_bars(
     cur_eval_hhmm = eval_time.strftime("%H:%M")
     snap_px = float(live_ltp or rec.get("last_ltp") or 0.0)
     if not triggered and snap_px > 0.0:
-        if (is_long and snap_px >= trig) or ((not is_long) and snap_px <= trig):
+        if sl > 0.0 and ((is_long and snap_px <= sl) or ((not is_long) and snap_px >= sl)):
+            pre_trigger_invalidated = True
+        elif (is_long and snap_px >= trig) or ((not is_long) and snap_px <= trig):
             triggered = True
             triggered_at = triggered_at or cur_eval_hhmm
     if triggered and not target_hit and not sl_breached and snap_px > 0.0:
@@ -259,6 +264,7 @@ def update_signal_progression_from_bars(
         "target_hit_at": target_hit_at,
         "sl_breached": sl_breached,
         "sl_breached_at": sl_breached_at,
+        "pre_trigger_invalidated": pre_trigger_invalidated,
         "peak_fav_ltp": peak_fav_ltp,
     }
 
@@ -375,6 +381,183 @@ def build_watchlist_screener_config(
     )
 
 
+def _make_action_row(
+    *,
+    action_at: str,
+    target_day: date,
+    event_type: str,
+    ticker: str = "",
+    direction: str = "",
+    sector: str = "",
+    price: Optional[float] = None,
+    pct_chg: Optional[float] = None,
+    vwap: Optional[float] = None,
+    excess_rs: Optional[float] = None,
+    vol_surge_15m: Optional[float] = None,
+    score: Optional[float] = None,
+    entry_trigger: Optional[float] = None,
+    stop_loss: Optional[float] = None,
+    target_price: Optional[float] = None,
+    reason_or_notes: str = "",
+    source: str = "UI",
+) -> Dict[str, Any]:
+    return {
+        "Action_At": action_at,
+        "Date": target_day.isoformat(),
+        "Event_Type": event_type,
+        "Ticker": ticker,
+        "Direction": direction,
+        "Sector": sector,
+        "Price": round(float(price), 2) if price is not None and price > 0 else None,
+        "Pct_Chg": round(float(pct_chg), 2) if pct_chg is not None else None,
+        "VWAP": round(float(vwap), 2) if vwap is not None and vwap > 0 else None,
+        "Excess_RS": round(float(excess_rs), 2) if excess_rs is not None else None,
+        "Vol_Surge_15m": round(float(vol_surge_15m), 2) if vol_surge_15m is not None else None,
+        "Score": round(float(score), 2) if score is not None else None,
+        "Entry_Trigger": round(float(entry_trigger), 2) if entry_trigger is not None else None,
+        "Stop_Loss": round(float(stop_loss), 2) if stop_loss is not None else None,
+        "Target_Price": round(float(target_price), 2) if target_price is not None else None,
+        "Reason_Or_Notes": reason_or_notes,
+        "Source": source,
+    }
+
+
+def _record_watchlist_scan_journal(
+    *,
+    scan_day: date,
+    seen_dt: datetime,
+    universe_mode: str,
+    screener_out: Dict[str, Any],
+    prev_history: Dict[str, Dict[str, Any]],
+    new_history: Dict[str, Dict[str, Any]],
+    log_dir: Path,
+    source: str = "UI",
+) -> int:
+    """Persist full scan decisions JSONL plus scan-level and qualification transitions CSV."""
+    payload = screener_out.get("payload") or {}
+    sm = payload.get("screener_metadata") or {}
+    audit_rows = screener_out.get("audit_rows") or []
+    macro = screener_out.get("macro") or {}
+    action_at = f"{seen_dt.strftime('%H:%M:%S')} IST"
+
+    decision_entry = {
+        "event_type": "SCAN_DECISION",
+        "action_at": action_at,
+        "date": scan_day.isoformat(),
+        "source": source,
+        "universe_mode": universe_mode,
+        "session_state": sm.get("session_state"),
+        "trade_regime": sm.get("trade_regime"),
+        "no_trade_reasons": sm.get("no_trade_reasons") or [],
+        "macro_bias": macro.get("macro_bias"),
+        "nifty_chg_pct": macro.get("nifty_chg_pct"),
+        "india_vix": macro.get("india_vix"),
+        "candidates_evaluated": sm.get("candidates_evaluated", len(audit_rows)),
+        "passing_count": sm.get("watchlist_count", 0),
+        "qualified_tickers": [w.get("ticker") for w in (payload.get("watchlist") or []) if w.get("ticker")],
+        "decisions": [
+            {
+                "ticker": a.get("ticker"),
+                "direction": a.get("direction"),
+                "sector": a.get("sector"),
+                "passed": bool(a.get("passed")),
+                "composite_score": a.get("composite_score"),
+                "ltp": a.get("ltp"),
+                "vwap": a.get("vwap"),
+                "or_high": a.get("or_high"),
+                "or_low": a.get("or_low"),
+                "vol_surge_15m": a.get("vol_surge_15m"),
+                "excess_rs_pct": a.get("excess_rs_pct"),
+                "rel_atr_pct": a.get("rel_atr_pct"),
+                "rejection_reasons": list(a.get("rejection_reasons") or []),
+            }
+            for a in audit_rows
+        ],
+    }
+    screener_paper.append_watchlist_decision(scan_day, decision_entry, log_dir=log_dir)
+
+    actions: List[Dict[str, Any]] = []
+    regime = str(sm.get("trade_regime") or "")
+    nt_reasons = ", ".join(str(r) for r in (sm.get("no_trade_reasons") or []))
+    if regime == "NO_TRADE" and nt_reasons:
+        existing_df = screener_paper.load_watchlist_actions(scan_day, log_dir=log_dir)
+        same_last_hold = bool(
+            not existing_df.empty
+            and str(existing_df.iloc[-1]["Event_Type"]) == "SESSION_HOLD"
+            and str(existing_df.iloc[-1]["Reason_Or_Notes"]) == nt_reasons
+        )
+        if not same_last_hold:
+            actions.append(
+                _make_action_row(
+                    action_at=action_at,
+                    target_day=scan_day,
+                    event_type="SESSION_HOLD",
+                    reason_or_notes=nt_reasons,
+                    source=source,
+                )
+            )
+    else:
+        passing_cnt = int(sm.get("watchlist_count") or 0)
+        eval_cnt = int(sm.get("candidates_evaluated") or len(audit_rows))
+        actions.append(
+            _make_action_row(
+                action_at=action_at,
+                target_day=scan_day,
+                event_type="SCAN_SUMMARY",
+                reason_or_notes=f"{universe_mode}: {passing_cnt}/{eval_cnt} passed (Nifty {sm.get('nifty_chg_pct')}%)",
+                source=source,
+            )
+        )
+
+    for k, rec in (new_history or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        prev = prev_history.get(k)
+        was_active = bool(prev.get("active_now")) if isinstance(prev, dict) else False
+        now_active = bool(rec.get("active_now"))
+        ev_type: Optional[str] = None
+        note_txt = ""
+        if prev is None and now_active:
+            ev_type = "QUALIFIED"
+            note_txt = "All v2 gates passed (first qualification today)"
+        elif (not was_active) and now_active:
+            ev_type = "RE_QUALIFIED"
+            note_txt = "Re-entered passing watchlist"
+        elif was_active and (not now_active):
+            ev_type = "COOLED_OFF"
+            reasons = rec.get("last_rejection_reasons") or []
+            note_txt = ", ".join(str(r) for r in reasons) if reasons else "Dropped from active pool"
+        if ev_type is None:
+            continue
+
+        prev_close = float(rec.get("prev_close") or 0.0)
+        last_ltp = float(rec.get("last_ltp") or 0.0)
+        pct_chg = ((last_ltp - prev_close) / prev_close) * 100.0 if (last_ltp > 0 and prev_close > 0) else None
+        actions.append(
+            _make_action_row(
+                action_at=action_at,
+                target_day=scan_day,
+                event_type=ev_type,
+                ticker=str(rec.get("ticker") or ""),
+                direction=str(rec.get("direction") or ""),
+                sector=str(rec.get("sector") or ""),
+                price=last_ltp if last_ltp > 0 else None,
+                pct_chg=pct_chg,
+                vwap=rec.get("vwap"),
+                excess_rs=rec.get("excess_rs_pct"),
+                vol_surge_15m=rec.get("vol_surge_15m"),
+                score=rec.get("score"),
+                entry_trigger=rec.get("entry_trigger"),
+                stop_loss=rec.get("stop_loss"),
+                target_price=rec.get("target_price"),
+                reason_or_notes=note_txt,
+                source=source,
+            )
+        )
+
+    return screener_paper.append_watchlist_actions(scan_day, actions, log_dir=log_dir)
+
+
 def run_watchlist_scan(
     *,
     provider: Optional[MarketDataProvider],
@@ -391,6 +574,8 @@ def run_watchlist_scan(
     holidays_set: Optional[Set[date]] = None,
     session_cache: Optional[Dict[str, Any]] = None,
     log_dir: Path = screener_paper.DEFAULT_PAPER_DIR,
+    action_source: str = "UI",
+    log_actions: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Execute a full all-day watchlist scan with v2 filters and update `live_watchlist_YYYY-MM-DD.json`.
@@ -469,6 +654,12 @@ def run_watchlist_scan(
     scan_day: date = inputs["target_day"]
     watchlist_items = screener_out["payload"].get("watchlist") or []
     seen_dt = eval_dt if inputs.get("is_replay") else now_dt
+    eff_log_actions = (not bool(inputs.get("is_replay"))) if log_actions is None else bool(log_actions)
+    prev_history = (
+        screener_paper.load_radar_history(target_day=scan_day, log_dir=log_dir, store_name=WATCHLIST_STORE_NAME)
+        if eff_log_actions
+        else {}
+    )
     history = screener_paper.record_radar_sightings(
         target_day=scan_day,
         watchlist=watchlist_items,
@@ -478,7 +669,20 @@ def run_watchlist_scan(
         candidate_extras=candidate_extras,
         audit_reasons_by_ticker=audit_reasons_by_ticker,
     )
-    sync_watchlist_history_progression(
+    scan_actions_n = 0
+    if eff_log_actions:
+        scan_actions_n = _record_watchlist_scan_journal(
+            scan_day=scan_day,
+            seen_dt=seen_dt,
+            universe_mode=universe_mode,
+            screener_out=screener_out,
+            prev_history=prev_history,
+            new_history=history,
+            log_dir=log_dir,
+            source=action_source,
+        )
+    prog_actions_n = 0
+    sync_changed, prog_actions_n = sync_watchlist_history_progression(
         history=history,
         target_day=scan_day,
         eval_time=eval_dt.time(),
@@ -487,7 +691,12 @@ def run_watchlist_scan(
         log_dir=log_dir,
         store_name=WATCHLIST_STORE_NAME,
         force_save=True,
+        log_actions=eff_log_actions,
+        action_source=action_source,
+        nifty_chg_pct=(screener_out.get("payload") or {}).get("screener_metadata", {}).get("nifty_chg_pct"),
+        return_action_count=True,
     )
+    _ = sync_changed
 
     # Build quick reference levels for pinned/audit stocks that didn't clear all gates cleanly
     pin_levels: Dict[str, Dict[str, Optional[float]]] = {}
@@ -524,6 +733,7 @@ def run_watchlist_scan(
         "feed_warnings": inputs.get("feed_warnings") or [],
         "ws_status": inputs.get("ws_status") or {},
         "scanned_at": seen_dt.strftime("%H:%M:%S IST"),
+        "actions_logged": int(scan_actions_n + prog_actions_n),
     }
 
 
@@ -537,11 +747,17 @@ def sync_watchlist_history_progression(
     log_dir: Optional[Path] = None,
     store_name: str = WATCHLIST_STORE_NAME,
     force_save: bool = False,
-) -> bool:
-    """Update latched Trigger / Target (2R) / SL progression in `history` and persist milestone flips."""
+    log_actions: bool = False,
+    action_source: str = "UI",
+    nifty_chg_pct: Optional[float] = None,
+    return_action_count: bool = False,
+) -> Any:
+    """Update latched Trigger / Target (2R) / SL progression in `history` and log state-flip actions."""
     milestone_changed = False
     cand_by_tkr = candidates_map or {}
     bundle_map = bundles or {}
+    emitted_actions: List[Dict[str, Any]] = []
+    action_at = f"{eval_time.strftime('%H:%M:%S')} IST"
 
     for rec in (history or {}).values():
         if not isinstance(rec, dict) or not rec.get("ticker"):
@@ -550,10 +766,14 @@ def sync_watchlist_history_progression(
         cand = cand_by_tkr.get(t_u)
         bundle = bundle_map.get(f"{t_u}.NS") or bundle_map.get(t_u)
         live_px = cand.ltp if (cand and cand.ltp > 0) else None
+        live_vwap: Optional[float] = float(cand.vwap) if (cand and cand.vwap) else rec.get("vwap")
         if bundle and bundle.get("ts_sec") is not None:
             tech = screener_feeds._extract_intraday_technicals(bundle, target_day=target_day, cutoff_time=eval_time)
             if tech.get("ltp"):
                 live_px = float(tech["ltp"])
+            if tech.get("vwap"):
+                live_vwap = float(tech["vwap"])
+                rec["vwap"] = round(live_vwap, 2)
         if cand is not None:
             if cand.prev_close > 0:
                 rec["prev_close"] = round(float(cand.prev_close), 4)
@@ -566,6 +786,12 @@ def sync_watchlist_history_progression(
             if cand.live_vol_pace_ratio is not None:
                 rec["live_vol_pace_ratio"] = cand.live_vol_pace_ratio
 
+        was_trig = bool(rec.get("triggered"))
+        was_tp = bool(rec.get("target_hit"))
+        was_sl = bool(rec.get("sl_breached"))
+        was_inv = bool(rec.get("pre_trigger_invalidated"))
+        was_faded = bool(rec.get("breakout_faded_logged"))
+
         prog = update_signal_progression_from_bars(
             history_rec=rec,
             direction=rec.get("direction"),
@@ -577,14 +803,83 @@ def sync_watchlist_history_progression(
             eval_time=eval_time,
             live_ltp=live_px,
         )
-        for flag_k in ("triggered", "target_hit", "sl_breached"):
+        for flag_k in ("triggered", "target_hit", "sl_breached", "pre_trigger_invalidated"):
             if bool(rec.get(flag_k)) != bool(prog.get(flag_k)):
                 milestone_changed = True
-        for k_field in ("triggered", "triggered_at", "target_hit", "target_hit_at", "sl_breached", "sl_breached_at", "peak_fav_ltp"):
-            if prog.get(k_field) is not None or k_field in ("triggered", "target_hit", "sl_breached"):
+        for k_field in (
+            "triggered",
+            "triggered_at",
+            "target_hit",
+            "target_hit_at",
+            "sl_breached",
+            "sl_breached_at",
+            "pre_trigger_invalidated",
+            "peak_fav_ltp",
+        ):
+            if prog.get(k_field) is not None or k_field in ("triggered", "target_hit", "sl_breached", "pre_trigger_invalidated"):
                 rec[k_field] = prog.get(k_field)
         if live_px and live_px > 0:
             rec["last_ltp"] = round(float(live_px), 2)
+
+        if log_actions and log_dir is not None:
+            px_val = float(live_px or rec.get("last_ltp") or 0.0)
+            prev_c = float(rec.get("prev_close") or 0.0)
+            pct_chg = ((px_val - prev_c) / prev_c) * 100.0 if (px_val > 0 and prev_c > 0) else None
+            ex_rs = (pct_chg - float(nifty_chg_pct)) if (pct_chg is not None and nifty_chg_pct is not None) else rec.get("excess_rs_pct")
+            dir_u = str(rec.get("direction") or "").upper()
+            is_vwap_faded = bool(
+                prog.get("triggered")
+                and not prog.get("target_hit")
+                and not prog.get("sl_breached")
+                and px_val > 0
+                and live_vwap
+                and live_vwap > 0
+                and ((dir_u == "LONG" and px_val < float(live_vwap) * 0.9975) or (dir_u == "SHORT" and px_val > float(live_vwap) * 1.0025))
+            )
+            transitions: List[Tuple[str, str]] = []
+            if (not was_trig) and bool(prog.get("triggered")):
+                transitions.append(("TRIGGERED", f"Crossed entry trigger {rec.get('entry_trigger')} @ {prog.get('triggered_at')}"))
+            if (not was_inv) and bool(prog.get("pre_trigger_invalidated")):
+                transitions.append(("SETUP_INVALIDATED", f"Breached SL {rec.get('stop_loss')} before triggering {rec.get('entry_trigger')}"))
+            if (not was_sl) and bool(prog.get("sl_breached")):
+                transitions.append(("SL_BREACHED", f"Stop loss {rec.get('stop_loss')} hit @ {prog.get('sl_breached_at')}"))
+            if (not was_tp) and bool(prog.get("target_hit")):
+                transitions.append(("HIT_TARGET_2R", f"Target (2R) {rec.get('target_price')} hit @ {prog.get('target_hit_at')}"))
+            if (not was_faded) and is_vwap_faded:
+                rec["breakout_faded_logged"] = True
+                milestone_changed = True
+                transitions.append(("BREAKOUT_FADED", f"LTP {px_val:.2f} slipped past VWAP {float(live_vwap):.2f} after breakout"))
+
+            for ev_type, note_txt in transitions:
+                act_row = _make_action_row(
+                    action_at=action_at,
+                    target_day=target_day,
+                    event_type=ev_type,
+                    ticker=t_u,
+                    direction=dir_u,
+                    sector=str(rec.get("sector") or ""),
+                    price=px_val if px_val > 0 else None,
+                    pct_chg=pct_chg,
+                    vwap=live_vwap,
+                    excess_rs=ex_rs,
+                    vol_surge_15m=rec.get("vol_surge_15m"),
+                    score=rec.get("score"),
+                    entry_trigger=rec.get("entry_trigger"),
+                    stop_loss=rec.get("stop_loss"),
+                    target_price=rec.get("target_price"),
+                    reason_or_notes=note_txt,
+                    source=action_source,
+                )
+                emitted_actions.append(act_row)
+                screener_paper.append_watchlist_decision(
+                    target_day,
+                    {"event_type": "ACTION_EVENT", **act_row},
+                    log_dir=log_dir,
+                )
+
+    actions_n = 0
+    if emitted_actions and log_dir is not None:
+        actions_n = screener_paper.append_watchlist_actions(target_day, emitted_actions, log_dir=log_dir)
 
     if (milestone_changed or force_save) and log_dir is not None and history:
         screener_paper.save_radar_history(
@@ -593,6 +888,8 @@ def sync_watchlist_history_progression(
             log_dir=log_dir,
             store_name=store_name,
         )
+    if return_action_count:
+        return milestone_changed, actions_n
     return milestone_changed
 
 
