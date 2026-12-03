@@ -20,3 +20,5 @@ intraday_screener_logs/
 Thumbs.db
 .vscode/
 .idea/
+.github/workflows/ci-cd.yml
+docs/ORACLE_CLOUD_SETUP.md

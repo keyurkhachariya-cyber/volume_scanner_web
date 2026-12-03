@@ -295,6 +295,24 @@ def save_radar_history(
         os.replace(tmp_path, out_path)
 
 
+_EXTRA_RADAR_FIELDS: Tuple[str, ...] = (
+    "prev_close",
+    "day_open",
+    "sector_index_chg_pct",
+    "avg_15m_vol_20d",
+    "live_vol_pace_ratio",
+    "avg_15m_vol_by_bucket",
+)
+
+
+def _merge_radar_extra_fields(rec: Dict[str, Any], extra: Dict[str, Any]) -> None:
+    """Merge non-null candidate metadata and non-empty bucket maps onto a history record."""
+    for ext_k in _EXTRA_RADAR_FIELDS:
+        val = extra.get(ext_k)
+        if val is not None and (not isinstance(val, dict) or len(val) > 0):
+            rec[ext_k] = val
+
+
 def record_radar_sightings(
     target_day: date,
     watchlist: List[Dict[str, Any]],
@@ -363,6 +381,7 @@ def record_radar_sightings(
                 "day_open": extra.get("day_open"),
                 "sector_index_chg_pct": extra.get("sector_index_chg_pct"),
                 "avg_15m_vol_20d": extra.get("avg_15m_vol_20d"),
+                "avg_15m_vol_by_bucket": extra.get("avg_15m_vol_by_bucket") or None,
                 "live_vol_pace_ratio": extra.get("live_vol_pace_ratio"),
                 "last_rejection_reasons": [],
                 "triggered": False,
@@ -401,9 +420,7 @@ def record_radar_sightings(
                     prev["stop_loss"] = round(sl_px, 2)
                 if tp_px > 0:
                     prev["target_price"] = round(tp_px, 2)
-            for ext_k in ("prev_close", "day_open", "sector_index_chg_pct", "avg_15m_vol_20d", "live_vol_pace_ratio"):
-                if extra.get(ext_k) is not None:
-                    prev[ext_k] = extra.get(ext_k)
+            _merge_radar_extra_fields(prev, extra)
             prev["last_rejection_reasons"] = []
             prev.setdefault("triggered", False)
             prev.setdefault("target_hit", False)
@@ -420,9 +437,7 @@ def record_radar_sightings(
             rec["active_now"] = False
             t_u = _strip_ns(str(rec.get("ticker") or k.split("__", 1)[0]))
             extra = extras_norm.get(t_u, {})
-            for ext_k in ("prev_close", "day_open", "sector_index_chg_pct", "avg_15m_vol_20d", "live_vol_pace_ratio"):
-                if extra.get(ext_k) is not None:
-                    rec[ext_k] = extra.get(ext_k)
+            _merge_radar_extra_fields(rec, extra)
             if audit_norm is not None:
                 if t_u in audit_norm:
                     rec["last_rejection_reasons"] = audit_norm[t_u]

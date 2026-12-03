@@ -151,8 +151,10 @@ def update_signal_progression_from_bars(
 
     triggered = bool(rec.get("triggered"))
     triggered_at: Optional[str] = rec.get("triggered_at")
+    triggered_ltp: Optional[float] = round(float(rec["triggered_ltp"]), 2) if rec.get("triggered_ltp") is not None else None
     target_hit = bool(rec.get("target_hit"))
     target_hit_at: Optional[str] = rec.get("target_hit_at")
+    target_hit_ltp: Optional[float] = round(float(rec["target_hit_ltp"]), 2) if rec.get("target_hit_ltp") is not None else None
     sl_breached = bool(rec.get("sl_breached"))
     sl_breached_at: Optional[str] = rec.get("sl_breached_at")
     pre_trigger_invalidated = bool(rec.get("pre_trigger_invalidated"))
@@ -162,8 +164,10 @@ def update_signal_progression_from_bars(
         return {
             "triggered": triggered,
             "triggered_at": triggered_at,
+            "triggered_ltp": triggered_ltp,
             "target_hit": target_hit,
             "target_hit_at": target_hit_at,
+            "target_hit_ltp": target_hit_ltp,
             "sl_breached": sl_breached,
             "sl_breached_at": sl_breached_at,
             "pre_trigger_invalidated": pre_trigger_invalidated,
@@ -176,6 +180,8 @@ def update_signal_progression_from_bars(
         if (dir_u == "LONG" and fs_ltp >= trig) or (dir_u == "SHORT" and fs_ltp <= trig):
             triggered = True
             triggered_at = triggered_at or str(rec.get("first_seen_hhmm") or rec.get("first_seen_at") or "")
+            if triggered_ltp is None:
+                triggered_ltp = round(fs_ltp, 2)
 
     start_parsed = _parse_hhmm_time(rec.get("first_seen_hhmm") or rec.get("first_seen_at"))
     start_t = max(time(9, 30), time(start_parsed.hour, start_parsed.minute)) if start_parsed else time(9, 30)
@@ -224,6 +230,8 @@ def update_signal_progression_from_bars(
                     if hit_trig:
                         triggered = True
                         triggered_at = triggered_at or bar_hhmm
+                        if triggered_ltp is None:
+                            triggered_ltp = round(o_val, 2) if opened_past_trig else round(trig, 2)
                         just_triggered = True
 
                 if triggered:
@@ -236,6 +244,8 @@ def update_signal_progression_from_bars(
                     elif hit_tp:
                         target_hit = True
                         target_hit_at = target_hit_at or bar_hhmm
+                        if target_hit_ltp is None:
+                            target_hit_ltp = round(o_val, 2) if opened_past_tp else round(tp, 2)
                     elif hit_sl:
                         sl_breached = True
                         sl_breached_at = sl_breached_at or bar_hhmm
@@ -249,6 +259,8 @@ def update_signal_progression_from_bars(
         elif (is_long and snap_px >= trig) or ((not is_long) and snap_px <= trig):
             triggered = True
             triggered_at = triggered_at or cur_eval_hhmm
+            if triggered_ltp is None:
+                triggered_ltp = round(snap_px, 2)
     if triggered and not target_hit and not sl_breached and snap_px > 0.0:
         if sl > 0.0 and ((is_long and snap_px <= sl) or ((not is_long) and snap_px >= sl)):
             sl_breached = True
@@ -256,12 +268,16 @@ def update_signal_progression_from_bars(
         elif tp > 0.0 and ((is_long and snap_px >= tp) or ((not is_long) and snap_px <= tp)):
             target_hit = True
             target_hit_at = target_hit_at or cur_eval_hhmm
+            if target_hit_ltp is None:
+                target_hit_ltp = round(snap_px, 2)
 
     return {
         "triggered": triggered,
         "triggered_at": triggered_at,
+        "triggered_ltp": triggered_ltp,
         "target_hit": target_hit,
         "target_hit_at": target_hit_at,
+        "target_hit_ltp": target_hit_ltp,
         "sl_breached": sl_breached,
         "sl_breached_at": sl_breached_at,
         "pre_trigger_invalidated": pre_trigger_invalidated,
@@ -596,6 +612,7 @@ def run_watchlist_scan(
 
     candidates: List[StockCandidate] = list(inputs.get("candidates") or [])
     intra_bundles: Dict[str, ArrayBundle] = dict(inputs.get("intra_bundles") or {})
+    avg_15m_buckets_now: Dict[str, Dict[str, float]] = dict(inputs.get("avg_15m_vol_by_bucket") or {})
     present = {c.ticker.upper() for c in candidates}
     missing_pinned = [
         t for t in parse_ticker_csv(",".join(pinned_tickers or []))
@@ -617,6 +634,7 @@ def run_watchlist_scan(
                 candidates.append(cand)
                 present.add(cand.ticker.upper())
         intra_bundles.update(pin_inputs.get("intra_bundles") or {})
+        avg_15m_buckets_now.update(pin_inputs.get("avg_15m_vol_by_bucket") or {})
 
     eff_cfg = cfg or build_watchlist_screener_config(max_display_items=max(40, int(max_candidates)))
     eval_dt = (
@@ -636,12 +654,37 @@ def run_watchlist_scan(
     audit_map: Dict[str, Dict[str, Any]] = {
         str(a.get("ticker") or "").upper(): a for a in (screener_out.get("audit_rows") or [])
     }
+    scan_day: date = inputs["target_day"]
+    if session_cache is not None and session_cache.get("_watchlist_day") != scan_day.isoformat():
+        session_cache["_watchlist_day"] = scan_day.isoformat()
+        session_cache["daily_prev_close_map"] = {}
+        session_cache["avg_15m_vol_by_bucket"] = {}
+
+    daily_prev_close_map: Dict[str, float] = (
+        dict(session_cache.get("daily_prev_close_map") or {}) if session_cache is not None else {}
+    )
+    for sym_u, c in cand_map.items():
+        if c.prev_close > 0:
+            daily_prev_close_map[sym_u] = round(float(c.prev_close), 4)
+
+    bucket_vol_map: Dict[str, Dict[str, float]] = (
+        dict(session_cache.get("avg_15m_vol_by_bucket") or {}) if session_cache is not None else {}
+    )
+    for sym_u, b_dict in avg_15m_buckets_now.items():
+        if isinstance(b_dict, dict) and b_dict:
+            bucket_vol_map[sym_u.upper()] = dict(b_dict)
+
+    if session_cache is not None:
+        session_cache["daily_prev_close_map"] = dict(daily_prev_close_map)
+        session_cache["avg_15m_vol_by_bucket"] = dict(bucket_vol_map)
+
     candidate_extras: Dict[str, Dict[str, Any]] = {
         sym_u: {
             "prev_close": round(float(c.prev_close), 4) if c.prev_close > 0 else None,
             "day_open": round(float(c.day_open), 4) if c.day_open > 0 else None,
             "sector_index_chg_pct": c.sector_index_chg_pct,
             "avg_15m_vol_20d": round(float(c.avg_15m_vol_20d), 2) if c.avg_15m_vol_20d > 0 else None,
+            "avg_15m_vol_by_bucket": bucket_vol_map.get(sym_u) or None,
             "live_vol_pace_ratio": c.live_vol_pace_ratio,
         }
         for sym_u, c in cand_map.items()
@@ -651,7 +694,6 @@ def run_watchlist_scan(
         for sym_u, a in audit_map.items()
     }
 
-    scan_day: date = inputs["target_day"]
     watchlist_items = screener_out["payload"].get("watchlist") or []
     seen_dt = eval_dt if inputs.get("is_replay") else now_dt
     eff_log_actions = (not bool(inputs.get("is_replay"))) if log_actions is None else bool(log_actions)
@@ -729,6 +771,8 @@ def run_watchlist_scan(
         "audit_map": audit_map,
         "pin_levels": pin_levels,
         "intra_bundles": intra_bundles,
+        "daily_prev_close_map": daily_prev_close_map,
+        "avg_15m_vol_by_bucket": bucket_vol_map,
         "sector_chg_map": inputs.get("sector_chg_map") or {},
         "feed_warnings": inputs.get("feed_warnings") or [],
         "ws_status": inputs.get("ws_status") or {},
@@ -809,8 +853,10 @@ def sync_watchlist_history_progression(
         for k_field in (
             "triggered",
             "triggered_at",
+            "triggered_ltp",
             "target_hit",
             "target_hit_at",
+            "target_hit_ltp",
             "sl_breached",
             "sl_breached_at",
             "pre_trigger_invalidated",
@@ -933,6 +979,25 @@ def _compute_display_pace_ratio(
     return round((partial_vol * (900.0 / float(covered))) / avg_15m_20d, 2)
 
 
+def _resolve_avg_15m_baseline(
+    *,
+    cand: Optional[StockCandidate],
+    fallback_avg_15m_vol_20d: Optional[float],
+    fallback_avg_15m_by_bucket: Optional[Dict[str, float]],
+    bucket_sec_of_day: Optional[int],
+) -> float:
+    """Resolve the time-matched 20D 15m volume baseline, falling back to scan-time scalar."""
+    if isinstance(fallback_avg_15m_by_bucket, dict) and bucket_sec_of_day is not None:
+        b_raw = fallback_avg_15m_by_bucket.get(str(int(bucket_sec_of_day)))
+        if b_raw is None:
+            b_raw = fallback_avg_15m_by_bucket.get(int(bucket_sec_of_day))
+        if b_raw is not None and float(b_raw) > 0.0:
+            return float(b_raw)
+    if cand and cand.avg_15m_vol_20d > 0.0:
+        return float(cand.avg_15m_vol_20d)
+    return float(fallback_avg_15m_vol_20d or 0.0)
+
+
 def _compute_row_live_metrics(
     *,
     ticker: str,
@@ -946,6 +1011,7 @@ def _compute_row_live_metrics(
     fallback_prev_close: Optional[float] = None,
     fallback_day_open: Optional[float] = None,
     fallback_avg_15m_vol_20d: Optional[float] = None,
+    fallback_avg_15m_by_bucket: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Optional[float]]:
     """Compute real-time LTP, %Chg, vs Open %, VWAP Dist %, Excess RS %, volume ratios, and OR levels from WSS/1m bars."""
     prev_close = float(cand.prev_close) if (cand and cand.prev_close > 0) else float(fallback_prev_close or 0.0)
@@ -969,23 +1035,36 @@ def _compute_row_live_metrics(
             or_high = round(float(tech["or_high"]), 2)
         if tech.get("or_low"):
             or_low = round(float(tech["or_low"]), 2)
-        avg_15m_20d = (
-            float(cand.avg_15m_vol_20d)
-            if (cand and cand.avg_15m_vol_20d > 0)
-            else float(fallback_avg_15m_vol_20d or 0.0)
+        cur_bucket_sec = tech.get("bucket_sec_of_day")
+        live_bucket_sec = (
+            tech.get("live_bucket_sec_of_day")
+            or tech.get("active_bucket_sec_of_day")
+            or cur_bucket_sec
+        )
+        avg_15m_cur = _resolve_avg_15m_baseline(
+            cand=cand,
+            fallback_avg_15m_vol_20d=fallback_avg_15m_vol_20d,
+            fallback_avg_15m_by_bucket=fallback_avg_15m_by_bucket,
+            bucket_sec_of_day=int(cur_bucket_sec) if cur_bucket_sec is not None else None,
+        )
+        avg_15m_live = _resolve_avg_15m_baseline(
+            cand=cand,
+            fallback_avg_15m_vol_20d=fallback_avg_15m_vol_20d,
+            fallback_avg_15m_by_bucket=fallback_avg_15m_by_bucket,
+            bucket_sec_of_day=int(live_bucket_sec) if live_bucket_sec is not None else None,
         )
         cur_15m_vol = float(tech.get("current_15m_volume") or 0.0)
         pace_vol = float(tech.get("live_15m_pace_vol") or 0.0)
-        if avg_15m_20d > 0.0 and cur_15m_vol > 0.0:
-            vol_surge_15m = round(cur_15m_vol / avg_15m_20d, 2)
-        if avg_15m_20d > 0.0 and pace_vol > 0.0:
-            live_pace = round(pace_vol / avg_15m_20d, 2)
-        elif avg_15m_20d > 0.0:
+        if avg_15m_cur > 0.0 and cur_15m_vol > 0.0:
+            vol_surge_15m = round(cur_15m_vol / avg_15m_cur, 2)
+        if avg_15m_live > 0.0 and pace_vol > 0.0:
+            live_pace = round(pace_vol / avg_15m_live, 2)
+        elif avg_15m_live > 0.0:
             live_pace = _compute_display_pace_ratio(
                 bundle,
                 target_day=target_day,
                 cutoff_time=eval_time,
-                avg_15m_20d=avg_15m_20d,
+                avg_15m_20d=avg_15m_live,
             )
 
     pct_chg = ((live_ltp - prev_close) / prev_close) * 100.0 if (live_ltp > 0 and prev_close > 0) else (cand.stock_chg_pct if cand else None)
@@ -1072,6 +1151,8 @@ def build_live_watchlist_df(
     audit_map: Dict[str, Dict[str, Any]] = s_state.get("audit_map") or {}
     pin_levels: Dict[str, Dict[str, Optional[float]]] = s_state.get("pin_levels") or {}
     sector_chg_map: Dict[str, float] = s_state.get("sector_chg_map") or {}
+    daily_prev_close_map: Dict[str, float] = s_state.get("daily_prev_close_map") or {}
+    avg_bucket_map: Dict[str, Dict[str, float]] = s_state.get("avg_15m_vol_by_bucket") or {}
     base_bundles: Dict[str, ArrayBundle] = s_state.get("intra_bundles") or {}
     bundles_merged = dict(base_bundles)
     if live_bundles:
@@ -1135,9 +1216,10 @@ def build_live_watchlist_df(
             nifty_chg_pct=eff_nifty,
             fallback_ltp=dg.get("ltp") or (h_rec or {}).get("last_ltp") or aud.get("ltp"),
             fallback_vwap=dg.get("vwap") or (h_rec or {}).get("vwap") or aud.get("vwap"),
-            fallback_prev_close=(h_rec or {}).get("prev_close"),
+            fallback_prev_close=(h_rec or {}).get("prev_close") or daily_prev_close_map.get(tkr),
             fallback_day_open=(h_rec or {}).get("day_open"),
             fallback_avg_15m_vol_20d=(h_rec or {}).get("avg_15m_vol_20d"),
+            fallback_avg_15m_by_bucket=(h_rec or {}).get("avg_15m_vol_by_bucket") or avg_bucket_map.get(tkr),
         )
         vol15 = (
             live_m["vol_surge_15m"]

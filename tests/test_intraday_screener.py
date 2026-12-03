@@ -3182,6 +3182,193 @@ class TestIntradayScreenerUI(unittest.TestCase):
             finally:
                 wbg.stop_background_watchlist_runner(log_action=False, log_dir=tmp_dir)
 
+    def test_watchlist_bucket_vol_prev_close_map_and_transition_ltp(self):
+        import core.intraday_watchlist as iw
+
+        target_day = date(2026, 12, 3)
+
+        # 1. Verify prior-day 15m bucket average map separates 09:15 (100k) vs 13:00/13:15 (20k)
+        ts_15m: list[int] = []
+        vol_15m: list[float] = []
+        close_15m: list[float] = []
+        for d_off in range(1, 7):
+            p_day = target_day - timedelta(days=d_off)
+            for hh, mm, v_val in ((9, 15, 100_000.0), (13, 0, 20_000.0), (13, 15, 20_000.0)):
+                ts_15m.append(ist_epoch_sec(p_day, time(hh, mm)))
+                vol_15m.append(v_val)
+                close_15m.append(980.0)
+        b15 = {
+            "ts_sec": np.array(ts_15m, dtype=np.int64),
+            "open": np.array(close_15m),
+            "high": np.array(close_15m),
+            "low": np.array(close_15m),
+            "close": np.array(close_15m),
+            "volume": np.array(vol_15m),
+        }
+        b_map = isf.compute_avg_15m_vol_by_bucket(b15, target_day)
+        self.assertEqual(b_map[str(9 * 3600 + 15 * 60)], 100_000.0)
+        self.assertEqual(b_map[str(13 * 3600)], 20_000.0)
+        self.assertEqual(b_map[str(13 * 3600 + 15 * 60)], 20_000.0)
+
+        # 2. Scan #1 includes qualifying FORTIS (avg_15m_vol_20d=100k morning scalar) + non-qualifying AXISPIN
+        c_fortis = _make_valid_candidate(
+            "FORTIS",
+            "HEALTHCARE",
+            ltp=984.0,
+            or_high=986.0,
+            or_low=973.0,
+            vwap=979.0,
+            pullback_5m_low=978.0,
+            bounce_5m_high=985.0,
+            avg_15m_vol_20d=100_000.0,
+            current_15m_volume=200_000.0,
+            sector_index_chg_pct=0.80,
+        )
+        c_pin_out = _make_valid_candidate(
+            "AXISPIN",
+            "BANKING",
+            ltp=1224.0,
+            prev_close=1200.0,
+            day_open=1205.0,
+            current_15m_volume=10_000.0,
+            avg_15m_vol_20d=300_000.0,  # Fails Stage 4 volume -> not in history JSON
+        )
+        session_cache: dict = {}
+        inp1 = {
+            "target_day": target_day,
+            "cutoff_time": time(9, 45),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [c_fortis, c_pin_out],
+            "intra_bundles": {},
+            "avg_15m_vol_by_bucket": {"FORTIS": b_map},
+            "sector_chg_map": {"HEALTHCARE": 0.80, "BANKING": 0.30},
+            "feed_warnings": [],
+            "ws_status": {},
+        }
+        c_biocon = _make_valid_candidate("BIOCON", "PHARMA")
+        inp2 = {
+            "target_day": target_day,
+            "cutoff_time": time(10, 15),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [c_biocon],
+            "intra_bundles": {},
+            "avg_15m_vol_by_bucket": {},
+            "sector_chg_map": {"PHARMA": 0.90},
+            "feed_warnings": [],
+            "ws_status": {},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            with patch("core.intraday_screener_feeds.collect_live_screener_inputs", side_effect=[inp1, inp2]):
+                s1 = iw.run_watchlist_scan(
+                    provider=None,
+                    universe_mode="F&O Stocks",
+                    now_ist=IST.localize(datetime(2026, 12, 3, 9, 45)),
+                    holidays_set=set(),
+                    session_cache=session_cache,
+                    log_dir=tmp_dir,
+                    log_actions=False,
+                )
+                # Scan #2 drops both FORTIS & AXISPIN from candidates, yet daily_prev_close_map & bucket cache remain
+                s2 = iw.run_watchlist_scan(
+                    provider=None,
+                    universe_mode="F&O Stocks",
+                    now_ist=IST.localize(datetime(2026, 12, 3, 10, 15)),
+                    holidays_set=set(),
+                    session_cache=session_cache,
+                    log_dir=tmp_dir,
+                    log_actions=False,
+                )
+
+            self.assertAlmostEqual(s1["daily_prev_close_map"]["AXISPIN"], 1200.0, places=4)
+            self.assertAlmostEqual(s2["daily_prev_close_map"]["AXISPIN"], 1200.0, places=4)
+            self.assertEqual(s2["avg_15m_vol_by_bucket"]["FORTIS"][str(13 * 3600)], 20_000.0)
+
+            # History JSON persisted avg_15m_vol_by_bucket and leaves triggered_ltp/target_hit_ltp unset prior to trigger
+            hist = isp.load_radar_history(target_day=target_day, log_dir=tmp_dir, store_name=iw.WATCHLIST_STORE_NAME)
+            f_key = next(k for k in hist if k.startswith("FORTIS__"))
+            f_rec = hist[f_key]
+            trig_px = float(f_rec["entry_trigger"])
+            tp_px = float(f_rec["target_price"])
+            self.assertEqual(f_rec["avg_15m_vol_by_bucket"][str(13 * 3600)], 20_000.0)
+            self.assertFalse(f_rec["triggered"])
+            self.assertIsNone(f_rec["triggered_ltp"])
+            self.assertIsNone(f_rec["target_hit_ltp"])
+
+            # 3. Afternoon WSS/1m bars cross trigger intrabar (triggered_ltp == entry_trigger),
+            # gap open above 2R TP (target_hit_ltp == gap open > tp_px), and surge 2.50x vs 13:00 bucket (20k)
+            fortis_bars = {
+                "ts_sec": np.array(
+                    [
+                        ist_epoch_sec(target_day, time(13, 0)),
+                        ist_epoch_sec(target_day, time(13, 7)),
+                        ist_epoch_sec(target_day, time(13, 14)),
+                        ist_epoch_sec(target_day, time(13, 15)),
+                        ist_epoch_sec(target_day, time(13, 18)),
+                    ],
+                    dtype=np.int64,
+                ),
+                "open": np.array([983.0, trig_px - 0.5, tp_px + 1.25, tp_px + 2.0, tp_px + 2.5]),
+                "high": np.array([984.0, trig_px + 0.8, tp_px + 2.5, tp_px + 3.0, tp_px + 3.2]),
+                "low": np.array([982.5, trig_px - 0.7, tp_px + 1.0, tp_px + 1.8, tp_px + 2.0]),
+                "close": np.array([983.5, trig_px + 0.4, tp_px + 2.0, tp_px + 2.4, tp_px + 3.0]),
+                "volume": np.array([15_000.0, 20_000.0, 15_000.0, 5_000.0, 5_000.0]),  # 13:00-13:14 = 50k (2.5x of 20k)
+            }
+            axis_bars = {
+                "ts_sec": np.array([ist_epoch_sec(target_day, time(13, 18))], dtype=np.int64),
+                "open": np.array([1220.0]),
+                "high": np.array([1226.0]),
+                "low": np.array([1219.0]),
+                "close": np.array([1224.0]),
+                "volume": np.array([10_000.0]),
+            }
+            live_b = {"FORTIS.NS": fortis_bars, "AXISPIN.NS": axis_bars}
+
+            iw.sync_watchlist_history_progression(
+                history=hist,
+                target_day=target_day,
+                eval_time=time(13, 18),
+                bundles=live_b,
+                log_dir=tmp_dir,
+                store_name=iw.WATCHLIST_STORE_NAME,
+                force_save=True,
+                log_actions=False,
+            )
+            hist_saved = isp.load_radar_history(target_day=target_day, log_dir=tmp_dir, store_name=iw.WATCHLIST_STORE_NAME)
+            self.assertTrue(hist_saved[f_key]["triggered"])
+            self.assertAlmostEqual(float(hist_saved[f_key]["triggered_ltp"]), round(trig_px, 2), places=2)
+            self.assertTrue(hist_saved[f_key]["target_hit"])
+            self.assertAlmostEqual(float(hist_saved[f_key]["target_hit_ltp"]), round(tp_px + 1.25, 2), places=2)
+
+            # build_live_watchlist_df must apply time-matched 20k bucket baseline (2.50x) and daily_prev_close_map (+2.00%)
+            df_live = iw.build_live_watchlist_df(
+                scan_state=s2,
+                history=hist_saved,
+                pinned_tickers=["AXISPIN"],
+                live_bundles=live_b,
+                eval_time=time(13, 18),
+            )
+            by_t = {r["Ticker"]: r for _, r in df_live.iterrows()}
+            self.assertAlmostEqual(float(by_t["FORTIS"]["15m Vol ×"]), 2.50, places=2)
+            self.assertGreater(float(by_t["FORTIS"]["Live Pace ×"]), 1.0)
+            self.assertAlmostEqual(float(by_t["AXISPIN"]["% Chg"]), 2.00, places=2)
+
+            # Even while FORTIS remains in s1 candidates_map with stale 09:15 scalar avg_15m_vol_20d=100k,
+            # the afternoon 13:00 bucket baseline (20k) takes precedence over cand.avg_15m_vol_20d.
+            df_live_s1 = iw.build_live_watchlist_df(
+                scan_state=s1,
+                history=hist_saved,
+                live_bundles=live_b,
+                eval_time=time(13, 18),
+            )
+            by_t_s1 = {r["Ticker"]: r for _, r in df_live_s1.iterrows()}
+            self.assertAlmostEqual(float(by_t_s1["FORTIS"]["15m Vol ×"]), 2.50, places=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

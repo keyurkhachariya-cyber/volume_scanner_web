@@ -1260,6 +1260,58 @@ def _compute_daily_baseline_stats(
     }
 
 
+MARKET_15M_BUCKET_STARTS: Tuple[int, ...] = tuple((9 * 3600 + 15 * 60) + i * 900 for i in range(25))
+
+
+def _prior_day_15m_arrays(
+    bundle_15m: Optional[ArrayBundle],
+    target_day: date,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Return `(ts_sec, volume)` arrays restricted to positive prior-day 15m bars."""
+    if not bundle_15m or bundle_15m.get("ts_sec") is None or bundle_15m.get("volume") is None:
+        return None
+    ts = bundle_15m["ts_sec"]
+    vols = np.nan_to_num(bundle_15m["volume"], nan=0.0)
+    day_start = ist_epoch_sec(target_day, time(0, 0))
+    prior_mask = (ts < day_start) & (vols > 0)
+    if not prior_mask.any():
+        return None
+    return ts[prior_mask], vols[prior_mask]
+
+
+def compute_avg_15m_vol_by_bucket(
+    bundle_15m: Optional[ArrayBundle],
+    target_day: date,
+) -> Dict[str, float]:
+    """
+    Compute 20-day mean volume for each 15-minute IST market bucket (`09:15`–`15:15`),
+    falling back per sparse bucket (< 5 samples) to the prior 20-day all-bucket mean.
+    """
+    arrays = _prior_day_15m_arrays(bundle_15m, target_day)
+    if arrays is None:
+        return {}
+    ts_p, v_p = arrays
+    open_sod = MARKET_15M_BUCKET_STARTS[0]
+    by_bsec: Dict[int, List[float]] = {}
+    for t_sec, vol in zip(ts_p, v_p):
+        dt = datetime.fromtimestamp(int(t_sec), IST)
+        sec_of_day = dt.hour * 3600 + dt.minute * 60
+        idx = round((sec_of_day - open_sod) / 900.0)
+        if 0 <= idx < len(MARKET_15M_BUCKET_STARTS):
+            b_start = MARKET_15M_BUCKET_STARTS[idx]
+            if abs(sec_of_day - b_start) < 300:
+                by_bsec.setdefault(b_start, []).append(float(vol))
+
+    global_mean = float(np.mean(v_p[-(20 * 25) :]))
+    return {
+        str(b_start): round(
+            float(np.mean(by_bsec[b_start][-20:])) if len(by_bsec.get(b_start) or ()) >= 5 else global_mean,
+            2,
+        )
+        for b_start in MARKET_15M_BUCKET_STARTS
+    }
+
+
 def _compute_avg_15m_vol_20d(
     bundle_15m: Optional[ArrayBundle],
     target_day: date,
@@ -1269,18 +1321,10 @@ def _compute_avg_15m_vol_20d(
     Compute 20-day mean volume for the matching 15-minute IST clock bucket (default 09:15–09:30),
     falling back to mean 15m bar volume across prior 20 days if the exact bucket is sparse.
     """
-    if not bundle_15m or bundle_15m.get("ts_sec") is None or bundle_15m.get("volume") is None:
+    arrays = _prior_day_15m_arrays(bundle_15m, target_day)
+    if arrays is None:
         return 0.0
-
-    ts = bundle_15m["ts_sec"]
-    vols = np.nan_to_num(bundle_15m["volume"], nan=0.0)
-    day_start = ist_epoch_sec(target_day, time(0, 0))
-    prior_mask = (ts < day_start) & (vols > 0)
-    if not prior_mask.any():
-        return 0.0
-
-    ts_p = ts[prior_mask]
-    v_p = vols[prior_mask]
+    ts_p, v_p = arrays
     matched_vols: List[float] = []
     for t_sec, vol in zip(ts_p, v_p):
         dt = datetime.fromtimestamp(int(t_sec), IST)
@@ -1314,6 +1358,7 @@ def _extract_intraday_technicals(
         "current_15m_volume": 0.0,
         "live_15m_pace_vol": None,
         "live_bucket_sec_of_day": None,
+        "active_bucket_sec_of_day": None,
         "today_turnover_inr": 0.0,
         "bucket_sec_of_day": 9 * 3600 + 15 * 60,
     }
@@ -1429,6 +1474,7 @@ def _extract_intraday_technicals(
     b15_mask = (t_s >= b15_start) & (t_s < b15_end)
     cur_15m_vol = float(np.sum(v_s[b15_mask])) if b15_mask.any() else 0.0
     bucket_sec_of_day = (9 * 3600 + 15 * 60) + target_15m_idx * 900
+    active_bucket_sec_of_day = (9 * 3600 + 15 * 60) + cur_15m_idx * 900
 
     return {
         "ltp": ltp,
@@ -1441,6 +1487,7 @@ def _extract_intraday_technicals(
         "current_15m_volume": cur_15m_vol,
         "live_15m_pace_vol": live_pace_vol,
         "live_bucket_sec_of_day": live_bucket_sec_of_day,
+        "active_bucket_sec_of_day": active_bucket_sec_of_day,
         "today_turnover_inr": today_turnover,
         "bucket_sec_of_day": bucket_sec_of_day,
     }
@@ -2076,18 +2123,23 @@ def collect_live_screener_inputs(
     }
 
     candidates: List[StockCandidate] = []
+    avg_15m_vol_by_bucket: Dict[str, Dict[str, float]] = {}
     for tkr in tickers:
         ns_sym = _to_ns(tkr)
         hint = mover_hints.get(tkr, {})
         d_stats = _compute_daily_baseline_stats(daily_bundles.get(ns_sym), target_day)
         intra_stats = _extract_intraday_technicals(intra_bundles.get(ns_sym), target_day, eff_cutoff)
         bucket_sec = int(intra_stats["bucket_sec_of_day"] or (9 * 3600 + 15 * 60))
-        avg_15m_20d = _compute_avg_15m_vol_20d(bundles_15m.get(ns_sym), target_day, bucket_sec)
+        b15 = bundles_15m.get(ns_sym)
+        b_map = compute_avg_15m_vol_by_bucket(b15, target_day)
+        if b_map:
+            avg_15m_vol_by_bucket[tkr] = b_map
+        avg_15m_20d = _compute_avg_15m_vol_20d(b15, target_day, bucket_sec)
         live_vol_pace_ratio: Optional[float] = None
         live_pace_vol = intra_stats.get("live_15m_pace_vol")
         live_bsec = intra_stats.get("live_bucket_sec_of_day")
         if live_pace_vol is not None and live_bsec is not None:
-            avg_live_15m = _compute_avg_15m_vol_20d(bundles_15m.get(ns_sym), target_day, int(live_bsec))
+            avg_live_15m = _compute_avg_15m_vol_20d(b15, target_day, int(live_bsec))
             if avg_live_15m > 0.0:
                 live_vol_pace_ratio = round(float(live_pace_vol) / avg_live_15m, 3)
 
@@ -2181,6 +2233,7 @@ def collect_live_screener_inputs(
         "macro": macro,
         "candidates": candidates,
         "intra_bundles": intra_bundles,
+        "avg_15m_vol_by_bucket": avg_15m_vol_by_bucket,
         "sector_chg_map": sector_chg_map,
         "feed_warnings": feed_warnings,
         "ws_status": ws_status,
