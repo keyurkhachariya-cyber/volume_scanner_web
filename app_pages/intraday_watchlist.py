@@ -38,6 +38,7 @@ _DEFAULT_KEYS: Dict[str, Any] = {
     "iw_auto_scan": False,
     "iw_auto_tick": False,
     "iw_tick_sec": 1,
+    "iw_pending_ws_arm": False,
     "iw_ws_armed_key": None,
     "iw_synced_broker_sig": None,
 }
@@ -180,6 +181,13 @@ with st.sidebar:
         if (use_live_ws and ws_connected_now and wss_window_now and not is_replay_mode)
         else None
     )
+    if st.session_state.get("iw_pending_ws_arm"):
+        st.session_state.iw_auto_tick = True
+        st.session_state.iw_auto_scan = True
+        st.session_state.iw_tick_sec = 1
+        st.session_state.iw_pending_ws_arm = False
+        if arm_key:
+            st.session_state.iw_ws_armed_key = arm_key
     if arm_key and st.session_state.iw_ws_armed_key != arm_key:
         st.session_state.iw_auto_tick = True
         st.session_state.iw_auto_scan = True
@@ -252,9 +260,7 @@ with st.sidebar:
                 st.session_state.iw_live_bundles = {**(st.session_state.get("iw_live_bundles") or {}), **live_b}
             if live_ws_s:
                 st.session_state.iw_live_ws_status = live_ws_s
-            st.session_state.iw_auto_tick = True
-            st.session_state.iw_auto_scan = True
-            st.session_state.iw_tick_sec = 1
+            st.session_state.iw_pending_ws_arm = True
             st.rerun()
 
     st.divider()
@@ -388,9 +394,7 @@ if scan_now_clicked:
         and (not auto_tick)
         and bool((_scan_res.get("ws_status") or {}).get("ws_connected"))
     ):
-        st.session_state.iw_auto_tick = True
-        st.session_state.iw_auto_scan = True
-        st.session_state.iw_tick_sec = 1
+        st.session_state.iw_pending_ws_arm = True
         st.rerun()
 
 # Determine live fragment cadence cleanly

@@ -2479,6 +2479,147 @@ class TestIntradayScreenerUI(unittest.TestCase):
                 self.assertIn("TATAMOTORS.NS", at.session_state["iw_live_bundles"])
                 self.assertEqual(int(at.session_state["iw_live_ws_status"]["ticks"]), 455)
 
+    def test_all_day_watchlist_connect_wss_button_and_post_scan_arm_no_widget_mutation_error(self):
+        import core.intraday_screener as isc
+
+        app_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app.py"))
+        target_day = date(2026, 12, 3)
+        orig_resolve_session = isc.resolve_session_state
+        c1 = _make_valid_candidate("TATAMOTORS", "AUTO")
+        fake_inp = {
+            "target_day": target_day,
+            "cutoff_time": time(9, 35),
+            "is_replay": False,
+            "intra_interval": "1m",
+            "macro": _make_macro(),
+            "candidates": [c1],
+            "intra_bundles": {},
+            "feed_warnings": [],
+            "ws_status": {"ws_connected": True, "ws_started": True, "ticks": 50, "symbols_with_ticks": 6},
+        }
+        tick_bundle = {
+            "RELIANCE.NS": {
+                "ts_sec": np.array([ist_epoch_sec(target_day, time(9, 15)), ist_epoch_sec(target_day, time(9, 35))], dtype=np.int64),
+                "open": np.array([1280.0, 1285.0]),
+                "high": np.array([1286.0, 1288.0]),
+                "low": np.array([1279.0, 1284.0]),
+                "close": np.array([1284.0, 1287.5]),
+                "volume": np.array([10_000.0, 15_000.0]),
+            }
+        }
+        # Part A: Click "Connect Live WSS Now" when WSS is disconnected (previously crashed iw_auto_tick after widget init)
+        with tempfile.TemporaryDirectory() as tmp:
+            at = AppTest.from_file(app_path, default_timeout=20)
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=target_day),
+                patch("core.universe.get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", Path(tmp)),
+            ):
+                at.run()
+                self.assertEqual(list(at.exception), [])
+
+            at.session_state["upstox_access_token"] = "tok-cold-start"
+            at.session_state["data_source_choice"] = "Upstox v3"
+
+            ws_state_ref = {"connected": False}
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=target_day),
+                patch("core.holidays.is_wss_active_window", return_value=True),
+                patch("core.universe.get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+                patch(
+                    "core.intraday_screener.resolve_session_state",
+                    side_effect=lambda **kw: orig_resolve_session(
+                        now_ist=datetime(2026, 12, 3, 9, 35, tzinfo=IST),
+                        holidays_set=set(),
+                    ),
+                ),
+                patch(
+                    "providers.get_upstox_stream_status",
+                    side_effect=lambda tok: {
+                        "ws_connected": ws_state_ref["connected"],
+                        "ws_started": ws_state_ref["connected"],
+                        "ticks": 50 if ws_state_ref["connected"] else 0,
+                        "symbols_with_ticks": 6 if ws_state_ref["connected"] else 0,
+                    },
+                ),
+                patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_inp),
+                patch(
+                    "core.intraday_screener_feeds.fetch_watchlist_intraday_bars",
+                    side_effect=lambda **kw: (
+                        ws_state_ref.__setitem__("connected", True) or tick_bundle,
+                        {"ws_connected": True, "ws_started": True, "ticks": 50, "symbols_with_ticks": 6},
+                    ),
+                ),
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", Path(tmp)),
+            ):
+                at.switch_page("app_pages/intraday_watchlist.py").run()
+                self.assertEqual(list(at.exception), [])
+                connect_btns = [b for b in at.button if b.label == "Connect Live WSS Now"]
+                self.assertEqual(len(connect_btns), 1)
+                connect_btns[0].click().run()
+                self.assertEqual(list(at.exception), [])
+                self.assertTrue(bool(at.session_state["iw_auto_tick"]))
+                self.assertTrue(bool(at.session_state["iw_auto_scan"]))
+                self.assertEqual(int(at.session_state["iw_tick_sec"]), 1)
+
+        # Part B: Click "Scan Watchlist Now" when WSS transitions False -> True during scan
+        with tempfile.TemporaryDirectory() as tmp:
+            at2 = AppTest.from_file(app_path, default_timeout=20)
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=target_day),
+                patch("core.universe.get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", Path(tmp)),
+            ):
+                at2.run()
+                self.assertEqual(list(at2.exception), [])
+
+            at2.session_state["upstox_access_token"] = "tok-scan-start"
+            at2.session_state["data_source_choice"] = "Upstox v3"
+            ws_scan_ref = {"connected": False}
+            with (
+                patch("core.holidays.get_holidays", return_value=set()),
+                patch("core.holidays.get_previous_trading_day", return_value=target_day),
+                patch("core.holidays.is_wss_active_window", return_value=True),
+                patch("core.universe.get_fno_universe", return_value=(["RELIANCE.NS"], "Mock")),
+                patch(
+                    "core.intraday_screener.resolve_session_state",
+                    side_effect=lambda **kw: orig_resolve_session(
+                        now_ist=datetime(2026, 12, 3, 9, 35, tzinfo=IST),
+                        holidays_set=set(),
+                    ),
+                ),
+                patch(
+                    "providers.get_upstox_stream_status",
+                    side_effect=lambda tok: {
+                        "ws_connected": ws_scan_ref["connected"],
+                        "ws_started": ws_scan_ref["connected"],
+                        "ticks": 50 if ws_scan_ref["connected"] else 0,
+                        "symbols_with_ticks": 6 if ws_scan_ref["connected"] else 0,
+                    },
+                ),
+                patch(
+                    "core.intraday_screener_feeds.collect_live_screener_inputs",
+                    side_effect=lambda **kw: ws_scan_ref.__setitem__("connected", True) or fake_inp,
+                ),
+                patch(
+                    "core.intraday_screener_feeds.fetch_watchlist_intraday_bars",
+                    return_value=(tick_bundle, {"ws_connected": True, "ws_started": True, "ticks": 50, "symbols_with_ticks": 6}),
+                ),
+                patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", Path(tmp)),
+            ):
+                at2.switch_page("app_pages/intraday_watchlist.py").run()
+                self.assertEqual(list(at2.exception), [])
+                scan_btns = [b for b in at2.button if b.label == "Scan Watchlist Now"]
+                self.assertEqual(len(scan_btns), 1)
+                scan_btns[0].click().run()
+                self.assertEqual(list(at2.exception), [])
+                self.assertTrue(bool(at2.session_state["iw_auto_tick"]))
+                self.assertTrue(bool(at2.session_state["iw_auto_scan"]))
+                self.assertEqual(int(at2.session_state["iw_tick_sec"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
