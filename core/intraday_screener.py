@@ -130,6 +130,7 @@ class ScreenerConfig:
     block_new_entries_in_opening_range: bool = True
     block_new_entries_in_manage_only: bool = True
     block_new_entries_in_mis_squareoff: bool = True
+    block_new_entries_when_market_closed: bool = False
     new_entry_cutoff_time: Optional[time] = time(15, 0)
     min_atr_sl_mult: float = 0.35
     max_atr_sl_mult: float = 1.00
@@ -1026,11 +1027,21 @@ def evaluate_trade_regime(
     ):
         triggers.append("SESSION_MIS_SQUAREOFF_FREEZE (15:10-15:20 IST)")
     if (
+        session_info is not None
+        and session_info.state == SESSION_MARKET_CLOSED
+        and cfg.block_new_entries_when_market_closed
+    ):
+        triggers.append("SESSION_MARKET_CLOSED_NO_NEW_ENTRIES")
+    if (
         cfg.new_entry_cutoff_time is not None
         and session_info is not None
-        and session_info.state in (SESSION_ACTIVE_MONITORING, SESSION_MANAGE_ONLY)
+        and session_info.is_trading_day
         and eval_time is not None
         and eval_time >= cfg.new_entry_cutoff_time
+        and (
+            session_info.state in (SESSION_ACTIVE_MONITORING, SESSION_MANAGE_ONLY)
+            or (session_info.state == SESSION_MARKET_CLOSED and eval_time <= time(15, 35))
+        )
     ):
         triggers.append(f"AFTER_NEW_ENTRY_CUTOFF ({cfg.new_entry_cutoff_time.strftime('%H:%M')} IST)")
     if macro.nifty_range_pct is not None and macro.nifty_range_pct <= cfg.min_nifty_range_pct:

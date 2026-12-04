@@ -175,6 +175,17 @@ def _safe_float(val: Any) -> Optional[float]:
         return None
 
 
+def _sanitize_bid_ask_pair(raw_bid: Any, raw_ask: Any) -> Tuple[Optional[float], Optional[float]]:
+    """Keep strictly positive L1 quotes and drop crossed auction/closing pairs (`ask < bid`)."""
+    b = _safe_float(raw_bid)
+    a = _safe_float(raw_ask)
+    bid = b if (b is not None and b > 0.0) else None
+    ask = a if (a is not None and a > 0.0) else None
+    if bid is not None and ask is not None and ask < bid:
+        return None, None
+    return bid, ask
+
+
 def _get_nse_session(timeout: int = 8) -> Any:
     """Create or reuse a cookie-warmed NSE curl_cffi browser session."""
     global _NSE_SESSION, _NSE_SESSION_CREATED_MONO
@@ -791,10 +802,9 @@ def _fetch_upstox_batch_quote_records(
                 depth = entry.get("depth") if isinstance(entry.get("depth"), dict) else {}
                 buys = depth.get("buy") if isinstance(depth.get("buy"), list) else []
                 sells = depth.get("sell") if isinstance(depth.get("sell"), list) else []
-                raw_bid = _safe_float(buys[0].get("price")) if buys and isinstance(buys[0], dict) else None
-                raw_ask = _safe_float(sells[0].get("price")) if sells and isinstance(sells[0], dict) else None
-                best_bid = raw_bid if (raw_bid is not None and raw_bid > 0.0) else None
-                best_ask = raw_ask if (raw_ask is not None and raw_ask > 0.0) else None
+                raw_bid = buys[0].get("price") if buys and isinstance(buys[0], dict) else None
+                raw_ask = sells[0].get("price") if sells and isinstance(sells[0], dict) else None
+                best_bid, best_ask = _sanitize_bid_ask_pair(raw_bid, raw_ask)
 
                 ltp = _safe_float(entry.get("last_price"))
                 net_chg = _safe_float(entry.get("net_change"))
@@ -991,10 +1001,7 @@ def _parse_nextapi_quote_entry(payload: Any) -> Optional[Dict[str, Any]]:
     price_info = entry.get("priceInfo") if isinstance(entry.get("priceInfo"), dict) else {}
     meta_data = entry.get("metaData") if isinstance(entry.get("metaData"), dict) else {}
 
-    buy1 = _safe_float(order_book.get("buyPrice1"))
-    sell1 = _safe_float(order_book.get("sellPrice1"))
-    best_bid = buy1 if (buy1 is not None and buy1 > 0.0) else None
-    best_ask = sell1 if (sell1 is not None and sell1 > 0.0) else None
+    best_bid, best_ask = _sanitize_bid_ask_pair(order_book.get("buyPrice1"), order_book.get("sellPrice1"))
 
     lower_cp: Optional[float] = None
     upper_cp: Optional[float] = None
@@ -1635,10 +1642,7 @@ def _collect_wss_intraday_and_depth(
             ws_bundles[ns_sym] = b
         q = stream.get_live_quote(ns_sym)
         if q and (q.get("best_bid") is not None or q.get("best_ask") is not None):
-            raw_bid = _safe_float(q.get("best_bid"))
-            raw_ask = _safe_float(q.get("best_ask"))
-            bid_pos = raw_bid if (raw_bid is not None and raw_bid > 0.0) else None
-            ask_pos = raw_ask if (raw_ask is not None and raw_ask > 0.0) else None
+            bid_pos, ask_pos = _sanitize_bid_ask_pair(q.get("best_bid"), q.get("best_ask"))
             if bid_pos is not None or ask_pos is not None:
                 ws_depth[_strip_ns(ns_sym)] = {
                     "best_bid": bid_pos,
@@ -2170,24 +2174,24 @@ def collect_live_screener_inputs(
             depth_map = _fetch_upstox_depth_and_circuits(syms_ns, upstox_access_token)
         if not depth_map:
             depth_map = _fetch_nse_quote_depth_fallback(tickers, max_calls=12)
-        # Merge live WSS L1 bid/ask ticks over REST snapshots only for positive prices
+        # Merge live WSS L1 bid/ask ticks over REST snapshots cleanly without allowing crossed quotes
         for tkr, ws_q in ws_depth_map.items():
             merged = dict(depth_map.get(tkr) or {})
-            w_bid = _safe_float(ws_q.get("best_bid"))
-            w_ask = _safe_float(ws_q.get("best_ask"))
-            if w_bid is not None and w_bid > 0.0:
+            w_bid, w_ask = _sanitize_bid_ask_pair(ws_q.get("best_bid"), ws_q.get("best_ask"))
+            if w_bid is not None and w_ask is not None:
                 merged["best_bid"] = w_bid
-            if w_ask is not None and w_ask > 0.0:
                 merged["best_ask"] = w_ask
-            if (
-                merged.get("best_bid") is not None
-                and merged.get("best_ask") is not None
-                and float(merged["best_ask"]) < float(merged["best_bid"])
-            ):
-                if w_bid is not None and w_bid > 0.0 and (w_ask is None or w_ask <= 0.0):
+            elif w_bid is not None:
+                merged["best_bid"] = w_bid
+                if merged.get("best_ask") is not None and float(merged["best_ask"]) < w_bid:
                     merged["best_ask"] = None
-                elif w_ask is not None and w_ask > 0.0 and (w_bid is None or w_bid <= 0.0):
+            elif w_ask is not None:
+                merged["best_ask"] = w_ask
+                if merged.get("best_bid") is not None and w_ask < float(merged["best_bid"]):
                     merged["best_bid"] = None
+            merged["best_bid"], merged["best_ask"] = _sanitize_bid_ask_pair(
+                merged.get("best_bid"), merged.get("best_ask")
+            )
             depth_map[tkr] = merged
 
     manual_cat_norm = {

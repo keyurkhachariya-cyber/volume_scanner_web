@@ -133,6 +133,7 @@ def _build_configs(cfg_dict: Dict[str, Any]) -> Tuple[ScreenerConfig, List[str]]
         halt_after_1430=(not bool(cfg_dict.get("allow_post_1430", True))),
         block_opening_range=True,
         block_mis_squareoff=True,
+        block_market_closed=True,
         entry_cutoff_time=time(15, 0),
     )
     return wl_cfg, pinned_list

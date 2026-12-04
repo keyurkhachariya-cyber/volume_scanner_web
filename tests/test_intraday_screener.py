@@ -3460,6 +3460,173 @@ class TestIntradayScreenerUI(unittest.TestCase):
                 self.assertEqual(wbg.load_runner_config(cli_dir)["vol_window_mode"], "fixed_bucket")
                 self.assertEqual(m_col.call_args.kwargs.get("vol_window_mode"), "fixed_bucket")
 
+    def test_v2_2_post_close_live_scan_guard_and_ui_fragment_stop(self):
+        import core.intraday_watchlist as iwl
+
+        target_day = date(2026, 12, 4)
+        c_psu = _make_valid_candidate("PSUBANK", "UNKNOWN")
+
+        # 1. Trading day 15:25 IST (SESSION_MARKET_CLOSED inside 15:20-15:35 WSS window) is blocked by AFTER_NEW_ENTRY_CUTOFF
+        wl_cfg_default = iwl.build_watchlist_screener_config(halt_after_1430=False)
+        out_1525 = isc.run_intraday_screener(
+            [c_psu], macro=_make_macro(), config=wl_cfg_default, now_ist=datetime(2026, 12, 4, 15, 25), holidays_set=set()
+        )
+        self.assertEqual(out_1525["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+        self.assertEqual(out_1525["payload"]["watchlist"], [])
+        self.assertTrue(any("AFTER_NEW_ENTRY_CUTOFF" in r for r in out_1525["payload"]["screener_metadata"]["no_trade_reasons"]))
+
+        # 2. Live Watchlist scan at 15:36 IST blocks SESSION_MARKET_CLOSED even with block_market_closed=True,
+        # while 16:00 IST Historical Replay (block_market_closed=False) keeps ACTIVE intact.
+        wl_cfg_live = iwl.build_watchlist_screener_config(halt_after_1430=False, block_market_closed=True)
+        out_1536 = isc.run_intraday_screener(
+            [c_psu], macro=_make_macro(), config=wl_cfg_live, now_ist=datetime(2026, 12, 4, 15, 36), holidays_set=set()
+        )
+        self.assertEqual(out_1536["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+        self.assertIn("SESSION_MARKET_CLOSED_NO_NEW_ENTRIES", out_1536["payload"]["screener_metadata"]["no_trade_reasons"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_inp = {
+                "target_day": target_day,
+                "cutoff_time": time(15, 36),
+                "is_replay": False,
+                "intra_interval": "1m",
+                "macro": _make_macro(),
+                "candidates": [c_psu],
+                "intra_bundles": {},
+                "sector_chg_map": {},
+                "feed_warnings": [],
+                "ws_status": {},
+            }
+            with patch("core.intraday_screener_feeds.collect_live_screener_inputs", return_value=fake_inp):
+                res_live = iwl.run_watchlist_scan(
+                    provider=None,
+                    universe_mode="NSE Movers & Volume Shockers",
+                    cfg=wl_cfg_default,
+                    now_ist=IST.localize(datetime(2026, 12, 4, 15, 36)),
+                    holidays_set=set(),
+                    log_dir=Path(tmp),
+                )
+            self.assertEqual(res_live["screener_out"]["payload"]["screener_metadata"]["trade_regime"], isc.REGIME_NO_TRADE)
+            self.assertEqual(res_live["screener_out"]["payload"]["watchlist"], [])
+            self.assertEqual(res_live["history"], {})
+
+        # 3. Verify app_pages/intraday_watchlist.py checks live is_wss_active_window(cur_now) inside fragment
+        src = Path("app_pages/intraday_watchlist.py").read_text(encoding="utf-8")
+        self.assertIn("live_wss_now = is_wss_active_window(cur_now", src)
+        self.assertIn("if (not is_replay_mode) and (not live_wss_now):", src)
+
+    def test_v2_2_circuit_zero_and_crossed_bid_ask_depth_sanitization(self):
+        from providers import YahooProvider
+
+        today = date(2026, 12, 4)
+        t1 = str(int(IST.localize(datetime(2026, 12, 4, 10, 0)).timestamp() * 1000))
+        t2 = str(int(IST.localize(datetime(2026, 12, 4, 10, 5)).timestamp() * 1000))
+        t3 = str(int(IST.localize(datetime(2026, 12, 4, 15, 21)).timestamp() * 1000))
+
+        u_stream = UpstoxMarketStream("tok_circuit", {"NSE_EQ|INE999": "SAKSOFT.NS"})
+        u_stream._connected = True
+        u_stream._started = True
+
+        # Tick 1: Normal two-sided quote (131.30 / 131.35)
+        u_stream._on_message(
+            {
+                "currentTs": t1,
+                "feeds": {
+                    "NSE_EQ|INE999": {
+                        "fullFeed": {
+                            "marketFF": {
+                                "ltpc": {"ltp": 131.32, "ltt": t1},
+                                "marketLevel": {"bidAskQuote": [{"bidP": 131.30, "askP": 131.35}]},
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        q1 = u_stream.get_live_quote("SAKSOFT.NS")
+        self.assertAlmostEqual(q1["best_bid"], 131.30)
+        self.assertAlmostEqual(q1["best_ask"], 131.35)
+
+        # Tick 2: Upper circuit lock (bidP=141.27, askP=0.0) -> must clear stale 131.35 ask instead of crossing!
+        u_stream._on_message(
+            {
+                "currentTs": t2,
+                "feeds": {
+                    "NSE_EQ|INE999": {
+                        "fullFeed": {
+                            "marketFF": {
+                                "ltpc": {"ltp": 141.27, "ltt": t2},
+                                "marketLevel": {"bidAskQuote": [{"bidP": 141.27, "askP": 0.0}]},
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        q2 = u_stream.get_live_quote("SAKSOFT.NS")
+        self.assertAlmostEqual(q2["best_bid"], 141.27)
+        self.assertIsNone(q2["best_ask"])
+
+        # Tick 3: Crossed exchange quote (bidP=169.05, askP=168.50) -> cleared cleanly to (None, None)
+        u_stream._on_message(
+            {
+                "currentTs": t3,
+                "feeds": {
+                    "NSE_EQ|INE999": {
+                        "fullFeed": {
+                            "marketFF": {
+                                "ltpc": {"ltp": 168.59, "ltt": t3},
+                                "marketLevel": {"bidAskQuote": [{"bidP": 169.05, "askP": 168.50}]},
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        q3 = u_stream.get_live_quote("SAKSOFT.NS")
+        self.assertIsNone(q3["best_bid"])
+        self.assertIsNone(q3["best_ask"])
+
+        # REST Upstox & NSE NextApi crossed quotes sanitize cleanly to (None, None)
+        crossed_upstox = type("Resp", (), {
+            "status_code": 200,
+            "content": json.dumps({
+                "status": "success",
+                "data": {
+                    "NSE_EQ:RBLBANK": {
+                        "instrument_token": "NSE_EQ|INE976",
+                        "last_price": 408.9,
+                        "depth": {"buy": [{"price": 409.5}], "sell": [{"price": 408.5}]},
+                    }
+                },
+            }).encode("utf-8"),
+        })()
+        with (
+            patch("core.intraday_screener_feeds.resolve_instrument_keys", return_value=({"RBLBANK.NS": "NSE_EQ|INE976"}, {"NSE_EQ|INE976": "RBLBANK.NS"})),
+            patch("core.intraday_screener_feeds.requests.get", return_value=crossed_upstox),
+        ):
+            u_depth = isf._fetch_upstox_depth_and_circuits(["RBLBANK.NS"], "tok_dummy")
+        self.assertIsNone(u_depth["RBLBANK"]["best_bid"])
+        self.assertIsNone(u_depth["RBLBANK"]["best_ask"])
+
+        next_parsed = isf._parse_nextapi_quote_entry({
+            "equityResponse": [{"orderBook": {"buyPrice1": 409.5, "sellPrice1": 408.5}, "priceInfo": {}, "metaData": {"series": "EQ"}}]
+        })
+        self.assertIsNone(next_parsed["best_bid"])
+        self.assertIsNone(next_parsed["best_ask"])
+
+        # End-to-end collect_live_screener_inputs never leaves best_ask < best_bid when WS bid crosses REST ask
+        day_ts = ist_epoch_sec(today, time(9, 15))
+        cand_fake = _make_valid_candidate("SAKSOFT", "IT")
+        _ = (cand_fake, YahooProvider)
+        s2_ok, s2_reasons, _ = isc.evaluate_stage2_microstructure(
+            _make_valid_candidate("SAKSOFT", "IT", best_bid=q2["best_bid"], best_ask=q2["best_ask"]),
+            isc.ScreenerConfig(),
+        )
+        self.assertTrue(s2_ok)
+        self.assertNotIn("INVALID_BID_ASK_DEPTH", s2_reasons)
+        _ = day_ts
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

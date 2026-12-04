@@ -381,6 +381,7 @@ wl_cfg = watchlist_mod.build_watchlist_screener_config(
     halt_after_1430=(not bool(allow_post_1430)),
     block_opening_range=True,
     block_mis_squareoff=True,
+    block_market_closed=(not is_replay_mode),
     entry_cutoff_time=time(15, 0),
 )
 
@@ -501,8 +502,11 @@ def _render_live_watchlist_fragment() -> None:
     cur_now = datetime.now(IST)
     cur_state = st.session_state.iw_scan_state
     cur_hist = st.session_state.iw_history or {}
+    live_wss_now = is_wss_active_window(cur_now, background_refresh=True)
+    if (not is_replay_mode) and (not live_wss_now):
+        enforce_market_hours_shutdown()
 
-    if (not is_replay_mode) and wss_window_now and session_info.is_trading_day:
+    if (not is_replay_mode) and live_wss_now and session_info.is_trading_day:
         _bg_now_st = watchlist_bg.get_background_watchlist_status()
         if _bg_now_st.get("running"):
             _b_scan, _b_bundles, _b_ws = watchlist_bg.get_background_snapshot()

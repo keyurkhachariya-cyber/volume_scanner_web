@@ -13,6 +13,7 @@ from `core/scanner.py` and `core/orb_backtest.py`:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -358,6 +359,7 @@ def build_watchlist_screener_config(
     halt_after_1430: bool = False,
     block_opening_range: bool = True,
     block_mis_squareoff: bool = True,
+    block_market_closed: bool = False,
     entry_cutoff_time: Optional[time] = time(15, 0),
 ) -> ScreenerConfig:
     """Create a watchlist-mode ScreenerConfig enforcing all v2 filters without the 5-trade paper cap."""
@@ -393,6 +395,7 @@ def build_watchlist_screener_config(
         block_new_entries_in_opening_range=bool(block_opening_range),
         block_new_entries_in_manage_only=bool(halt_after_1430),
         block_new_entries_in_mis_squareoff=bool(block_mis_squareoff),
+        block_new_entries_when_market_closed=bool(block_market_closed),
         new_entry_cutoff_time=entry_cutoff_time,
         max_entry_chase_pct=src.max_entry_chase_pct,
         take_profit_r_mult=src.take_profit_r_mult,
@@ -653,10 +656,15 @@ def run_watchlist_scan(
         if (inputs.get("is_replay") or cutoff_time is not None)
         else now_dt
     )
+    run_cfg = (
+        replace(eff_cfg, block_new_entries_when_market_closed=True)
+        if ((not bool(inputs.get("is_replay"))) and cutoff_time is None and eval_dt.time() >= time(15, 0) and not eff_cfg.block_new_entries_when_market_closed)
+        else eff_cfg
+    )
     screener_out = run_intraday_screener(
         candidates=candidates,
         macro=inputs["macro"],
-        config=eff_cfg,
+        config=run_cfg,
         now_ist=eval_dt,
         holidays_set=holidays_set,
     )

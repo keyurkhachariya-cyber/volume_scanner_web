@@ -282,10 +282,30 @@ class BaseMarketStream:
             state["day_low"] = day_low if state["day_low"] is None else min(state["day_low"], day_low)
         if atp is not None and atp > 0:
             state["atp"] = atp
-        if best_bid is not None and best_bid > 0:
-            state["best_bid"] = float(best_bid)
-        if best_ask is not None and best_ask > 0:
-            state["best_ask"] = float(best_ask)
+        if (
+            best_bid is not None
+            and best_ask is not None
+            and best_bid > 0
+            and best_ask > 0
+            and best_ask < best_bid
+        ):
+            state["best_bid"] = None
+            state["best_ask"] = None
+        else:
+            if best_bid is not None:
+                if best_bid > 0:
+                    state["best_bid"] = float(best_bid)
+                    if state["best_ask"] is not None and state["best_ask"] < state["best_bid"]:
+                        state["best_ask"] = None
+                else:
+                    state["best_bid"] = None
+            if best_ask is not None:
+                if best_ask > 0:
+                    state["best_ask"] = float(best_ask)
+                    if state["best_bid"] is not None and state["best_ask"] < state["best_bid"]:
+                        state["best_bid"] = None
+                else:
+                    state["best_ask"] = None
         if tick_sec is not None:
             prev_ts = state["last_ts_sec"]
             state["last_ts_sec"] = tick_sec if prev_ts is None else max(prev_ts, tick_sec)
