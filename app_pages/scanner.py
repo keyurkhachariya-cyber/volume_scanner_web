@@ -13,7 +13,6 @@ import pandas as pd
 from core.holidays import get_holidays, is_market_open, is_wss_active_window, IST
 from core.oi import OI_BUILDUP_OPTIONS, SIGNAL_BEARISH, SIGNAL_BULLISH
 import core.scanner as scanner_mod
-import core.universe as universe_mod
 import providers
 from providers import (
     BrokerMarketAdapter,
@@ -31,9 +30,6 @@ from ui.auth_helpers import (
     detect_default_redirect_uri,
     extract_oauth_param,
     inspect_fivepaisa_jwt,
-    load_local_broker_auth,
-    pop_completed_oauth_token,
-    pop_oauth_handoff,
     register_oauth_handoff,
     save_local_broker_auth,
     store_completed_oauth_token,

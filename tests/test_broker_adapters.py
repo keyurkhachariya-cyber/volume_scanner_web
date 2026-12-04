@@ -146,6 +146,7 @@ class BrokerAdaptersTest(unittest.TestCase):
         try:
             with (
                 patch.object(scanner, "datetime", _FakeDt),
+                patch.object(up_mod, "datetime", _FakeDt),
                 patch.object(up_prov, "fetch_today_summaries", return_value=({"RELIANCE.NS": fake_summary}, {"provider": "upstox", "mode": "wss", "ws_connected": True, "ticks": 12})),
                 patch.object(up_prov, "_fetch_fut_oi_v3_sync", return_value=(up_mod._parse_upstox_v3_fut_quotes(v3_payload, {"NSE_FO|REL_DEC": "RELIANCE", "NSE_FO|REL_JAN": "RELIANCE"}), True)) as mock_v3,
                 patch.object(scanner, "get_oi_snapshot", side_effect=AssertionError("Must NOT call NSE OI when Upstox OI succeeds")),

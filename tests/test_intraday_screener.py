@@ -3627,6 +3627,259 @@ class TestIntradayScreenerUI(unittest.TestCase):
         self.assertNotIn("INVALID_BID_ASK_DEPTH", s2_reasons)
         _ = day_ts
 
+    def test_watchlist_background_parallel_dual_pool_separate_files_and_shutdown(self):
+        import core.intraday_screener_paper as isp
+        import core.watchlist_background as wbg
+
+        target_day = date(2026, 12, 4)
+        c_nse = _make_valid_candidate("FORTIS", "HEALTHCARE")
+        c_batch = _make_valid_candidate("AXISBANK", "BANK")
+        batch_dir_name = "upstox_fno_batch"
+
+        def _fake_inputs(**kwargs):
+            umode = str(kwargs.get("universe_mode") or "")
+            is_batch = umode == "Upstox F&O Batch Rank (All ~218)"
+            return {
+                "target_day": target_day,
+                "cutoff_time": kwargs.get("cutoff_time") or time(10, 15),
+                "is_replay": False,
+                "intra_interval": "1m",
+                "macro": _make_macro(),
+                "candidates": [c_batch if is_batch else c_nse],
+                "intra_bundles": {},
+                "sector_chg_map": {"BANK": 1.1} if is_batch else {"HEALTHCARE": 1.2},
+                "feed_warnings": [],
+                "ws_status": {"ws_connected": True, "ticks": 42},
+            }
+
+        cfg_dict = {
+            "data_source": "Yahoo Finance",
+            "use_live_ws": True,
+            "universe_mode": "NSE Movers & Volume Shockers",
+            "parallel_pools": ["Upstox F&O Batch Rank (All ~218)", "NSE Movers & Volume Shockers"],
+            "max_candidates": 50,
+            "pinned_tickers": "",
+            "scan_interval_sec": 60,
+            "tick_interval_sec": 1,
+            "min_rel_atr_pct": 1.5,
+            "max_rel_atr_pct": 3.5,
+            "min_vol_surge_15m": 1.5,
+            "min_excess_rs_pct": 1.0,
+            "min_abs_stock_chg_pct": 0.5,
+            "block_sector_headwind": True,
+            "require_active_or": True,
+            "allow_post_1430": True,
+            "tp_r_mult": 2.0,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            batch_dir = tmp_dir / batch_dir_name
+            self.assertEqual(wbg.normalize_parallel_pools("NSE Movers & Volume Shockers", cfg_dict["parallel_pools"]), ["Upstox F&O Batch Rank (All ~218)"])
+            self.assertEqual(wbg.resolve_pool_log_dir(tmp_dir, "Upstox F&O Batch Rank (All ~218)", "NSE Movers & Volume Shockers"), batch_dir)
+
+            try:
+                # 1. Dual scan runs primary + parallel pool into separate folders while sharing session_cache
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=True),
+                    patch("core.intraday_screener_feeds.collect_live_screener_inputs", side_effect=_fake_inputs) as mock_collect,
+                ):
+                    r_scan = wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 4, 10, 15)),
+                        force_scan=True,
+                        log_dir=tmp_dir,
+                        now_mono=100.0,
+                    )
+                    self.assertEqual(r_scan["status"], "SCANNED")
+                    self.assertEqual(len(r_scan.get("parallel_results") or []), 1)
+                    self.assertEqual(mock_collect.call_count, 2)
+
+                # Verify primary and parallel files are cleanly isolated
+                prim_hist = isp.load_radar_history(target_day=target_day, log_dir=tmp_dir, store_name="live_watchlist")
+                batch_hist = isp.load_radar_history(target_day=target_day, log_dir=batch_dir, store_name="live_watchlist")
+                self.assertIn("FORTIS__LONG", prim_hist)
+                self.assertNotIn("AXISBANK__LONG", prim_hist)
+                self.assertIn("AXISBANK__LONG", batch_hist)
+                self.assertNotIn("FORTIS__LONG", batch_hist)
+                self.assertTrue((batch_dir / wbg.RUNNER_CONFIG_FILENAME).exists())
+                self.assertEqual(wbg.load_runner_config(batch_dir)["universe_mode"], "Upstox F&O Batch Rank (All ~218)")
+
+                # Snapshots resolve cleanly per log_dir
+                with wbg._BG_LOCK:
+                    wbg._BG_STATE["log_dir"] = tmp_dir
+                    wbg._BG_STATE["config"] = wbg._normalize_runner_config(cfg_dict)
+                p_scan, _, _ = wbg.get_background_snapshot()
+                b_scan, _, _ = wbg.get_background_snapshot(log_dir=batch_dir)
+                self.assertEqual([w["ticker"] for w in p_scan["screener_out"]["payload"]["watchlist"]], ["FORTIS"])
+                self.assertEqual([w["ticker"] for w in b_scan["screener_out"]["payload"]["watchlist"]], ["AXISBANK"])
+                profiles = wbg.list_pool_profiles(base_log_dir=tmp_dir, config=cfg_dict)
+                self.assertEqual([p["log_dir"] for p in profiles], [tmp_dir, batch_dir])
+
+                # 2. Tick step updates both pools independently
+                tp_bars = {
+                    "AXISBANK.NS": {
+                        "ts_sec": np.array([ist_epoch_sec(target_day, time(10, 15)), ist_epoch_sec(target_day, time(10, 18))], dtype=np.int64),
+                        "open": np.array([984.0, 996.0]),
+                        "high": np.array([986.0, 1002.0]),
+                        "low": np.array([983.0, 995.0]),
+                        "close": np.array([985.0, 1001.0]),
+                        "volume": np.array([20_000.0, 45_000.0]),
+                    }
+                }
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=True),
+                    patch("core.intraday_screener_feeds.fetch_watchlist_intraday_bars", return_value=(tp_bars, {"ws_connected": True, "ticks": 88})),
+                ):
+                    r_tick = wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 4, 10, 18)),
+                        log_dir=tmp_dir,
+                        now_mono=105.0,
+                    )
+                    self.assertEqual(r_tick["status"], "TICKED")
+                    self.assertEqual(r_tick["parallel_results"][0]["status"], "TICKED")
+
+                prim_acts = isp.load_watchlist_actions(target_day, log_dir=tmp_dir)
+                batch_acts = isp.load_watchlist_actions(target_day, log_dir=batch_dir)
+                self.assertNotIn("HIT_TARGET_2R", list(prim_acts["Event_Type"]))
+                self.assertIn("HIT_TARGET_2R", list(batch_acts["Event_Type"]))
+
+                # 3. Post-close (15:36 IST) calls enforce_market_hours_shutdown and logs MARKET_CLOSED
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=False),
+                    patch("core.watchlist_background.enforce_market_hours_shutdown", return_value=True) as mock_shut,
+                ):
+                    r_closed = wbg.run_watchlist_background_step(
+                        config=cfg_dict,
+                        now_dt=IST.localize(datetime(2026, 12, 4, 15, 36)),
+                        log_dir=tmp_dir,
+                        now_mono=200.0,
+                        enforce_market_hours=True,
+                    )
+                    self.assertEqual(r_closed["status"], "MARKET_CLOSED")
+                    mock_shut.assert_called_once()
+
+                # 4. CLI --universe + --parallel-universe smoke test
+                cli_dir = tmp_dir / "cli_dual"
+                with (
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.intraday_screener_feeds.collect_live_screener_inputs", side_effect=_fake_inputs),
+                ):
+                    rc = wbg.main([
+                        "--source", "Yahoo Finance",
+                        "--universe", "NSE Movers & Volume Shockers",
+                        "--parallel-universe", "Upstox F&O Batch Rank (All ~218)",
+                        "--log-dir", str(cli_dir),
+                    ])
+                    self.assertEqual(rc, 0)
+                    today_cli = datetime.now(IST).date()
+                    self.assertTrue(isp.watchlist_actions_path(today_cli, log_dir=cli_dir).exists())
+                    self.assertTrue(isp.watchlist_actions_path(today_cli, log_dir=cli_dir / batch_dir_name).exists())
+            finally:
+                with wbg._BG_LOCK:
+                    wbg._BG_STATE["scan_state"] = None
+                    wbg._BG_STATE["live_bundles"] = {}
+                    wbg._BG_STATE["ws_status"] = {}
+                    wbg._BG_STATE["session_cache"] = {}
+                    wbg._BG_STATE["parallel_states"] = {}
+                    wbg._BG_STATE["last_scan_ts"] = 0.0
+                    wbg._BG_STATE["last_tick_ts"] = 0.0
+                    wbg._BG_STATE["log_dir"] = None
+
+    def test_watchlist_ui_parallel_pool_selector_and_viewer(self):
+        import core.intraday_screener_paper as isp
+        import core.watchlist_background as wbg
+
+        app_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app.py"))
+        target_day = datetime.now(IST).date()
+        orig_resolve_session = isc.resolve_session_state
+
+        def _fake_inputs(**kwargs):
+            is_batch = str(kwargs.get("universe_mode") or "") == "Upstox F&O Batch Rank (All ~218)"
+            return {
+                "target_day": target_day,
+                "cutoff_time": time(10, 30),
+                "is_replay": False,
+                "intra_interval": "1m",
+                "macro": _make_macro(),
+                "candidates": [_make_valid_candidate("AXISBANK" if is_batch else "FORTIS", "BANK" if is_batch else "HEALTHCARE")],
+                "intra_bundles": {},
+                "sector_chg_map": {"BANK": 1.1, "HEALTHCARE": 1.2},
+                "feed_warnings": [],
+                "ws_status": {},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            wbg.save_runner_config(
+                {
+                    "universe_mode": "NSE Movers & Volume Shockers",
+                    "parallel_pools": ["Upstox F&O Batch Rank (All ~218)"],
+                },
+                log_dir=tmp_dir,
+            )
+            try:
+                with (
+                    patch("core.holidays.get_holidays", return_value=set()),
+                    patch("core.holidays.get_previous_trading_day", return_value=target_day),
+                    patch("core.holidays.is_wss_active_window", return_value=True),
+                    patch("core.watchlist_background.get_holidays", return_value=set()),
+                    patch("core.watchlist_background.is_wss_active_window", return_value=True),
+                    patch(
+                        "core.intraday_screener.resolve_session_state",
+                        side_effect=lambda **kw: orig_resolve_session(
+                            now_ist=datetime(2026, 12, 4, 10, 30, tzinfo=IST),
+                            holidays_set=set(),
+                        ),
+                    ),
+                    patch(
+                        "core.watchlist_background.resolve_session_state",
+                        side_effect=lambda **kw: orig_resolve_session(
+                            now_ist=datetime(2026, 12, 4, 10, 30, tzinfo=IST),
+                            holidays_set=set(),
+                        ),
+                    ),
+                    patch("core.universe.get_fno_universe", return_value=(["FORTIS.NS", "AXISBANK.NS"], "Mock")),
+                    patch("core.intraday_screener_feeds.collect_live_screener_inputs", side_effect=_fake_inputs),
+                    patch("core.intraday_screener_feeds.fetch_watchlist_intraday_bars", return_value=({}, {})),
+                    patch("core.intraday_screener_paper.DEFAULT_PAPER_DIR", tmp_dir),
+                ):
+                    at = AppTest.from_file(app_path, default_timeout=20)
+                    at.run()
+                    at.switch_page("app_pages/intraday_watchlist.py").run()
+                    self.assertEqual(list(at.exception), [])
+
+                    ms = [m for m in at.multiselect if m.label == "Parallel background pools (separate logs)"]
+                    self.assertEqual(len(ms), 1)
+                    self.assertEqual(list(ms[0].value), ["Upstox F&O Batch Rank (All ~218)"])
+
+                    view_boxes = [sb for sb in at.selectbox if sb.label == "Monitor pool view"]
+                    self.assertEqual(len(view_boxes), 1)
+
+                    [b for b in at.button if b.label == "Start Background Monitor"][0].click().run()
+                    self.assertEqual(list(at.exception), [])
+                    st_now = wbg.get_background_watchlist_status()
+                    self.assertTrue(st_now["running"])
+                    self.assertEqual(len(st_now.get("parallel_pools") or []), 1)
+
+                    # Switch Monitor pool view to the parallel pool cleanly
+                    view_boxes = [sb for sb in at.selectbox if sb.label == "Monitor pool view"]
+                    view_boxes[0].select("Parallel: Upstox F&O Batch Rank (All ~218)").run()
+                    self.assertEqual(list(at.exception), [])
+
+                    [b for b in at.button if b.label == "Stop Background Monitor"][0].click().run()
+                    self.assertEqual(list(at.exception), [])
+                    batch_acts = isp.load_watchlist_actions(target_day, log_dir=tmp_dir / "upstox_fno_batch")
+                    self.assertIn("RUNNER_STARTED", list(batch_acts["Event_Type"]))
+            finally:
+                wbg.stop_background_watchlist_runner(log_action=False, log_dir=tmp_dir)
+                with wbg._BG_LOCK:
+                    wbg._BG_STATE["parallel_states"] = {}
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

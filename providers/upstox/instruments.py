@@ -131,12 +131,6 @@ def fetch_upstox_nse_instruments(
     return eq_map, fut_map
 
 
-def fetch_upstox_nse_eq_map(timeout: int = 25) -> Dict[str, str]:
-    """Download and decompress Upstox's NSE.json.gz instrument master into an equity key map."""
-    eq_map, _ = fetch_upstox_nse_instruments(timeout=timeout)
-    return eq_map
-
-
 def _load_disk_map() -> Optional[Tuple[str, Dict[str, str], Optional[Dict[str, List[Dict[str, Any]]]]]]:
     if not INSTRUMENTS_CACHE_FILE.exists():
         return None

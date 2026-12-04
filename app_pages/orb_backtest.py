@@ -15,7 +15,7 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from core.holidays import IST, get_holidays, is_market_open, is_wss_active_window
+from core.holidays import IST, get_holidays, is_wss_active_window
 from core.orb_backtest import (
     ALLOC_ADDITIVE,
     ALLOC_NORMALIZED,
@@ -49,12 +49,9 @@ from core.orb_forward import (
     SIGNALS_FILENAME,
     TRADES_FILENAME,
     clear_forward_logs,
-    default_nifty_forward_recipes,
     evaluate_and_record_forward_session,
     import_forward_logs,
-    load_forward_events,
     load_forward_signals,
-    load_forward_trades,
     save_forward_config,
 )
 from providers.upstox.stream import get_upstox_stream_status

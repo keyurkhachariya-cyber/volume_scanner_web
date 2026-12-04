@@ -19,17 +19,15 @@ from datetime import date, datetime, time, timedelta
 import io
 import json
 import math
-from pathlib import Path
-import re
 import threading
 import time as pytime
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote as _url_quote
 
 import numpy as np
 import requests
 
-from core.holidays import get_holidays, get_previous_trading_day, is_market_open, is_wss_active_window
+from core.holidays import get_holidays, get_previous_trading_day, is_wss_active_window
 from core.intraday_screener import (
     CATALYST_EARNINGS_SURPRISE,
     CATALYST_NONE,
@@ -50,9 +48,9 @@ from core.utils import (
 )
 from providers.base import ArrayBundle, MarketDataProvider
 from providers.fivepaisa.instruments import resolve_scrip_codes
-from providers.fivepaisa.stream import get_active_fivepaisa_stream, get_or_start_fivepaisa_stream
+from providers.fivepaisa.stream import get_or_start_fivepaisa_stream
 from providers.upstox.instruments import get_upstox_nse_fut_map, resolve_instrument_keys
-from providers.upstox.stream import get_active_upstox_stream, get_or_start_upstox_stream
+from providers.upstox.stream import get_or_start_upstox_stream
 from providers.yahoo.provider import YahooProvider
 
 SCREENER_CACHE_DIR = CACHE_DIR / "intraday_screener"

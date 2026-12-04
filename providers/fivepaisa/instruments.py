@@ -110,12 +110,6 @@ def _fetch_scripmaster_with_source(timeout: int = 30) -> Tuple[Dict[str, str], s
     raise ValueError(f"All 5paisa ScripMaster URLs failed ({last_exc})")
 
 
-def fetch_fivepaisa_nse_eq_map(timeout: int = 30) -> Dict[str, str]:
-    """Download 5paisa ScripMaster CSV from live API route or official fallback snapshot."""
-    eq_map, _ = _fetch_scripmaster_with_source(timeout=timeout)
-    return eq_map
-
-
 def _load_disk_map() -> Optional[Tuple[str, Dict[str, str], str]]:
     if not INSTRUMENTS_CACHE_FILE.exists():
         return None

@@ -28,10 +28,22 @@ Complete step-by-step reference for running this scanner persistently on Oracle 
 
 ---
 
+## Quick Links
+
+* **Oracle Cloud Free Tier Sign-Up:** https://signup.oraclecloud.com
+* **Oracle Cloud Free Tier Overview:** https://www.oracle.com/cloud/free
+* **Oracle Cloud Console (OCI Login):** https://cloud.oracle.com
+* **Cloudflare Zero Trust Dashboard:** https://one.dash.cloudflare.com
+* **Cloudflare `cloudflared` ARM64 `.deb`:** https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64.deb
+* **Upstox Developer / App Portal:** https://account.upstox.com/developer/apps
+* **Project Repository:** https://github.com/keyurkhachariya-cyber/volume_scanner_web.git
+
+---
+
 ## 2. Sign-Up & Create the VM
 
-1. **Choose Home Region permanently at sign-up:** Pick **India West (Mumbai — `ap-mumbai-1`)** or **India South (Hyderabad — `ap-hyderabad-1`)**. Always Free compute can **only** be created in this Home Region.
-2. Go to **Compute → Instances → Create Instance**:
+1. **Sign up at https://signup.oraclecloud.com** and **choose your Home Region permanently at sign-up:** Pick **India West (Mumbai — `ap-mumbai-1`)** or **India South (Hyderabad — `ap-hyderabad-1`)**. Always Free compute can **only** be created in this Home Region.
+2. Log into **https://cloud.oracle.com** → Go to **Compute → Instances → Create Instance**:
    * **Name:** `fno-volume-scanner`
    * **Placement:** Same Home Region Availability Domain
    * **Image:** **Ubuntu 24.04 Minimal aarch64** (or **Ubuntu 22.04 Minimal aarch64**)
@@ -56,11 +68,14 @@ ssh -i ~/Downloads/oci-scanner.key ubuntu@<YOUR_PUBLIC_IP>
 Install system packages and Python environment:
 
 ```bash
+# Set VM clock to IST (recommended so systemd/cron/logs match NSE market hours)
+sudo timedatectl set-timezone Asia/Kolkata
+
 sudo apt update && sudo apt upgrade -y
 sudo apt install -y git python3 python3-venv python3-pip build-essential libffi-dev python3-dev
 
 # Clone your repository
-git clone <YOUR_REPO_URL> ~/volume_scanner_web
+git clone https://github.com/keyurkhachariya-cyber/volume_scanner_web.git ~/volume_scanner_web
 cd ~/volume_scanner_web
 
 # Create venv & upgrade pip first so Linux aarch64 binary wheels (curl_cffi, orjson, pyarrow) resolve cleanly
@@ -124,8 +139,13 @@ Because the scanner binds to `127.0.0.1:8501` above, strangers on the internet c
 
 ### Option A: Cloudflare Tunnel (Easiest — Zero Open Firewall Ports)
 * Keeps all incoming ports (`8501`, `80`, `443`) **closed** in OCI and Ubuntu firewalls, gives automatic HTTPS (`https://scanner.yourdomain.com`), and lets you put **Cloudflare Access** (email OTP / Google login) in front for free.
-1. Install `cloudflared` (`arm64` `.deb` from Cloudflare) on the VM.
-2. Point the tunnel hostname to `http://localhost:8501` in Cloudflare Zero Trust Dashboard.
+1. Install `cloudflared` (Ubuntu ARM64 / `aarch64`):
+   ```bash
+   curl -L --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64.deb
+   sudo dpkg -i cloudflared.deb
+   ```
+2. Open **https://one.dash.cloudflare.com** → **Networks → Tunnels → Create a tunnel** (`Cloudflared`), run the generated `sudo cloudflared service install <TOKEN>` command on the VM, and add a **Public Hostname** routing `https://scanner.yourdomain.com` → `http://localhost:8501`.
+3. Under **Access → Applications** on https://one.dash.cloudflare.com, add an OTP/email policy so only your email can open the app.
 
 ### Option B: Direct Domain + Caddy Reverse Proxy (HTTPS + Basic Auth)
 If you want direct access without Cloudflare (requires opening ports `80` and `443` in **both** OCI VCN Security List and Ubuntu `iptables`/`ufw`):
@@ -154,4 +174,34 @@ If you want direct access without Cloudflare (requires opening ports `80` and `4
 * **NSE India (`core/oi.py`) on datacenter IPs:**
   OCI Mumbai/Hyderabad gives low latency to Indian markets, though NSE's Akamai WAF may still occasionally rate-limit datacenter IPs. When throttled, `core/oi.py` backs off safely (`60s → 600s`) and price/volume scanning continues uninterrupted.
 * **Indian Broker API / WebSocket Secrets (Upstox v3 & 5paisa Xstream):**
-  Store broker API keys and credentials in `~/.streamlit/secrets.toml` (or `.streamlit/secrets.toml`, keep out of git, `chmod 600`), or pass via `EnvironmentFile=` in `fno-scanner.service`. Never commit `.cache/` or `secrets.toml`.
+  Create an app / retrieve credentials from https://account.upstox.com/developer/apps (for Upstox v3, update Upstox Redirect URI if using OAuth on your custom domain), and store API keys in `~/.streamlit/secrets.toml` (or `.streamlit/secrets.toml`, keep out of git, `chmod 600`), or pass via `EnvironmentFile=` in `fno-scanner.service`. Never commit `.cache/` or `secrets.toml`.
+* **Running Watchlist v2.1 Background Monitor & Post-Market Logs (`intraday_screener_logs/`):**
+  * **Option 1 (From the Web UI):** Open **All-Day Watchlist (v2)** in the morning, log into your broker, and click **Start Background Monitor**. Even after closing your browser tab, `fno-scanner.service` keeps scanning & writing `watchlist_actions_YYYY-MM-DD.csv` and `watchlist_decisions_YYYY-MM-DD.jsonl` on persistent VM disk until `15:35 IST` auto-close.
+  * **Option 2 (100% Headless Daily Cron / CLI):** With VM timezone set to `Asia/Kolkata`, schedule `05 9 * * 1-5` (`09:05 IST` Mon–Fri) cleanly to launch the standalone Watchlist worker with zero browser interaction:
+    ```bash
+    05 9 * * 1-5 cd /home/ubuntu/volume_scanner_web && UPSTOX_ACCESS_TOKEN="<TOKEN>" ./venv/bin/python -m core.watchlist_background --watch --source "Upstox v3" >> /home/ubuntu/watchlist_cron.log 2>&1
+    ```
+    It stops automatically at `15:35 IST`, and all saved files remain ready to inspect in the **Decision & Action Journal** expander inside Streamlit after market close.
+
+---
+
+## 7. Automated CI/CD (GitHub Actions → Oracle Cloud)
+
+Workflow file: [`.github/workflows/ci-cd.yml`](../.github/workflows/ci-cd.yml)
+
+* **CI (`test` job):** Runs on every push (`main`, `feature/backtest`) and PR cleanly on Ubuntu + Python 3.11 before deploy.
+* **CD (`deploy_oci` job):** Connects over SSH once tests pass, pulls the updated branch, installs dependencies, and **protects live market hours (`09:05–15:35 IST`, Mon–Fri)** by skipping automatic `systemctl restart fno-scanner` mid-session unless manually triggered with `force_restart_during_market=true`.
+
+### One-Time CI/CD Setup (3 Steps)
+1. **Allow passwordless restart of ONLY `fno-scanner` on the OCI VM:**
+   ```bash
+   echo "ubuntu ALL=(ALL) NOPASSWD: /bin/systemctl restart fno-scanner, /bin/systemctl is-active fno-scanner" | sudo tee /etc/sudoers.d/fno-scanner-ci
+   sudo chmod 440 /etc/sudoers.d/fno-scanner-ci
+   ```
+2. **Allow inbound SSH port `22` (if restricted) or add GitHub Actions SSH public key** into `~/.ssh/authorized_keys` on the VM (generate a dedicated deploy keypair: `ssh-keygen -t ed25519 -f oci_ci_key -N ""`).
+3. **Add GitHub Repository Secrets** (`Settings → Secrets and variables → Actions → New repository secret`):
+   * `OCI_HOST`: Your OCI VM Public IPv4 address
+   * `OCI_USER`: `ubuntu`
+   * `OCI_SSH_KEY`: Private key contents (`oci_ci_key`)
+
+*(Until `OCI_HOST` and `OCI_SSH_KEY` are added, the CI test job runs normally on every push while the deploy step skips cleanly without failing.)*

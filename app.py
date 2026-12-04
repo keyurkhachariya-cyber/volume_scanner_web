@@ -9,8 +9,8 @@ from pathlib import Path
 import runpy
 import streamlit as st
 
+from core.baseline_cache import prune_cache
 from core.holidays import get_holidays
-from core.scanner import prune_cache
 import core.universe as universe_mod
 from ui.auth_helpers import (
     detect_default_redirect_uri,

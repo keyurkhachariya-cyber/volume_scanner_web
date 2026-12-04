@@ -10,6 +10,7 @@ and 2.0R Target levels), without touching the locked 09:35 Paper Book.
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 import time as pytime
 from typing import Any, Dict, List, Optional
 
@@ -265,17 +266,37 @@ with st.sidebar:
             st.rerun()
 
     st.divider()
+    _UNIVERSE_OPTIONS: List[str] = [
+        "NSE Movers & Volume Shockers",
+        "Upstox F&O Batch Rank (All ~218)",
+        "Upstox F&O Smartlist (Live)",
+        "NSE F&O Universe",
+        "Custom / Pinned Tickers Only",
+    ]
+    _saved_runner_cfg = watchlist_bg.load_runner_config(screener_paper.DEFAULT_PAPER_DIR)
     universe_mode = st.selectbox(
         "Candidate pool",
-        options=[
-            "NSE Movers & Volume Shockers",
-            "Upstox F&O Batch Rank (All ~218)",
-            "Upstox F&O Smartlist (Live)",
-            "NSE F&O Universe",
-            "Custom / Pinned Tickers Only",
-        ],
+        options=_UNIVERSE_OPTIONS,
         index=0,
         key="iw_universe_mode",
+    )
+    _parallel_options = [m for m in _UNIVERSE_OPTIONS if m != universe_mode]
+    if "iw_parallel_pools" not in st.session_state:
+        st.session_state.iw_parallel_pools = [
+            m for m in (_saved_runner_cfg.get("parallel_pools") or []) if m in _parallel_options
+        ]
+    else:
+        st.session_state.iw_parallel_pools = [
+            m for m in (st.session_state.get("iw_parallel_pools") or []) if m in _parallel_options
+        ]
+    parallel_pools = st.multiselect(
+        "Parallel background pools (separate logs)",
+        options=_parallel_options,
+        key="iw_parallel_pools",
+        help=(
+            "Runs alongside the primary pool inside the same Background Monitor (sharing 1 WSS stream) "
+            "and writes separate logs under intraday_screener_logs/<pool>/."
+        ),
     )
     max_candidates = st.slider("Max candidates to scan", min_value=15, max_value=80, value=50, step=5, key="iw_max_cands")
     pinned_raw = st.text_area(
@@ -313,6 +334,7 @@ with st.sidebar:
         "data_source": data_source,
         "use_live_ws": bool(use_live_ws),
         "universe_mode": universe_mode,
+        "parallel_pools": list(parallel_pools),
         "max_candidates": int(max_candidates),
         "pinned_tickers": pinned_raw,
         "scan_interval_sec": int(scan_sec),
@@ -328,13 +350,19 @@ with st.sidebar:
         "allow_post_1430": bool(allow_post_1430),
         "tp_r_mult": float(tp_r_mult),
     }
+    _active_p_list = bg_status.get("parallel_pools") or []
     if bg_running_now:
+        _pool_cnt = 1 + len(_active_p_list)
+        _pool_note = f"Pools: {_pool_cnt} · " if _active_p_list else ""
         st.success(
-            f"Running in background · Scans: {bg_status.get('scans_completed', 0)} · "
+            f"Running in background · {_pool_note}Scans: {bg_status.get('scans_completed', 0)} · "
             f"Ticks: {bg_status.get('ticks_completed', 0)} · Actions: {bg_status.get('actions_logged', 0)}"
         )
         if bg_status.get("last_scan_at"):
             st.caption(f"Last bg scan: {bg_status['last_scan_at']} · Tick: {bg_status.get('last_tick_at') or '—'}")
+        for _ap in _active_p_list:
+            _ap_err = f" · Error: {_ap['last_error']}" if _ap.get("last_error") else ""
+            st.caption(f"Parallel: `{_ap.get('universe_mode')}` → `{Path(str(_ap.get('log_dir'))).name}`{_ap_err}")
         if bg_status.get("last_error"):
             st.warning(f"Background notice: {bg_status['last_error']}")
         if st.button("Stop Background Monitor", key="iw_bg_stop_btn", width="stretch"):
@@ -360,7 +388,15 @@ with st.sidebar:
             )
             st.rerun()
         with st.expander("Headless CLI (no browser needed)", expanded=False):
-            st.code(f'.\\venv\\Scripts\\python.exe -m core.watchlist_background --watch --source "{data_source}"', language="powershell")
+            _cli_parts = [
+                ".\\venv\\Scripts\\python.exe -m core.watchlist_background --watch",
+                f'--source "{data_source}"',
+            ]
+            if universe_mode:
+                _cli_parts.append(f'--universe "{universe_mode}"')
+            for _pm in parallel_pools:
+                _cli_parts.append(f'--parallel-universe "{_pm}"')
+            st.code(" ".join(_cli_parts), language="powershell")
 
 pinned_list = watchlist_mod.parse_ticker_csv(pinned_raw)
 base_cfg = ScreenerConfig(
@@ -387,7 +423,29 @@ wl_cfg = watchlist_mod.build_watchlist_screener_config(
 
 # Restore persisted today watchlist history / background snapshot on page open
 today_ist = now_ist.date()
-if not is_replay_mode:
+pool_profiles = watchlist_bg.list_pool_profiles(
+    base_log_dir=screener_paper.DEFAULT_PAPER_DIR,
+    config=(bg_status.get("config") if bg_running_now else _runner_cfg_payload),
+)
+if len(pool_profiles) > 1:
+    _profile_labels = [p["label"] for p in pool_profiles]
+    if st.session_state.get("iw_view_pool_label") not in _profile_labels:
+        st.session_state.iw_view_pool_label = _profile_labels[0]
+    _selected_view_label = st.selectbox(
+        "Monitor pool view",
+        options=_profile_labels,
+        key="iw_view_pool_label",
+        help="Switch between the Primary pool and any Parallel pool's isolated watchlist, filter audit, and journal.",
+    )
+    view_profile = next(p for p in pool_profiles if p["label"] == _selected_view_label)
+else:
+    view_profile = pool_profiles[0]
+
+view_is_primary = bool(view_profile["is_primary"])
+view_log_dir = Path(view_profile["log_dir"])
+view_file_tag = "" if view_is_primary else f"_{view_profile['id']}"
+
+if not is_replay_mode and view_is_primary:
     if bg_running_now:
         _bg_scan, _bg_bundles, _bg_ws = watchlist_bg.get_background_snapshot()
         if _bg_scan is not None:
@@ -448,12 +506,17 @@ def _execute_watchlist_scan(scan_now_dt: datetime) -> Dict[str, Any]:
 top_c1, top_c2, top_c3 = st.columns([3.2, 1.0, 1.0], vertical_alignment="center")
 with top_c1:
     st.markdown(f"**Session:** `{session_info.state}` · {session_info.note}")
-    scan_state_cur = st.session_state.iw_scan_state
-    if scan_state_cur:
-        st.caption(
-            f"Last full v2 filter scan: **{scan_state_cur.get('scanned_at')}** "
-            f"({scan_state_cur['target_day'].isoformat()} @ {scan_state_cur['cutoff_time'].strftime('%H:%M')} · {scan_state_cur['intra_interval']})"
-        )
+    if not view_is_primary:
+        _p_scan_top, _, _ = watchlist_bg.get_background_snapshot(log_dir=view_log_dir) if bg_running_now else (None, {}, {})
+        _p_at = f" · Last scan: **{_p_scan_top.get('scanned_at')}**" if _p_scan_top else ""
+        st.caption(f"Viewing **{view_profile['label']}** (`{view_log_dir}`){_p_at}")
+    else:
+        scan_state_cur = st.session_state.iw_scan_state
+        if scan_state_cur:
+            st.caption(
+                f"Last full v2 filter scan: **{scan_state_cur.get('scanned_at')}** "
+                f"({scan_state_cur['target_day'].isoformat()} @ {scan_state_cur['cutoff_time'].strftime('%H:%M')} · {scan_state_cur['intra_interval']})"
+            )
 with top_c2:
     scan_now_clicked = st.button("Scan Watchlist Now", type="primary", icon=":material/refresh:", width="stretch", key="iw_scan_btn")
 with top_c3:
@@ -461,10 +524,11 @@ with top_c3:
 
 if clear_clicked:
     clear_day = replay_day if (is_replay_mode and replay_day is not None) else today_ist
-    screener_paper.clear_radar_history(clear_day, log_dir=screener_paper.DEFAULT_PAPER_DIR, store_name=watchlist_mod.WATCHLIST_STORE_NAME)
-    st.session_state.iw_history = {}
-    if st.session_state.iw_scan_state:
-        st.session_state.iw_scan_state["history"] = {}
+    screener_paper.clear_radar_history(clear_day, log_dir=view_log_dir, store_name=watchlist_mod.WATCHLIST_STORE_NAME)
+    if view_is_primary:
+        st.session_state.iw_history = {}
+        if st.session_state.iw_scan_state:
+            st.session_state.iw_scan_state["history"] = {}
     st.toast("Cleared today's watchlist history.", icon=":material/check:")
 
 if scan_now_clicked:
@@ -500,8 +564,21 @@ if frag_interval is not None and frag_interval <= 5:
 @st.fragment(run_every=frag_interval)
 def _render_live_watchlist_fragment() -> None:
     cur_now = datetime.now(IST)
-    cur_state = st.session_state.iw_scan_state
-    cur_hist = st.session_state.iw_history or {}
+    if view_is_primary:
+        cur_state = st.session_state.iw_scan_state
+        cur_hist = st.session_state.iw_history or {}
+        cur_bundles = st.session_state.get("iw_live_bundles") or {}
+        cur_ws_status = st.session_state.get("iw_live_ws_status") or ws_status_live or {}
+    else:
+        cur_state = None
+        cur_bundles = {}
+        cur_ws_status = ws_status_live or {}
+        cur_hist = screener_paper.load_radar_history(
+            target_day=today_ist,
+            log_dir=view_log_dir,
+            store_name=watchlist_mod.WATCHLIST_STORE_NAME,
+        ) or {}
+
     live_wss_now = is_wss_active_window(cur_now, background_refresh=True)
     if (not is_replay_mode) and (not live_wss_now):
         enforce_market_hours_shutdown()
@@ -509,26 +586,36 @@ def _render_live_watchlist_fragment() -> None:
     if (not is_replay_mode) and live_wss_now and session_info.is_trading_day:
         _bg_now_st = watchlist_bg.get_background_watchlist_status()
         if _bg_now_st.get("running"):
-            _b_scan, _b_bundles, _b_ws = watchlist_bg.get_background_snapshot()
+            _b_scan, _b_bundles, _b_ws = watchlist_bg.get_background_snapshot(log_dir=view_log_dir)
             if _b_scan is not None:
                 cur_state = _b_scan
-                st.session_state.iw_scan_state = _b_scan
+                if view_is_primary:
+                    st.session_state.iw_scan_state = _b_scan
             if _b_bundles:
-                st.session_state.iw_live_bundles = {**(st.session_state.get("iw_live_bundles") or {}), **_b_bundles}
+                if view_is_primary:
+                    cur_bundles = {**(st.session_state.get("iw_live_bundles") or {}), **_b_bundles}
+                    st.session_state.iw_live_bundles = cur_bundles
+                else:
+                    cur_bundles = dict(_b_bundles)
             if _b_ws:
-                st.session_state.iw_live_ws_status = _b_ws
+                cur_ws_status = dict(_b_ws)
+                if view_is_primary:
+                    st.session_state.iw_live_ws_status = _b_ws
             _bg_hist = screener_paper.load_radar_history(
                 target_day=today_ist,
-                log_dir=screener_paper.DEFAULT_PAPER_DIR,
+                log_dir=view_log_dir,
                 store_name=watchlist_mod.WATCHLIST_STORE_NAME,
             )
             if _bg_hist:
                 cur_hist = _bg_hist
-                st.session_state.iw_history = _bg_hist
-        elif auto_scan and (pytime.time() - float(st.session_state.get("iw_last_scan_ts") or 0.0)) >= max(30, int(scan_sec) - 1):
+                if view_is_primary:
+                    st.session_state.iw_history = _bg_hist
+        elif view_is_primary and auto_scan and (pytime.time() - float(st.session_state.get("iw_last_scan_ts") or 0.0)) >= max(30, int(scan_sec) - 1):
             cur_state = _execute_watchlist_scan(cur_now)
             cur_hist = st.session_state.iw_history or {}
-        elif auto_tick and (pytime.time() - float(st.session_state.get("iw_last_tick_ts") or 0.0)) >= max(0.5, float(tick_sec) - 0.3):
+            cur_bundles = st.session_state.get("iw_live_bundles") or {}
+            cur_ws_status = st.session_state.get("iw_live_ws_status") or cur_ws_status
+        elif view_is_primary and auto_tick and (pytime.time() - float(st.session_state.get("iw_last_tick_ts") or 0.0)) >= max(0.5, float(tick_sec) - 0.3):
             # Lightweight real-time WSS / 1m price + volume overlay (zero NSE HTTP calls)
             wl_rows = ((cur_state or {}).get("screener_out") or {}).get("payload", {}).get("watchlist") or []
             tracked_tkrs = list(dict.fromkeys(
@@ -554,6 +641,7 @@ def _render_live_watchlist_fragment() -> None:
                 if live_b:
                     merged_b = dict(st.session_state.get("iw_live_bundles") or {})
                     merged_b.update(live_b)
+                    cur_bundles = merged_b
                     st.session_state.iw_live_bundles = merged_b
                     if cur_hist:
                         _fg_nifty = ((cur_state or {}).get("screener_out") or {}).get("payload", {}).get("screener_metadata", {}).get("nifty_chg_pct")
@@ -569,6 +657,7 @@ def _render_live_watchlist_fragment() -> None:
                             nifty_chg_pct=_fg_nifty,
                         )
                 if live_ws_s:
+                    cur_ws_status = live_ws_s
                     st.session_state.iw_live_ws_status = live_ws_s
                 st.session_state.iw_last_tick_ts = pytime.time()
 
@@ -644,7 +733,7 @@ def _render_live_watchlist_fragment() -> None:
         scan_state=cur_state,
         history=cur_hist,
         pinned_tickers=pinned_list,
-        live_bundles=st.session_state.get("iw_live_bundles"),
+        live_bundles=cur_bundles,
         eval_time=eval_t,
         status_scope=scope_opt,
         direction_filter=dir_opt,
@@ -660,7 +749,7 @@ def _render_live_watchlist_fragment() -> None:
         dl_col1, dl_col2 = st.columns([4, 1], vertical_alignment="center")
         with dl_col1:
             ws_tick_txt = ""
-            live_ws = st.session_state.get("iw_live_ws_status") or ws_status_live or {}
+            live_ws = cur_ws_status
             if live_ws.get("ws_connected"):
                 ws_tick_txt = f" · Live WSS ({live_ws.get('ticks', 0):,} ticks)"
             st.caption(
@@ -671,7 +760,7 @@ def _render_live_watchlist_fragment() -> None:
             st.download_button(
                 "Export CSV",
                 data=wl_df.to_csv(index=False).encode("utf-8"),
-                file_name=f"intraday_watchlist_{today_ist.isoformat()}.csv",
+                file_name=f"intraday_watchlist{view_file_tag}_{today_ist.isoformat()}.csv",
                 mime="text/csv",
                 icon=":material/download:",
                 width="stretch",
@@ -737,8 +826,8 @@ def _render_live_watchlist_fragment() -> None:
 
     # --- Persistent Decision & Action Journal (Post-Market Review) ---
     j_day = replay_day if (is_replay_mode and replay_day is not None) else today_ist
-    actions_df = screener_paper.load_watchlist_actions(j_day, log_dir=screener_paper.DEFAULT_PAPER_DIR)
-    decisions_path = screener_paper.watchlist_decisions_path(j_day, log_dir=screener_paper.DEFAULT_PAPER_DIR)
+    actions_df = screener_paper.load_watchlist_actions(j_day, log_dir=view_log_dir)
+    decisions_path = screener_paper.watchlist_decisions_path(j_day, log_dir=view_log_dir)
     decisions_bytes = decisions_path.read_bytes() if decisions_path.exists() else b""
     with st.expander(
         f"Decision & Action Journal ({len(actions_df)} logged event(s) for {j_day.isoformat()})",
@@ -769,7 +858,7 @@ def _render_live_watchlist_fragment() -> None:
             st.download_button(
                 "Download Actions CSV",
                 data=actions_df.to_csv(index=False).encode("utf-8"),
-                file_name=f"watchlist_actions_{j_day.isoformat()}.csv",
+                file_name=f"watchlist_actions{view_file_tag}_{j_day.isoformat()}.csv",
                 mime="text/csv",
                 disabled=actions_df.empty,
                 width="stretch",
@@ -779,7 +868,7 @@ def _render_live_watchlist_fragment() -> None:
             st.download_button(
                 "Download Decisions JSONL",
                 data=decisions_bytes,
-                file_name=f"watchlist_decisions_{j_day.isoformat()}.jsonl",
+                file_name=f"watchlist_decisions{view_file_tag}_{j_day.isoformat()}.jsonl",
                 mime="application/x-ndjson",
                 disabled=(len(decisions_bytes) == 0),
                 width="stretch",
@@ -787,7 +876,7 @@ def _render_live_watchlist_fragment() -> None:
             )
         with jc4:
             if st.button("Clear Journal", key="iw_clear_journal_btn", width="stretch"):
-                screener_paper.clear_watchlist_journal(j_day, log_dir=screener_paper.DEFAULT_PAPER_DIR)
+                screener_paper.clear_watchlist_journal(j_day, log_dir=view_log_dir)
                 st.rerun()
 
         if actions_df.empty:

@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 import core.baseline_cache as baseline_cache
-from core.baseline_cache import BASELINE_FORMAT_VERSION, get_previous_day_data, prune_cache
+from core.baseline_cache import BASELINE_FORMAT_VERSION, get_previous_day_data
 from core.holidays import get_holidays, get_previous_trading_day, is_market_open
 from core.oi import classify_oi_buildup, classify_trade_signal, get_oi_snapshot
 from providers import MarketDataProvider, YahooProvider, resolve_oi_snapshot
