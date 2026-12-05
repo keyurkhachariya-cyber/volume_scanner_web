@@ -15,6 +15,7 @@ intraday_screener_logs/
 docs/
 .streamlit/secrets.toml
 *.log
+AGENTS.md
 
 # OS / Editor files
 .DS_Store
